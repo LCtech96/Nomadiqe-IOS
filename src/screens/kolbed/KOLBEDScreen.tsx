@@ -14,6 +14,15 @@
  * - limite giornaliero degli swipe (host, creator e jolly con account Base, contati dal server):
  *   ogni swipe passa da POST /api/kol-bed/swipe (vedi kolbedSwipeLimit.ts). Al limite solo un
  *   messaggio neutro, senza promuovere né collegare l'account a pagamento (Apple 3.1.1).
+ * - in TUTTI i deck e le liste si vedono solo profili approvati e con almeno una foto
+ *   (regole e foto della card in kolbedVisibility.ts → buildKolbedDeck). Host solo se hanno
+ *   aderito a KOL&BED e hanno una struttura attiva con foto approvate.
+ * - chip subcategoria Jolly: filtro sui tipi dei servizi attivi (manager_services.service_type),
+ *   come il sito.
+ * - lista Jolly/Manager: il tocco su un profilo apre la sua card a tutto schermo, con le foto
+ *   sfogliabili (metà destra = successiva, metà sinistra = precedente).
+ * - "Strutture per te": copertina solo tra le foto approvate (visiblePropertyImages, come
+ *   Esplora); le strutture senza foto approvate non si mostrano.
  */
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
@@ -28,6 +37,7 @@ import {
   ActivityIndicator,
   Image,
   Alert,
+  Modal,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
@@ -41,10 +51,26 @@ import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
 import { ProfilesService } from '../../services/profiles.service';
 import { PropertiesService } from '../../services/properties.service';
+import { JollyService } from '../../services/jolly.service';
+import { apiPost } from '../../services/api';
 import { KolbedSwipeStack } from './KolbedSwipeStack';
+import { KolbedCreatorCard } from './KolbedCreatorCard';
 import { CollaborationRequestSheet } from './CollaborationRequestSheet';
 import { isSiteAdminEmail } from '../../constants/permissions';
 import { config } from '../../constants/config';
+import { visiblePropertyImages } from '../../services/explore.service';
+import {
+  buildKolbedDeck,
+  getActiveHostIds,
+  groupPropertyPhotosByOwner,
+  groupServicePhotosByJolly,
+  groupServiceTypesByJolly,
+  isKolbedCreatorApproved,
+  isKolbedJollyApproved,
+  matchesJollySubcategory,
+  type KolbedProfile,
+  type KolbedVisibilityContext,
+} from './kolbedVisibility';
 import {
   KOLBED_LIMITED_ROLES,
   KOLBED_SWIPE_LIMIT_MESSAGE,
@@ -120,6 +146,14 @@ export default function KOLBEDScreen() {
 
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [structures, setStructures] = useState<Property[]>([]);
+  /** Foto dei servizi attivi dei jolly approvati (manager_services), per id jolly */
+  const [jollyServicePhotos, setJollyServicePhotos] = useState<Record<string, string[]>>({});
+  /** Galleria estetica dei creator approvati (POST /api/kol-bed/creator-gallery del sito) */
+  const [creatorGalleryPhotos, setCreatorGalleryPhotos] = useState<Record<string, string[]>>({});
+  /** Tipi dei servizi attivi dei jolly approvati (manager_services.service_type), per id jolly */
+  const [jollyServiceTypes, setJollyServiceTypes] = useState<Record<string, string[]>>({});
+  /** Host che hanno aderito a KOL&BED (host_kol_bed_preferences.kolbed_tier valorizzato) */
+  const [kolbedHostIds, setKolbedHostIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -127,13 +161,16 @@ export default function KOLBEDScreen() {
   const [hostFilter, setHostFilter] = useState<HostKolbedFilter>('creator');
   const [jollySubFilter, setJollySubFilter] = useState<string>('all');
 
-  // Swipe stack
-  const [swipeStack, setSwipeStack] = useState<UserProfile[]>([]);
+  // Swipe stack (profili già filtrati, con le foto della card in kolbedPhotos)
+  const [swipeStack, setSwipeStack] = useState<KolbedProfile[]>([]);
   const [collabSheetTarget, setCollabSheetTarget] = useState<UserProfile | null>(null);
   const [collabSheetVisible, setCollabSheetVisible] = useState(false);
 
   // Creator view
   const [creatorViewMode, setCreatorViewMode] = useState<'structures' | 'hosts'>('structures');
+
+  // Lista Jolly/Manager: profilo aperto a tutto schermo (card con foto sfogliabili)
+  const [previewProfile, setPreviewProfile] = useState<KolbedProfile | null>(null);
 
   // Limite giornaliero swipe (stato dal server; null = sconosciuto → si chiede a ogni swipe)
   const [swipeQuota, setSwipeQuota] = useState<KolbedSwipeQuota | null>(null);
@@ -163,24 +200,86 @@ export default function KOLBEDScreen() {
   const secondaryColor = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
 
   // ── Load ──────────────────────────────────────────────────────────────
+  /**
+   * Servizi attivi dei soli jolly approvati (gli altri non si mostrano comunque): foto aggiuntive
+   * della card e tipi di servizio per le chip subcategoria. Fail-soft: errori → nessun dato.
+   */
+  const loadJollyServices = async (
+    profiles: UserProfile[]
+  ): Promise<{ photos: Record<string, string[]>; types: Record<string, string[]> }> => {
+    const jollyIds = profiles.filter((p) => p.role === 'jolly' && isKolbedJollyApproved(p)).map((p) => p.id);
+    if (jollyIds.length === 0) return { photos: {}, types: {} };
+    try {
+      const rows = await JollyService.getActiveServiceMediaByJollyIds(jollyIds);
+      return { photos: groupServicePhotosByJolly(rows), types: groupServiceTypesByJolly(rows) };
+    } catch {
+      return { photos: {}, types: {} };
+    }
+  };
+
+  /**
+   * Galleria estetica dei creator approvati (creator_onboarding.travel_gallery_urls): il client non
+   * può leggerla (RLS), la fornisce il sito. Fail-soft: errore → nessuna foto aggiuntiva.
+   */
+  const loadCreatorGalleries = async (profiles: UserProfile[]): Promise<Record<string, string[]>> => {
+    const ids = profiles
+      .filter((p) => p.role === 'creator' && p.profile_hidden !== true && isKolbedCreatorApproved(p))
+      .map((p) => p.id);
+    const out: Record<string, string[]> = {};
+    for (let i = 0; i < ids.length; i += 100) {
+      try {
+        const res = await apiPost<{ galleries?: Record<string, unknown> }>('/api/kol-bed/creator-gallery', {
+          creatorIds: ids.slice(i, i + 100),
+        });
+        for (const [id, urls] of Object.entries(res?.galleries ?? {})) {
+          if (Array.isArray(urls)) out[id] = urls.filter((u): u is string => typeof u === 'string');
+        }
+      } catch (e) {
+        console.warn('[kolbed] galleria creator non disponibile:', e instanceof Error ? e.message : e);
+      }
+    }
+    return out;
+  };
+
+  /** Host aderenti a KOL&BED; errore → nessun host mostrato (come il sito, che non mostra nulla). */
+  const loadKolbedHostIds = (): Promise<string[]> =>
+    ProfilesService.getKolbedOptedInHostIds().catch((e: unknown) => {
+      console.warn('[kolbed] adesioni host non leggibili:', e instanceof Error ? e.message : e);
+      return [];
+    });
+
   const load = async () => {
     try {
       if (isHost) {
         // Fase 2: nicchie creator (creator_niches non è leggibile dal client in produzione)
         const creatorAndJolly = await ProfilesService.getProfilesByRoles(['creator', 'jolly']);
+        const [jollyServices, creatorGalleries] = await Promise.all([
+          loadJollyServices(creatorAndJolly),
+          loadCreatorGalleries(creatorAndJolly),
+        ]);
         setUsers(creatorAndJolly);
+        setJollyServicePhotos(jollyServices.photos);
+        setCreatorGalleryPhotos(creatorGalleries);
+        setJollyServiceTypes(jollyServices.types);
+        setKolbedHostIds([]);
         setStructures([]);
       } else if (isCreator) {
+        setJollyServicePhotos({});
+        setCreatorGalleryPhotos({});
+        setJollyServiceTypes({});
         if (creatorPending || creatorRejected) {
           setUsers([]);
           setStructures([]);
+          setKolbedHostIds([]);
         } else if (creatorApproved) {
           const offerTypes = profile?.admin_approved_opportunities ?? [];
-          const [structuresData, hostAndJollyProfiles] = await Promise.all([
+          const [structuresData, hostAndJollyProfiles, optedInHostIds] = await Promise.all([
             PropertiesService.getPropertiesForCreators(offerTypes),
             ProfilesService.getProfilesByRoles(rolesToShow),
+            loadKolbedHostIds(),
           ]);
           setStructures(structuresData);
+          setKolbedHostIds(optedInHostIds);
           const hostIds = [...new Set(structuresData.map((p) => p.owner_id))];
           const hostProfiles = hostIds.length > 0
             ? await ProfilesService.getProfilesByIds(hostIds)
@@ -188,19 +287,35 @@ export default function KOLBEDScreen() {
           const jollyProfiles = hostAndJollyProfiles.filter((p) => p.role === 'jolly');
           setUsers([...hostProfiles, ...jollyProfiles]);
         } else {
-          const [profilesData, structuresData] = await Promise.all([
+          const [profilesData, structuresData, optedInHostIds] = await Promise.all([
             ProfilesService.getProfilesByRoles(rolesToShow),
             PropertiesService.getPropertiesForCreators(),
+            loadKolbedHostIds(),
           ]);
           setUsers(profilesData);
           setStructures(structuresData);
+          setKolbedHostIds(optedInHostIds);
         }
       } else {
-        const [profilesData, structuresData] = await Promise.all([
+        // Jolly / manager: strutture attive e adesioni KOL&BED servono a decidere quali host
+        // mostrare (e le loro foto)
+        const showHosts = rolesToShow.includes('host');
+        const [profilesData, structuresData, optedInHostIds] = await Promise.all([
           ProfilesService.getProfilesByRoles(rolesToShow),
-          isCreator ? PropertiesService.getPropertiesForCreators() : Promise.resolve([]),
+          showHosts ? PropertiesService.getPropertiesForCreators().catch(() => []) : Promise.resolve([]),
+          showHosts ? loadKolbedHostIds() : Promise.resolve([] as string[]),
+        ]);
+        const [jollyServices, creatorGalleries] = await Promise.all([
+          rolesToShow.includes('jolly')
+            ? loadJollyServices(profilesData)
+            : Promise.resolve({ photos: {}, types: {} }),
+          rolesToShow.includes('creator') ? loadCreatorGalleries(profilesData) : Promise.resolve({}),
         ]);
         setUsers(profilesData);
+        setJollyServicePhotos(jollyServices.photos);
+        setCreatorGalleryPhotos(creatorGalleries);
+        setJollyServiceTypes(jollyServices.types);
+        setKolbedHostIds(optedInHostIds);
         setStructures(structuresData);
       }
     } catch (e) {
@@ -216,21 +331,49 @@ export default function KOLBEDScreen() {
   }, [profile?.role, profile?.creator_verified_at, profile?.admin_approved_opportunities, isCreator, isHost]);
 
   // ── Filtered lists ─────────────────────────────────────────────────────
-  /** Lista filtrata per host: Creator approvati oppure Jolly (con subcategoria) */
+  /**
+   * Profili visibili in KOL&BED (regole in kolbedVisibility.ts): approvati, con almeno una foto,
+   * non nascosti, diversi da chi guarda. Host solo se aderenti a KOL&BED e con una struttura
+   * attiva con foto approvate.
+   */
+  const visibleUsers = useMemo(() => {
+    const ctx: KolbedVisibilityContext = {
+      viewerId: profile?.id ?? null,
+      activeHostIds: getActiveHostIds(structures, profile?.id),
+      kolbedHostIds: new Set(kolbedHostIds),
+      extraPhotosById: {
+        ...groupPropertyPhotosByOwner(structures, profile?.id),
+        ...jollyServicePhotos,
+        ...creatorGalleryPhotos,
+      },
+    };
+    return buildKolbedDeck(users, ctx);
+  }, [users, structures, kolbedHostIds, jollyServicePhotos, creatorGalleryPhotos, profile?.id]);
+
+  /** Lista filtrata per host: Creator approvati oppure Jolly approvati (con subcategoria) */
   const hostFilteredUsers = useMemo(() => {
     if (!isHost) return [];
     if (hostFilter === 'creator') {
-      return users.filter((u) => u.role === 'creator' && !!u.creator_verified_at);
+      return visibleUsers.filter((u) => u.role === 'creator');
     }
-    // Jolly
-    const jollyList = users.filter((u) => u.role === 'jolly');
-    if (jollySubFilter === 'all') return jollyList;
-    return jollyList.filter((u) => u.jolly_subcategory === jollySubFilter);
-  }, [isHost, users, hostFilter, jollySubFilter]);
+    // Jolly (chip subcategoria → tipi dei servizi attivi, come il sito)
+    return visibleUsers.filter(
+      (u) => u.role === 'jolly' && matchesJollySubcategory(u, jollySubFilter, jollyServiceTypes)
+    );
+  }, [isHost, visibleUsers, hostFilter, jollySubFilter, jollyServiceTypes]);
 
   const creatorHostUsers = useMemo(
-    () => (isCreator ? users.filter((u) => u.role === 'host') : []),
-    [isCreator, users]
+    () => (isCreator ? visibleUsers.filter((u) => u.role === 'host') : []),
+    [isCreator, visibleUsers]
+  );
+
+  /** "Strutture per te": copertina tra le sole foto approvate; senza foto approvate → non si mostra */
+  const structuresForYou = useMemo(
+    () =>
+      structures
+        .map((prop) => ({ prop, cover: visiblePropertyImages(prop, profile?.id)[0] }))
+        .filter((s): s is { prop: Property; cover: string } => !!s.cover),
+    [structures, profile?.id]
   );
 
   // ── Sync swipe stack ───────────────────────────────────────────────────
@@ -501,11 +644,11 @@ export default function KOLBEDScreen() {
               showsVerticalScrollIndicator={false}
             >
               <Text style={[styles.sectionTitle, { color: textColor }]}>{t('kolbed.structuresForYou')}</Text>
-              {structures.length === 0 ? (
+              {structuresForYou.length === 0 ? (
                 <Text style={[styles.emptyInline, { color: secondaryColor }]}>{t('kolbed.structuresEmpty')}</Text>
               ) : (
                 <View style={styles.structuresList}>
-                  {structures.map((prop) => {
+                  {structuresForYou.map(({ prop, cover }) => {
                     const freeTiers = CREATOR_FREE_TIERS[profile?.creator_category ?? ''] ?? [];
                     const isFree = !prop.offer_type || freeTiers.includes(prop.offer_type);
                     // In produzione il prezzo è price_per_night (base_price_per_night è legacy app)
@@ -518,7 +661,7 @@ export default function KOLBEDScreen() {
                         onPress={() => openPropertyDetail(prop.id)}
                       >
                         <Card style={styles.structureCard}>
-                          <Image source={{ uri: prop.images?.[0] ?? '' }} style={styles.structureImage} resizeMode="cover" />
+                          <Image source={{ uri: cover }} style={styles.structureImage} resizeMode="cover" />
                           <View style={styles.structureInfo}>
                             <View style={styles.structureTitleRow}>
                               <Text style={[styles.structureTitle, { color: textColor }]} numberOfLines={1}>
@@ -560,17 +703,25 @@ export default function KOLBEDScreen() {
       /* ── ALTRI RUOLI (Jolly, Manager) ─────────────────────── */
       ) : (
         <FlatList
-          data={users}
+          data={visibleUsers}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.list}
           refreshControl={
             <RefreshControl refreshing={Boolean(refreshing)} onRefresh={onRefresh} tintColor={theme.colors.primary.blue} />
           }
+          ListEmptyComponent={
+            <Text style={[styles.emptyText, { color: secondaryColor }]}>{t('kolbed.noProfilesAvailable')}</Text>
+          }
           renderItem={({ item }) => (
-            <TouchableOpacity activeOpacity={0.7}>
+            <TouchableOpacity
+              activeOpacity={0.7}
+              onPress={() => setPreviewProfile(item)}
+              accessibilityRole="button"
+              accessibilityLabel={`${item.full_name || item.username || t('common.user')}: ${t('kolbed.openProfilePhotos')}`}
+            >
               <Card style={styles.card}>
                 <View style={styles.row}>
-                  <Avatar uri={item.avatar_url} size={56} verified={Boolean(item.creator_verified_at)} />
+                  <Avatar uri={item.kolbedPhotos?.[0] ?? item.avatar_url} size={56} verified={Boolean(item.creator_verified_at)} />
                   <View style={styles.info}>
                     <Text style={[styles.name, { color: textColor }]} numberOfLines={1}>
                       {item.full_name || t('common.user')}
@@ -591,6 +742,34 @@ export default function KOLBEDScreen() {
           )}
         />
       )}
+
+      {/* Lista Jolly/Manager: card del profilo a tutto schermo, foto sfogliabili con tap ai lati */}
+      <Modal
+        visible={previewProfile != null}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={() => setPreviewProfile(null)}
+      >
+        <View style={[styles.previewContainer, { backgroundColor }]}>
+          <View style={styles.previewHeader}>
+            <TouchableOpacity
+              onPress={() => setPreviewProfile(null)}
+              accessibilityRole="button"
+              accessibilityLabel={t('kolbed.closePreview')}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            >
+              <Ionicons name="close" size={28} color={textColor} />
+            </TouchableOpacity>
+          </View>
+          {previewProfile && (
+            <View style={styles.previewCardArea}>
+              <View style={styles.previewCardClip}>
+                <KolbedCreatorCard profile={previewProfile} />
+              </View>
+            </View>
+          )}
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -721,4 +900,16 @@ const styles = StyleSheet.create({
   username: { ...theme.typography.subheadline, marginTop: 2 },
   roleBadge: { marginTop: theme.spacing.sm, alignSelf: 'flex-start' },
   bio: { ...theme.typography.caption1, marginTop: theme.spacing.sm },
+
+  // Anteprima profilo (lista Jolly/Manager)
+  previewContainer: { flex: 1 },
+  previewHeader: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    paddingHorizontal: theme.spacing.screenPadding,
+    paddingTop: theme.spacing.md,
+    paddingBottom: theme.spacing.sm,
+  },
+  previewCardArea: { flex: 1, paddingHorizontal: theme.spacing.screenPadding },
+  previewCardClip: { flex: 1, borderRadius: theme.borderRadius.xl, overflow: 'hidden' },
 });

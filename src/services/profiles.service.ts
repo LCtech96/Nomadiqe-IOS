@@ -170,6 +170,23 @@ export class ProfilesService {
   }
 
   /**
+   * Host che hanno aderito a KOL&BED: host_kol_bed_preferences con kolbed_tier valorizzato
+   * (stesso filtro del deck "Host" del sito per i creator; tabella leggibile dal client).
+   * Lancia in caso di errore: il chiamante decide (KOL&BED → nessun host mostrato).
+   */
+  static async getKolbedOptedInHostIds(): Promise<string[]> {
+    const { data, error } = await supabase
+      .from('host_kol_bed_preferences')
+      .select('host_id')
+      .not('kolbed_tier', 'is', null);
+    if (error) throw error;
+    const ids = ((data || []) as { host_id: string | null }[])
+      .map((r) => r.host_id)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0);
+    return [...new Set(ids)];
+  }
+
+  /**
    * Get creator niches by user IDs (for KOL&BED card chips)
    * In produzione creator_niches non è leggibile dal client (nessun grant): fail-soft → {}.
    */

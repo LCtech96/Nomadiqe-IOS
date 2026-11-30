@@ -1,10 +1,15 @@
 /**
  * KOL&BED Creator/Jolly card – full screen, Tinder-style.
  * Image (cover/gallery), age top-left, languages (flag) top-right, footer name/followers/niches.
- * Tap left/right on image to change photo; thin progress indicator on top.
+ *
+ * Foto: elenco da getKolbedPhotos (kolbedVisibility.ts): avatar, galleria del profilo e foto
+ * aggiuntive caricate dall'utente (servizi jolly, strutture host), senza doppioni.
+ * Tap sulla metà destra dell'immagine = foto successiva, metà sinistra = precedente (come le
+ * storie e come la card del sito); tacche di avanzamento in alto. L'indice riparte da 0 a ogni
+ * cambio di profilo.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -24,7 +29,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
 import { LANGUAGE_OPTIONS, type Language } from '../../constants/translations';
 import { JollyService, type JollyRatingSummary } from '../../services/jolly.service';
-import type { UserProfile } from '../../types';
+import { getKolbedPhotos, type KolbedProfile } from './kolbedVisibility';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const HORIZONTAL_PADDING = theme.spacing.screenPadding * 2;
@@ -32,7 +37,6 @@ const CARD_WIDTH = SCREEN_WIDTH - HORIZONTAL_PADDING;
 const HOME_IMAGE_ASPECT = 4 / 3;
 const HOME_IMAGE_HEIGHT = CARD_WIDTH / HOME_IMAGE_ASPECT;
 const IMAGE_SECTION_HEIGHT = HOME_IMAGE_HEIGHT * (4 / 3);
-const TAP_ZONE_WIDTH = SCREEN_WIDTH * 0.25;
 const PROGRESS_SEGMENT_HEIGHT = 3;
 const PROGRESS_GAP = 4;
 const FOOTER_APPROX_HEIGHT = 160;
@@ -59,7 +63,8 @@ function getLabelForLang(code: string): string {
 }
 
 export interface KolbedCreatorCardProps {
-  profile: UserProfile;
+  /** Profilo da mostrare; `kolbedPhotos` (da buildKolbedDeck) è l'elenco foto già pronto */
+  profile: KolbedProfile;
   onPressLanguages?: () => void;
   /** Callback per Scarta (swipe left); se presente mostra il pulsante */
   onReject?: () => void;
@@ -113,11 +118,28 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
     } catch (_) {}
   };
 
-  const photos =
-    (profile as { profile_cover_images?: string[] | null }).profile_cover_images?.filter(Boolean) ??
-    (profile.avatar_url ? [profile.avatar_url] : []);
-  const [photoIndex, setPhotoIndex] = useState(0);
+  const photos = useMemo(() => getKolbedPhotos(profile), [profile]);
+  // Indice foto legato al profilo: se la card riceve un altro profilo riparte dalla prima foto
+  const [photoState, setPhotoState] = useState<{ profileId: string; index: number }>({
+    profileId: profile.id,
+    index: 0,
+  });
+  const photoIndex =
+    photoState.profileId === profile.id && photos.length > 0
+      ? Math.min(Math.max(photoState.index, 0), photos.length - 1)
+      : 0;
   const [languagesModalVisible, setLanguagesModalVisible] = useState(false);
+
+  // Precarica la foto successiva e la precedente: il tap mostra subito l'immagine
+  useEffect(() => {
+    if (photos.length <= 1) return;
+    const nextUri = photos[(photoIndex + 1) % photos.length];
+    const prevUri = photos[(photoIndex - 1 + photos.length) % photos.length];
+    const uris = nextUri === prevUri ? [nextUri] : [nextUri, prevUri];
+    uris.forEach((uri) => {
+      if (uri) Image.prefetch(uri).catch(() => {});
+    });
+  }, [photos, photoIndex]);
 
   const age = getAge(profile.date_of_birth);
   const languages: string[] = Array.isArray((profile as { content_language?: string[] }).content_language)
@@ -139,12 +161,12 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
 
   const goNext = () => {
     if (photos.length <= 1) return;
-    setPhotoIndex((i) => (i + 1) % photos.length);
+    setPhotoState({ profileId: profile.id, index: (photoIndex + 1) % photos.length });
   };
 
   const goPrev = () => {
     if (photos.length <= 1) return;
-    setPhotoIndex((i) => (i - 1 + photos.length) % photos.length);
+    setPhotoState({ profileId: profile.id, index: (photoIndex - 1 + photos.length) % photos.length });
   };
 
   const openLanguages = () => {
@@ -198,14 +220,27 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
             </View>
           )}
 
+          {/* Zone tap: metà sinistra = precedente, metà destra = successiva. Uno swipe orizzontale
+              le annulla (lo prende il PanResponder di KolbedSwipeStack), uno scroll verticale pure. */}
           {photos.length > 1 && (
             <>
-              <Pressable style={styles.tapLeft} onPress={goPrev} />
-              <Pressable style={styles.tapRight} onPress={goNext} />
+              <Pressable
+                style={styles.tapLeft}
+                onPress={goPrev}
+                accessibilityRole="button"
+                accessibilityLabel={`${t('kolbed.previousPhoto')} (${photoIndex + 1}/${photos.length})`}
+              />
+              <Pressable
+                style={styles.tapRight}
+                onPress={goNext}
+                accessibilityRole="button"
+                accessibilityLabel={`${t('kolbed.nextPhoto')} (${photoIndex + 1}/${photos.length})`}
+              />
             </>
           )}
 
-          <View style={[styles.badge, styles.badgeTopLeft]}>
+          {/* Badge età solo informativo: non deve bloccare il tap sulla metà sinistra */}
+          <View style={[styles.badge, styles.badgeTopLeft]} pointerEvents="none">
             <Text style={styles.badgeAgeText}>
               {age != null ? `${age}` : '—'}
             </Text>
@@ -474,12 +509,15 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     gap: PROGRESS_GAP,
-    paddingTop: 50,
+    // In cima all'immagine come le storie, sopra i badge età/lingua (top 48)
+    paddingTop: 10,
+    paddingHorizontal: 12,
   },
+  /** Tacche flessibili: restano dentro la card anche con molte foto (max KOLBED_MAX_PHOTOS) */
   progressSegment: {
     height: PROGRESS_SEGMENT_HEIGHT,
     borderRadius: PROGRESS_SEGMENT_HEIGHT / 2,
-    minWidth: 24,
+    minWidth: 4,
     flex: 1,
     maxWidth: 48,
   },
@@ -505,14 +543,14 @@ const styles = StyleSheet.create({
     left: 0,
     top: 0,
     bottom: 0,
-    width: TAP_ZONE_WIDTH,
+    width: '50%',
   },
   tapRight: {
     position: 'absolute',
     right: 0,
     top: 0,
     bottom: 0,
-    width: TAP_ZONE_WIDTH,
+    width: '50%',
   },
   badge: {
     position: 'absolute',

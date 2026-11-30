@@ -1,5 +1,6 @@
 /**
- * Jolly: info ristorante (menu, posizione, orari) e rating thumbs up/down (solo host con collaborazione)
+ * Jolly: info ristorante (menu, posizione, orari), rating thumbs up/down (solo host con collaborazione)
+ * e foto dei servizi attivi (manager_services, lettura pubblica) per le card KOL&BED.
  */
 
 import { supabase } from './supabase';
@@ -45,7 +46,37 @@ export interface JollyProductInput {
   sort_order?: number;
 }
 
+/** Foto e tipo di un servizio jolly (manager_services: colonne leggibili da anon/authenticated). */
+export interface JollyServiceMediaRow {
+  manager_id: string;
+  /** cleaning, driver, supplier, cooking, experiences, property_management (filtro chip KOL&BED) */
+  service_type: string | null;
+  portfolio_images: string[] | null;
+  cover_image_url: string | null;
+}
+
 export class JollyService {
+  /**
+   * Foto e tipo dei servizi ATTIVI dei jolly indicati (KOL&BED: foto aggiuntive della card e
+   * filtro per subcategoria, come il sito che filtra su service_type).
+   * Ordine: servizi dal più vecchio al più recente. Fail-soft: in caso di errore → [].
+   */
+  static async getActiveServiceMediaByJollyIds(jollyIds: string[]): Promise<JollyServiceMediaRow[]> {
+    const ids = [...new Set(jollyIds.filter(Boolean))];
+    if (ids.length === 0) return [];
+    const { data, error } = await supabase
+      .from('manager_services')
+      .select('manager_id, service_type, portfolio_images, cover_image_url, created_at')
+      .in('manager_id', ids)
+      .eq('is_active', true)
+      .order('created_at', { ascending: true });
+    if (error) {
+      console.warn('[jolly] foto servizi non leggibili:', error.message);
+      return [];
+    }
+    return (data || []) as unknown as JollyServiceMediaRow[];
+  }
+
   /** Info ristorante per Jolly con jolly_subcategory = 'restaurant' */
   static async getRestaurantInfo(userId: string): Promise<JollyRestaurantInfo | null> {
     const { data, error } = await supabase

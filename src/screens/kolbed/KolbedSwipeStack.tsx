@@ -6,6 +6,11 @@
  * Limite giornaliero (come il sito): ogni swipe, a destra o a sinistra, anche con i pulsanti
  * della card, passa prima da `onBeforeSwipe` (KOLBEDScreen → POST /api/kol-bed/swipe).
  * Se restituisce false la card torna al centro e lo swipe non avviene.
+ *
+ * Tap sulle foto: il PanResponder non prende mai il tocco all'inizio (onStart* = false) e lo
+ * reclama solo con un trascinamento orizzontale > HORIZONTAL_SLOP, quindi un tap arriva alle
+ * zone sinistra/destra della card (foto precedente/successiva). I profili arrivano già filtrati
+ * da KOLBEDScreen (buildKolbedDeck: approvati e con almeno una foto).
  */
 
 import React, { useEffect, useRef } from 'react';
@@ -18,6 +23,7 @@ import {
   PanResponder,
 } from 'react-native';
 import { KolbedCreatorCard } from './KolbedCreatorCard';
+import type { KolbedProfile } from './kolbedVisibility';
 import type { UserProfile } from '../../types';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
@@ -34,7 +40,7 @@ const HORIZONTAL_SLOP = 12;
 const HORIZONTAL_BIAS = 1.4;
 
 export interface KolbedSwipeStackProps {
-  profiles: UserProfile[];
+  profiles: KolbedProfile[];
   onSwipeLeft: (profile: UserProfile) => void;
   /** Swipe a destra o pulsante: richiesta collaborazione (apre modale dettagli) */
   onRequestCollaboration: (profile: UserProfile) => void;
@@ -61,7 +67,7 @@ export function KolbedSwipeStack({
   const onSwipeLeftRef = useRef(onSwipeLeft);
   const onRequestCollabRef = useRef(onRequestCollaboration);
   const onBeforeSwipeRef = useRef(onBeforeSwipe);
-  const currentProfileRef = useRef<UserProfile | null>(null);
+  const currentProfileRef = useRef<KolbedProfile | null>(null);
   const swipeInProgressRef = useRef(false);
   onSwipeLeftRef.current = onSwipeLeft;
   onRequestCollabRef.current = onRequestCollaboration;
@@ -211,7 +217,7 @@ export function KolbedSwipeStack({
     <View style={styles.container}>
       {/* Prossima card: nascosta dietro la corrente (solo la corrente è visibile fino a swipe completo) */}
       {next && (
-        <View style={[styles.cardLayer, styles.cardLayerBehind]} pointerEvents="none">
+        <View key={`behind-${next.id}`} style={[styles.cardLayer, styles.cardLayerBehind]} pointerEvents="none">
           <KolbedCreatorCard
           profile={next}
           onPressViewCatalog={onPressViewCatalog}
