@@ -1,55 +1,60 @@
 /**
  * Role Selection Screen
- * Selezione del ruolo utente (Host, Creator, Jolly)
+ * Selezione del ruolo utente (Host, Creator, Jolly, Traveler) con POST /api/onboarding/set-role.
+ * host/creator/jolly richiedono la waitlist approvata per quel ruolo: altrimenti il server
+ * risponde 403 e mostriamo il suo messaggio. Il traveler è libero.
  */
 
-import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, Alert } from 'react-native';
+import React, { useRef, useState } from 'react';
+import { View, Text, StyleSheet, TouchableOpacity, Alert, ScrollView } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 
 import { Button, Card } from '../../components/ui';
 import { useAuth } from '../../contexts/AuthContext';
-import { useInvite } from '../../contexts/InviteContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { AuthService } from '../../services/auth.service';
-import { getInviteByCode } from '../../services/invitations.service';
+import { OnboardingService, isOnboardingRole, type OnboardingRole } from '../../services/onboarding.service';
 import type { OnboardingScreenProps } from '../../types/navigation';
-import type { UserRole } from '../../types';
 
 interface RoleOption {
-  role: UserRole;
+  role: OnboardingRole;
   icon: keyof typeof Ionicons.glyphMap;
 }
 
+// Stesso ordine di default del sito (role_visibility non è leggibile dall'app)
 const roleOptions: RoleOption[] = [
   { role: 'host', icon: 'home' },
   { role: 'creator', icon: 'camera' },
   { role: 'jolly', icon: 'briefcase' },
+  { role: 'traveler', icon: 'airplane' },
 ];
 
+/** Etichette con fallback: traveler non ha ancora le chiavi nelle traduzioni dell'app */
+const ROLE_LABEL_FALLBACK: Record<OnboardingRole, { title: string; description: string }> = {
+  host: { title: 'Host', description: 'Gestisci le tue proprietà e accetta collaborazioni' },
+  creator: { title: 'Creator', description: 'Crea contenuti e collabora con gli host' },
+  jolly: { title: 'Jolly', description: 'Offri servizi professionali a host e creator' },
+  traveler: { title: 'Traveler', description: 'Scopri strutture uniche e prenota i tuoi soggiorni' },
+};
+
 export default function RoleSelectionScreen({ navigation }: OnboardingScreenProps<'RoleSelection'>) {
-  const { user, refreshProfile } = useAuth();
-  const { pendingInviteCode } = useInvite();
+  const { user, profile, refreshProfile } = useAuth();
   const { isDark } = useTheme();
-  const { t } = useI18n();
-  const [selectedRole, setSelectedRole] = useState<UserRole>(null);
+  const { t, locale } = useI18n();
+  const [selectedRole, setSelectedRole] = useState<OnboardingRole | null>(() => {
+    const current = profile?.role;
+    return isOnboardingRole(current) ? current : null;
+  });
   const [loading, setLoading] = useState(false);
+  // Ultimo ruolo salvato da questa schermata: per il traveler il profilo in memoria non viene
+  // ricaricato, quindi profile.role può essere vecchio se l'utente torna indietro e cambia ruolo
+  const savedRoleRef = useRef<string | null | undefined>(undefined);
+  const languageSyncedRef = useRef(false);
 
-  // Se l'utente è arrivato da un link invito, pre-seleziona il ruolo (host o creator)
-  useEffect(() => {
-    if (!pendingInviteCode) return;
-    getInviteByCode(pendingInviteCode)
-      .then((inv) => {
-        if (inv?.role) setSelectedRole(inv.role);
-      })
-      .catch(() => {});
-  }, [pendingInviteCode]);
-
-  const handleRoleSelect = (role: UserRole) => {
+  const handleRoleSelect = (role: OnboardingRole) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setSelectedRole(role);
   };
@@ -61,22 +66,29 @@ export default function RoleSelectionScreen({ navigation }: OnboardingScreenProp
       setLoading(true);
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
-      // Update role in profile
-      await AuthService.updateProfile(user.id, { role: selectedRole });
-      await refreshProfile();
-
-      // Navigate: jolly → sottocategoria, poi tutti → ProfileCompletion (passiamo il ruolo per evitare race sul profile)
-      switch (selectedRole) {
-        case 'host':
-        case 'creator':
-          navigation.navigate('ProfileCompletion', { role: selectedRole });
-          break;
-        case 'jolly':
-          navigation.navigate('JollySubcategory');
-          break;
+      // Il ruolo lo scrive il server (crea il profilo se manca). Se è già quello, non si richiama:
+      // set-role riporta onboarding_completed a false e riapplica i toggle di default.
+      const currentRole = savedRoleRef.current !== undefined ? savedRoleRef.current : profile?.role ?? null;
+      if (currentRole !== selectedRole) {
+        await OnboardingService.setRole(selectedRole);
+        savedRoleRef.current = selectedRole;
       }
-    } catch (error: any) {
-      Alert.alert(t('common.error'), error.message || t('onboarding.roleError'));
+      if (!profile?.preferred_language && !languageSyncedRef.current) {
+        languageSyncedRef.current = true;
+        void OnboardingService.setPreferredLanguage(locale);
+      }
+
+      // Traveler: niente refresh qui, altrimenti il RootNavigator (traveler = nessun onboarding)
+      // passerebbe subito all'app saltando il profilo; il refresh lo fa ProfileCompletion alla fine.
+      if (selectedRole !== 'traveler') {
+        await refreshProfile();
+      }
+
+      // Tutti i ruoli → ProfileCompletion (passiamo il ruolo per evitare race sul profile).
+      // La sottocategoria jolly non esiste in produzione: step saltato.
+      navigation.navigate('ProfileCompletion', { role: selectedRole });
+    } catch (error: unknown) {
+      Alert.alert(t('common.error'), (error as Error)?.message || t('onboarding.roleError'));
     } finally {
       setLoading(false);
     }
@@ -116,7 +128,11 @@ export default function RoleSelectionScreen({ navigation }: OnboardingScreenProp
         </View>
 
         {/* Role Options */}
-        <View style={styles.rolesContainer}>
+        <ScrollView
+          style={styles.rolesScroll}
+          contentContainerStyle={styles.rolesContainer}
+          showsVerticalScrollIndicator={false}
+        >
           {roleOptions.map((option) => (
             <TouchableOpacity
               key={option.role}
@@ -155,7 +171,7 @@ export default function RoleSelectionScreen({ navigation }: OnboardingScreenProp
                   )}
                 </View>
                 <Text style={[styles.roleTitle, { color: textColor }]}>
-                  {t(`roles.${option.role}`)}
+                  {t(`roles.${option.role}`, { defaultValue: ROLE_LABEL_FALLBACK[option.role].title })}
                 </Text>
                 <Text
                   style={[
@@ -167,12 +183,14 @@ export default function RoleSelectionScreen({ navigation }: OnboardingScreenProp
                     },
                   ]}
                 >
-                  {t(`roles.${option.role}Description`)}
+                  {t(`roles.${option.role}Description`, {
+                    defaultValue: ROLE_LABEL_FALLBACK[option.role].description,
+                  })}
                 </Text>
               </Card>
             </TouchableOpacity>
           ))}
-        </View>
+        </ScrollView>
 
         {/* Continue Button */}
         <Button
@@ -204,8 +222,8 @@ const styles = StyleSheet.create({
     padding: theme.spacing.screenPadding,
   },
   header: {
-    marginBottom: theme.spacing['3xl'],
-    marginTop: theme.spacing.xl,
+    marginBottom: theme.spacing.xl,
+    marginTop: theme.spacing.sm,
   },
   title: {
     ...theme.typography.largeTitle,
@@ -215,9 +233,12 @@ const styles = StyleSheet.create({
   subtitle: {
     ...theme.typography.body,
   },
-  rolesContainer: {
+  rolesScroll: {
     flex: 1,
+  },
+  rolesContainer: {
     gap: theme.spacing.lg,
+    paddingBottom: theme.spacing.md,
   },
   roleCard: {
     padding: theme.spacing['2xl'],

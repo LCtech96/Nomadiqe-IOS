@@ -1,6 +1,14 @@
 /**
- * Modale: invio richiesta collaborazione con note opzionali (biglietti, jolly dell'host, testo).
+ * Modale: invio richiesta collaborazione con note opzionali.
  * Creator → host: calendario struttura + date richieste.
+ *
+ * Fase 1 (backend di produzione): le richieste passano dalle API del sito (niente insert dal client):
+ * - host → creator/jolly: POST /api/collaborations/request (struttura obbligatoria se l'host
+ *   ne ha più di una attiva → scelta nel modale)
+ * - creator → host: POST /api/kol-bed/creator-request (la RLS non consente al creator l'insert).
+ *   L'API non ha campi per struttura / voli: finiscono nel messaggio insieme alle note.
+ * - Fase 2: selezione "Esperienze Jolly dell'host" (i Jolly collaboratori di un host non sono
+ *   leggibili dal client in produzione).
  */
 
 import React, { useEffect, useState, useCallback } from 'react';
@@ -34,13 +42,13 @@ import { it as localeIt, enUS as localeEn } from 'date-fns/locale';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { CollaborationService, type CollaborationRequestExtras } from '../../services/collaboration.service';
+import { CollaborationService, type CollaborationPropertyOption } from '../../services/collaboration.service';
+import { isApiError } from '../../services/api';
 import {
   PropertiesService,
   type AvailabilityStatus,
 } from '../../services/properties.service';
 import type { UserProfile } from '../../types';
-import type { Property } from '../../types/property';
 
 export interface CollaborationRequestSheetProps {
   visible: boolean;
@@ -58,6 +66,25 @@ function normalizeStatus(s: string | undefined): AvailabilityStatus {
   return (s && VALID_STATUSES.includes(s as AvailabilityStatus) ? s : 'available') as AvailabilityStatus;
 }
 
+/** true se le date ISO (ordinate) sono giorni consecutivi */
+function isContiguousRange(sortedDates: string[]): boolean {
+  for (let i = 1; i < sortedDates.length; i++) {
+    const prev = new Date(`${sortedDates[i - 1]}T00:00:00Z`).getTime();
+    const cur = new Date(`${sortedDates[i]}T00:00:00Z`).getTime();
+    if (cur - prev !== 24 * 60 * 60 * 1000) return false;
+  }
+  return true;
+}
+
+/** Duplicato segnalato dalle API del sito (400 "Hai già richiesto/inviato…") */
+function isDuplicateRequestError(err: unknown): boolean {
+  return isApiError(err) && err.status === 400 && /già|already/i.test(err.message);
+}
+
+function propertyLabel(p: CollaborationPropertyOption): string {
+  return p.title || p.name || '—';
+}
+
 export function CollaborationRequestSheet({
   visible,
   onClose,
@@ -70,12 +97,9 @@ export function CollaborationRequestSheet({
   const { t, locale } = useI18n();
   const [notes, setNotes] = useState('');
   const [coverFlights, setCoverFlights] = useState(false);
-  const [jollyOptions, setJollyOptions] = useState<UserProfile[]>([]);
-  const [selectedJollyIds, setSelectedJollyIds] = useState<string[]>([]);
-  const [loadingJollies, setLoadingJollies] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  const [hostProperties, setHostProperties] = useState<Property[]>([]);
+  const [hostProperties, setHostProperties] = useState<CollaborationPropertyOption[]>([]);
   const [loadingHostProperties, setLoadingHostProperties] = useState(false);
   const [selectedPropertyId, setSelectedPropertyId] = useState<string | null>(null);
   const [calendarMonth, setCalendarMonth] = useState(() => new Date());
@@ -90,8 +114,13 @@ export function CollaborationRequestSheet({
   const secondary = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
   const cardBg = isDark ? theme.colors.dark.card : theme.colors.light.card;
 
-  const hostIdForJollyList = initiatedBy === 'creator' && target?.role === 'host' ? target.id : null;
   const showCreatorHostCalendar = initiatedBy === 'creator' && target?.role === 'host';
+  /** Strutture da mostrare: quelle dell'host destinatario (creator → host) o le proprie (host → creator/jolly) */
+  const propertiesOwnerId = showCreatorHostCalendar ? target?.id ?? null : initiatedBy === 'host' ? currentUserId : null;
+  /** Host: la scelta della struttura serve solo se ne ha più di una attiva (altrimenti la sceglie il server) */
+  const showHostPropertyPicker = initiatedBy === 'host' && hostProperties.length > 1;
+  /** Host: si attende l'elenco strutture (serve a sapere se la scelta è obbligatoria) */
+  const waitingHostProperties = initiatedBy === 'host' && loadingHostProperties;
   const dateLocale = locale === 'it' ? localeIt : localeEn;
   const weekDays =
     locale === 'it'
@@ -99,26 +128,13 @@ export function CollaborationRequestSheet({
       : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
   useEffect(() => {
-    if (!visible || !hostIdForJollyList) {
-      setJollyOptions([]);
-      setSelectedJollyIds([]);
-      return;
-    }
-    setLoadingJollies(true);
-    CollaborationService.getAcceptedJollyProfilesForHost(hostIdForJollyList)
-      .then(setJollyOptions)
-      .catch(() => setJollyOptions([]))
-      .finally(() => setLoadingJollies(false));
-  }, [visible, hostIdForJollyList]);
-
-  useEffect(() => {
-    if (!visible || !showCreatorHostCalendar || !target?.id) {
+    if (!visible || !propertiesOwnerId) {
       setHostProperties([]);
       setSelectedPropertyId(null);
       return;
     }
     setLoadingHostProperties(true);
-    PropertiesService.getActivePropertiesForHost(target.id)
+    CollaborationService.getActivePropertiesOfHost(propertiesOwnerId)
       .then((list) => {
         setHostProperties(list);
         setSelectedPropertyId(list[0]?.id ?? null);
@@ -128,7 +144,7 @@ export function CollaborationRequestSheet({
         setSelectedPropertyId(null);
       })
       .finally(() => setLoadingHostProperties(false));
-  }, [visible, showCreatorHostCalendar, target?.id]);
+  }, [visible, propertiesOwnerId]);
 
   useEffect(() => {
     setSelectedCalendarDates([]);
@@ -179,7 +195,6 @@ export function CollaborationRequestSheet({
     if (!visible) {
       setNotes('');
       setCoverFlights(false);
-      setSelectedJollyIds([]);
       setHostProperties([]);
       setSelectedPropertyId(null);
       setCalendarMonth(new Date());
@@ -187,10 +202,6 @@ export function CollaborationRequestSheet({
       setSelectedCalendarDates([]);
     }
   }, [visible]);
-
-  const toggleJolly = (id: string) => {
-    setSelectedJollyIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
 
   const monthStart = startOfMonth(calendarMonth);
   const monthEnd = endOfMonth(calendarMonth);
@@ -227,41 +238,43 @@ export function CollaborationRequestSheet({
         return;
       }
     }
-    const extras: CollaborationRequestExtras = {
-      notes: notes.trim() || undefined,
-      cover_flights: initiatedBy === 'creator' ? coverFlights : undefined,
-      selected_jolly_ids:
-        initiatedBy === 'creator' && selectedJollyIds.length > 0 ? selectedJollyIds : undefined,
-      property_id:
-        showCreatorHostCalendar && hostProperties.length > 0 && selectedPropertyId
-          ? selectedPropertyId
-          : undefined,
-      requested_dates:
-        showCreatorHostCalendar && hostProperties.length > 0 && selectedCalendarDates.length > 0
-          ? [...selectedCalendarDates].sort()
-          : undefined,
-    };
     setSubmitting(true);
     try {
       if (initiatedBy === 'host') {
-        await CollaborationService.requestCollaborationWithExtras(currentUserId, target.id, extras);
+        await CollaborationService.hostRequestCollaboration(target.id, {
+          propertyId: showHostPropertyPicker ? selectedPropertyId : undefined,
+          message: notes.trim() || undefined,
+        });
       } else {
-        await CollaborationService.creatorRequestCollaborationWithExtras(currentUserId, target.id, extras);
+        // L'API creator → host non ha campi per struttura / voli: vanno nel messaggio con le note
+        const dates = showCreatorHostCalendar && hostProperties.length > 0 ? [...selectedCalendarDates].sort() : [];
+        const property = hostProperties.find((p) => p.id === selectedPropertyId);
+        const lines: string[] = [];
+        if (notes.trim()) lines.push(notes.trim());
+        if (dates.length > 0 && property) lines.push(`${t('kolbed.collabSelectStructure')}: ${propertyLabel(property)}`);
+        if (dates.length > 1 && !isContiguousRange(dates)) {
+          lines.push(`${t('kolbed.collabCalendarTitle')}: ${dates.join(', ')}`);
+        }
+        if (coverFlights) lines.push(`✓ ${t('kolbed.collabCoverFlights')}`);
+        await CollaborationService.creatorRequestCollaboration(target.id, {
+          message: lines.join('\n') || undefined,
+          requestedStartDate: dates[0],
+          requestedEndDate: dates.length > 0 ? dates[dates.length - 1] : undefined,
+          requestedNights: dates.length || undefined,
+        });
       }
       onSuccess();
       onClose();
     } catch (e: unknown) {
-      const err = e as { code?: string; message?: string };
-      const isDuplicate =
-        err?.code === '23505' ||
-        (typeof err?.message === 'string' && err.message.includes('duplicate key'));
-      if (isDuplicate) {
+      if (isDuplicateRequestError(e)) {
+        // Richiesta già inviata a questo profilo: si toglie dal mazzo come prima
+        Alert.alert('', (e as Error).message);
         onSuccess();
         onClose();
         return;
       }
       console.error(e);
-      Alert.alert(t('common.error'), (err?.message as string) || t('kolbed.collabRequestError'));
+      Alert.alert(t('common.error'), (e as Error)?.message || t('kolbed.collabRequestError'));
     } finally {
       setSubmitting(false);
     }
@@ -294,30 +307,7 @@ export function CollaborationRequestSheet({
                   <Text style={[styles.label, { color: textColor }]}>{t('kolbed.collabCoverFlights')}</Text>
                   <Switch value={coverFlights} onValueChange={setCoverFlights} />
                 </View>
-                <Text style={[styles.sectionLabel, { color: secondary }]}>{t('kolbed.collabJollyExperiences')}</Text>
-                {loadingJollies ? (
-                  <ActivityIndicator color={theme.colors.primary.blue} style={{ marginVertical: 12 }} />
-                ) : jollyOptions.length === 0 ? (
-                  <Text style={[styles.hint, { color: secondary }]}>{t('kolbed.collabNoJollies')}</Text>
-                ) : (
-                  <View style={styles.chips}>
-                    {jollyOptions.map((j) => (
-                      <TouchableOpacity
-                        key={j.id}
-                        style={[
-                          styles.chip,
-                          { backgroundColor: cardBg, borderColor: selectedJollyIds.includes(j.id) ? theme.colors.primary.blue : secondary },
-                          selectedJollyIds.includes(j.id) && { backgroundColor: 'rgba(79,70,229,0.2)' },
-                        ]}
-                        onPress={() => toggleJolly(j.id)}
-                      >
-                        <Text style={[styles.chipText, { color: textColor }]} numberOfLines={1}>
-                          {j.full_name || j.username || 'Jolly'}
-                        </Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-                )}
+                {/* Fase 2: "Esperienze Jolly dell'host" (Jolly collaboratori non leggibili dal client) */}
 
                 <Text style={[styles.sectionLabel, { color: secondary, marginTop: theme.spacing.md }]}>
                   {t('kolbed.collabCalendarTitle')}
@@ -346,7 +336,7 @@ export function CollaborationRequestSheet({
                           onPress={() => setSelectedPropertyId(p.id)}
                         >
                           <Text style={[styles.chipText, { color: textColor }]} numberOfLines={2}>
-                            {p.title || '—'}
+                            {propertyLabel(p)}
                           </Text>
                         </TouchableOpacity>
                       ))}
@@ -481,6 +471,32 @@ export function CollaborationRequestSheet({
               </>
             )}
 
+            {showHostPropertyPicker && (
+              <>
+                <Text style={[styles.sectionLabel, { color: secondary }]}>{t('kolbed.collabSelectStructure')}</Text>
+                <View style={styles.chips}>
+                  {hostProperties.map((p) => (
+                    <TouchableOpacity
+                      key={p.id}
+                      style={[
+                        styles.chip,
+                        {
+                          backgroundColor: cardBg,
+                          borderColor: selectedPropertyId === p.id ? theme.colors.primary.blue : secondary,
+                        },
+                        selectedPropertyId === p.id && { backgroundColor: 'rgba(79,70,229,0.2)' },
+                      ]}
+                      onPress={() => setSelectedPropertyId(p.id)}
+                    >
+                      <Text style={[styles.chipText, { color: textColor }]} numberOfLines={2}>
+                        {propertyLabel(p)}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </>
+            )}
+
             <Text style={[styles.sectionLabel, { color: secondary }]}>{t('kolbed.collabNotes')}</Text>
             <TextInput
               style={[styles.input, { color: textColor, borderColor: secondary, backgroundColor: cardBg }]}
@@ -494,9 +510,9 @@ export function CollaborationRequestSheet({
           </ScrollView>
 
           <TouchableOpacity
-            style={[styles.primaryBtn, { opacity: submitting ? 0.7 : 1 }]}
+            style={[styles.primaryBtn, { opacity: submitting || waitingHostProperties ? 0.7 : 1 }]}
             onPress={handleSubmit}
-            disabled={submitting}
+            disabled={submitting || waitingHostProperties}
           >
             {submitting ? (
               <ActivityIndicator color="#fff" />
@@ -512,7 +528,7 @@ export function CollaborationRequestSheet({
 
 const styles = StyleSheet.create({
   overlay: { flex: 1, justifyContent: 'flex-end' },
-  backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.45)' },
+  backdrop: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(0,0,0,0.45)' },
   sheet: {
     borderTopLeftRadius: theme.borderRadius.xl,
     borderTopRightRadius: theme.borderRadius.xl,

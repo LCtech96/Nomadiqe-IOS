@@ -1,6 +1,9 @@
 /**
  * Host: lista richieste di link affiliato da creator approvati (swipe).
  * Per ogni richiesta l'host inserisce la % da offrire e approva o rifiuta.
+ *
+ * DISATTIVATA in Fase 1 (non registrata in ProfileStack, sorgente conservato per il porting):
+ * affiliate_* non esistono in produzione.
  */
 
 import React, { useEffect, useState, useCallback } from 'react';
@@ -23,11 +26,11 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { AffiliateService, type AffiliateLinkRequestWithCreator } from '../../services/affiliate.service';
 import { theme } from '../../theme';
-import type { ProfileScreenProps } from '../../types/navigation';
+import type { DisabledProfileScreenProps } from '../../types/navigation';
 
 export default function AffiliateLinkRequestsScreen({
   navigation,
-}: ProfileScreenProps<'AffiliateLinkRequests'>) {
+}: DisabledProfileScreenProps<'AffiliateLinkRequests'>) {
   const { isDark } = useTheme();
   const { user, profile } = useAuth();
   const { t } = useI18n();

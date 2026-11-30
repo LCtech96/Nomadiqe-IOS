@@ -1,9 +1,17 @@
 /**
  * Create Post Screen
- * Pubblica un post con foto e descrizione (stato iniziale: in attesa di approvazione admin)
+ * Pubblica un post nel feed come il sito (components/create-post-dialog.tsx):
+ * - possono pubblicare Jolly, Creator verificati e Host abilitati (permissions.createPost)
+ * - foto (max 5) caricate su Cloudinary via POST /api/upload/cloudinary: se un upload
+ *   fallisce il post NON viene creato (niente post senza le foto scelte)
+ * - insert su `posts` con le colonne di produzione e approval_status 'pending':
+ *   il post compare nel feed dopo l'approvazione dell'admin (lo si dice all'utente)
+ * - Creator e Host scelgono il pubblico dell'offerta (target_audience: host | jolly | all)
+ * - nessun punto assegnato dal client (li assegna il server all'approvazione)
+ * Fase 2: video dei post (il sito applica il limite giornaliero via /api/video/*).
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -26,46 +34,66 @@ import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { PostsService } from '../../services/posts.service';
-import { supabase } from '../../services/supabase';
-import { getInvitedByMe } from '../../services/invitations.service';
-import { isHostAdvanced, HOST_ADVANCED_MIN_POINTS } from '../../constants/hostAdvanced';
+import { PostsService, MAX_POST_IMAGES } from '../../services/posts.service';
+import type { PostTargetAudience } from '../../types';
 import type { RootStackScreenProps } from '../../types/navigation';
 
-const BUCKET = 'posts';
+/** Foto scelta dalla galleria (mimeType/fileName servono all'upload multipart). */
+interface PickedImage {
+  uri: string;
+  mimeType?: string | null;
+  fileName?: string | null;
+}
+
+const TARGET_AUDIENCE_OPTIONS: { value: PostTargetAudience; label: string }[] = [
+  { value: 'host', label: 'Solo Host' },
+  { value: 'jolly', label: 'Solo Jolly' },
+  { value: 'all', label: 'Tutti' },
+];
+
+function errorMessage(err: unknown, fallback: string): string {
+  if (err && typeof err === 'object' && 'message' in err) {
+    const m = String((err as { message: unknown }).message || '');
+    if (m) return m;
+  }
+  return fallback;
+}
 
 export default function CreatePostScreen({
   navigation,
 }: RootStackScreenProps<'CreatePost'>) {
-  const { user, profile } = useAuth();
+  const { user, profile, permissions } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();
   const [description, setDescription] = useState('');
-  const [imageUri, setImageUri] = useState<string | null>(null);
-  const [imageBase64, setImageBase64] = useState<string | null>(null);
+  const [images, setImages] = useState<PickedImage[]>([]);
   const [loading, setLoading] = useState(false);
-  const [hostInvitedCount, setHostInvitedCount] = useState<number | null>(null);
+  const [progress, setProgress] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!user?.id || profile?.role !== 'host') {
-      setHostInvitedCount(null);
-      return;
-    }
-    getInvitedByMe(user.id, 'host')
-      .then((list) => setHostInvitedCount(list.length))
-      .catch(() => setHostInvitedCount(0));
-  }, [user?.id, profile?.role]);
+  const role = profile?.role ?? null;
+  const canPublish = permissions.createPost && PostsService.canRolePublish(role);
+  const usesTargetAudience = PostsService.roleUsesTargetAudience(role);
+  const autoApproved = PostsService.isAutoApproved(role, user?.email ?? profile?.email ?? null);
+  const [targetAudience, setTargetAudience] = useState<PostTargetAudience>(
+    PostsService.defaultTargetAudience(role)
+  );
 
+  // Pubblico predefinito come sul sito (host → tutti, creator → solo host)
   useEffect(() => {
-    if (profile?.role !== 'host' || hostInvitedCount === null) return;
-    if (!isHostAdvanced(hostInvitedCount, profile.points ?? 0)) {
-      Alert.alert(
-        t('createPost.hostAdvancedBlocked'),
-        t('createPost.hostAdvancedRequired', { points: HOST_ADVANCED_MIN_POINTS }),
-        [{ text: 'OK', onPress: () => navigation.goBack() }]
-      );
-    }
-  }, [profile?.role, profile?.points, hostInvitedCount, navigation, t]);
+    setTargetAudience(PostsService.defaultTargetAudience(role));
+  }, [role]);
+
+  // Ruolo non abilitato (la tab "+" è già nascosta: protezione in più, avviso una sola volta)
+  const blockedAlertShown = useRef(false);
+  useEffect(() => {
+    if (!profile || canPublish || blockedAlertShown.current) return;
+    blockedAlertShown.current = true;
+    Alert.alert(
+      'Non disponibile',
+      'Solo Host, Jolly e Creator approvati possono pubblicare offerte di collaborazione nel feed.',
+      [{ text: 'OK', onPress: () => navigation.goBack() }]
+    );
+  }, [profile, canPublish, navigation]);
 
   const backgroundColor = isDark
     ? theme.colors.dark.background
@@ -73,12 +101,19 @@ export default function CreatePostScreen({
   const textColor = isDark
     ? theme.colors.dark.label
     : theme.colors.light.label;
+  const secondaryColor = isDark
+    ? theme.colors.dark.secondaryLabel
+    : theme.colors.light.secondaryLabel;
   const placeholderColor = isDark
     ? theme.colors.dark.tertiaryLabel
     : theme.colors.light.tertiaryLabel;
   const insets = useSafeAreaInsets();
 
   const pickImage = async () => {
+    if (images.length >= MAX_POST_IMAGES) {
+      Alert.alert('Limite raggiunto', `Puoi caricare massimo ${MAX_POST_IMAGES} immagini.`);
+      return;
+    }
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (status !== 'granted') {
       Alert.alert('Permesso necessario', 'Abilita l\'accesso alla galleria per aggiungere una foto.');
@@ -89,97 +124,69 @@ export default function CreatePostScreen({
       allowsEditing: true,
       aspect: [4, 3],
       quality: 0.8,
-      base64: true,
     });
-    if (!result.canceled && result.assets[0]) {
-      setImageUri(result.assets[0].uri);
-      setImageBase64(result.assets[0].base64 ?? null);
+    const asset = !result.canceled ? result.assets[0] : undefined;
+    if (asset) {
+      setImages((prev) =>
+        prev.length >= MAX_POST_IMAGES
+          ? prev
+          : [...prev, { uri: asset.uri, mimeType: asset.mimeType ?? null, fileName: asset.fileName ?? null }]
+      );
     }
   };
 
-  const removeImage = () => {
-    setImageUri(null);
-    setImageBase64(null);
-  };
-
-  const uploadImage = async (): Promise<string | null> => {
-    if (!user) return null;
-    const ext = imageUri?.split('.').pop()?.toLowerCase() || 'jpg';
-    const path = `${user.id}/${Date.now()}.${ext}`;
-    try {
-      let body: Blob | ArrayBuffer;
-      if (imageBase64) {
-        const binary = atob(imageBase64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-        body = bytes.buffer;
-      } else if (imageUri) {
-        const response = await fetch(imageUri);
-        body = await response.blob();
-      } else {
-        return null;
-      }
-      const { data, error } = await supabase.storage
-        .from(BUCKET)
-        .upload(path, body, { contentType: 'image/jpeg', upsert: false });
-      if (error) {
-        console.error('Upload error:', error);
-        return null;
-      }
-      const { data: urlData } = supabase.storage.from(BUCKET).getPublicUrl(data.path);
-      return urlData?.publicUrl ?? null;
-    } catch (e) {
-      console.error('Upload error:', e);
-      return null;
-    }
+  const removeImage = (index: number) => {
+    setImages((prev) => prev.filter((_, i) => i !== index));
   };
 
   const handlePublish = async () => {
     const trimmed = description.trim();
-    if (!trimmed) {
-      Alert.alert('Descrizione richiesta', 'Scrivi qualcosa per il post.');
+    if (!trimmed && images.length === 0) {
+      Alert.alert('Contenuto richiesto', 'Inserisci almeno un testo o un\'immagine.');
       return;
     }
-    if (!user) return;
+    if (!user || !canPublish) return;
     setLoading(true);
     try {
-      let media: { type: 'image'; url: string }[] = [];
-      if (imageUri) {
-        const url = await uploadImage();
-        if (url) media.push({ type: 'image', url });
+      // 1. Foto su Cloudinary: al primo errore ci si ferma senza creare il post
+      const imageUrls: string[] = [];
+      for (let i = 0; i < images.length; i++) {
+        setProgress(
+          images.length > 1 ? `Caricamento foto ${i + 1} di ${images.length}…` : 'Caricamento foto…'
+        );
+        try {
+          imageUrls.push(await PostsService.uploadPostImage(images[i].uri, images[i]));
+        } catch (uploadError) {
+          console.error('Upload immagine post:', uploadError);
+          Alert.alert(
+            'Caricamento foto non riuscito',
+            `${errorMessage(uploadError, 'Errore di caricamento')}.\nIl post non è stato pubblicato: riprova.`
+          );
+          return;
+        }
       }
-      const role = profile?.role;
-      const hostOk =
-        role === 'host' &&
-        hostInvitedCount !== null &&
-        isHostAdvanced(hostInvitedCount, profile?.points ?? 0);
-      const visibility =
-        role === 'creator' || role === 'jolly' || hostOk ? 'public' : 'private';
+
+      // 2. Post (stesse colonne del sito)
+      setProgress('Pubblicazione…');
       await PostsService.createPost({
-        author_id: user.id,
+        authorId: user.id,
+        role,
+        email: user.email ?? profile?.email ?? null,
         content: trimmed,
-        media,
-        type: 'standard',
-        visibility,
+        images: imageUrls,
+        targetAudience: usesTargetAudience ? targetAudience : undefined,
       });
-      if (visibility === 'public') {
-        Alert.alert(
-          t('createPost.pendingTitle'),
-          role === 'host' ? t('createPost.pendingMessage') : t('createPost.creatorJollyPublicHint'),
-          [{ text: 'OK', onPress: () => navigation.goBack() }]
-        );
-      } else {
-        Alert.alert(
-          t('createPost.hostSuccessTitle'),
-          t('createPost.hostSuccessMessage'),
-          [{ text: 'OK', onPress: () => navigation.goBack() }]
-        );
-      }
+
+      Alert.alert(
+        autoApproved ? 'Pubblicato' : t('createPost.pendingTitle'),
+        autoApproved ? 'L\'offerta è ora visibile nel feed Home.' : t('createPost.pendingMessage'),
+        [{ text: 'OK', onPress: () => navigation.goBack() }]
+      );
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : 'Errore durante la pubblicazione';
-      Alert.alert('Errore', msg);
+      Alert.alert('Errore', errorMessage(e, 'Errore durante la pubblicazione'));
     } finally {
       setLoading(false);
+      setProgress(null);
     }
   };
 
@@ -195,6 +202,7 @@ export default function CreatePostScreen({
             style={styles.cancelButton}
             hitSlop={{ top: 16, bottom: 16, left: 16, right: 16 }}
             activeOpacity={0.7}
+            disabled={loading}
           >
             <Text style={[styles.cancelText, { color: theme.colors.primary.blue }]}>
               Annulla
@@ -204,28 +212,19 @@ export default function CreatePostScreen({
           <View style={styles.headerRight} />
         </View>
 
-        {/* Banner visibilità post */}
-        {profile?.role === 'creator' || profile?.role === 'jolly' ? (
+        {/* Banner: moderazione admin prima della pubblicazione */}
+        {autoApproved ? (
           <View style={[styles.visibilityBanner, { backgroundColor: 'rgba(52,199,89,0.12)', borderColor: 'rgba(52,199,89,0.4)' }]}>
             <Ionicons name="globe-outline" size={16} color="#34C759" />
             <Text style={[styles.visibilityBannerText, { color: '#34C759' }]}>
-              {t('createPost.creatorJollyPublicHint')}
-            </Text>
-          </View>
-        ) : profile?.role === 'host' &&
-          hostInvitedCount !== null &&
-          isHostAdvanced(hostInvitedCount, profile.points ?? 0) ? (
-          <View style={[styles.visibilityBanner, { backgroundColor: 'rgba(52,199,89,0.12)', borderColor: 'rgba(52,199,89,0.4)' }]}>
-            <Ionicons name="globe-outline" size={16} color="#34C759" />
-            <Text style={[styles.visibilityBannerText, { color: '#34C759' }]}>
-              {t('createPost.pendingMessage')}
+              Il post sarà pubblicato subito nel feed Home.
             </Text>
           </View>
         ) : (
           <View style={[styles.visibilityBanner, { backgroundColor: 'rgba(255,165,0,0.12)', borderColor: 'rgba(255,165,0,0.4)' }]}>
-            <Ionicons name="lock-closed-outline" size={16} color="#F5A623" />
+            <Ionicons name="time-outline" size={16} color="#F5A623" />
             <Text style={[styles.visibilityBannerText, { color: '#F5A623' }]}>
-              {t('createPost.hostSuccessMessage')}
+              {t('createPost.creatorJollyPublicHint')}
             </Text>
           </View>
         )}
@@ -236,6 +235,43 @@ export default function CreatePostScreen({
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
+          {/* Pubblico dell'offerta (creator/host, come sul sito) */}
+          {usesTargetAudience && (
+            <View style={[styles.audienceBox, { borderColor: placeholderColor }]}>
+              <Text style={[styles.audienceTitle, { color: textColor }]}>Visibilità dell'offerta</Text>
+              <Text style={[styles.audienceHint, { color: secondaryColor }]}>
+                Scegli a chi mostrare questa offerta nel feed Home.
+              </Text>
+              <View style={styles.audienceRow}>
+                {TARGET_AUDIENCE_OPTIONS.map((opt) => {
+                  const selected = targetAudience === opt.value;
+                  return (
+                    <TouchableOpacity
+                      key={opt.value}
+                      style={[
+                        styles.audienceChip,
+                        { borderColor: selected ? theme.colors.primary.blue : placeholderColor },
+                        selected && { backgroundColor: theme.colors.primary.blue },
+                      ]}
+                      onPress={() => setTargetAudience(opt.value)}
+                      disabled={loading}
+                      activeOpacity={0.8}
+                    >
+                      <Text
+                        style={[
+                          styles.audienceChipText,
+                          { color: selected ? '#fff' : textColor },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+          )}
+
           <TextInput
             style={[styles.input, { color: textColor }]}
             placeholder="Scrivi una descrizione..."
@@ -245,44 +281,71 @@ export default function CreatePostScreen({
             multiline
             textAlignVertical="top"
             blurOnSubmit={false}
+            editable={!loading}
           />
-          {imageUri ? (
-            <View style={styles.imageWrap}>
-              <Image source={{ uri: imageUri }} style={styles.preview} />
-              <TouchableOpacity
-                style={styles.removeImage}
-                onPress={removeImage}
-              >
-                <Ionicons name="close-circle" size={28} color={theme.colors.error} />
-              </TouchableOpacity>
-            </View>
-          ) : (
+
+          {images.length === 0 ? (
             <TouchableOpacity
               style={[styles.addPhoto, { borderColor: placeholderColor }]}
               onPress={pickImage}
+              disabled={loading}
             >
               <Ionicons name="image-outline" size={40} color={placeholderColor} />
               <Text style={[styles.addPhotoText, { color: placeholderColor }]}>
                 Aggiungi foto
               </Text>
             </TouchableOpacity>
+          ) : (
+            <>
+              <View style={styles.imagesGrid}>
+                {images.map((img, index) => (
+                  <View key={`${img.uri}-${index}`} style={styles.thumbWrap}>
+                    <Image source={{ uri: img.uri }} style={styles.thumb} />
+                    {!loading && (
+                      <TouchableOpacity
+                        style={styles.removeImage}
+                        onPress={() => removeImage(index)}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      >
+                        <Ionicons name="close-circle" size={24} color={theme.colors.error} />
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                ))}
+                {images.length < MAX_POST_IMAGES && (
+                  <TouchableOpacity
+                    style={[styles.thumbWrap, styles.addThumb, { borderColor: placeholderColor }]}
+                    onPress={pickImage}
+                    disabled={loading}
+                  >
+                    <Ionicons name="add" size={28} color={placeholderColor} />
+                  </TouchableOpacity>
+                )}
+              </View>
+              <Text style={[styles.imagesCount, { color: secondaryColor }]}>
+                {images.length}/{MAX_POST_IMAGES} foto
+              </Text>
+            </>
           )}
         </ScrollView>
 
         <View style={styles.footer}>
+          {progress ? (
+            <Text style={[styles.progressText, { color: secondaryColor }]}>{progress}</Text>
+          ) : null}
           <Button
             onPress={handlePublish}
             loading={loading}
-            disabled={loading}
+            disabled={loading || !canPublish}
             size="lg"
             style={styles.publishBtn}
           >
             {loading ? (
               <ActivityIndicator size="small" color="#fff" />
-            ) : profile?.role === 'creator' || profile?.role === 'jolly' ? (
-              t('createPost.publishButton')
+            ) : autoApproved ? (
+              'Pubblica'
             ) : (
-              t('createPost.publishButtonHost')
+              t('createPost.publishButton')
             )}
           </Button>
         </View>
@@ -316,6 +379,27 @@ const styles = StyleSheet.create({
     paddingHorizontal: theme.spacing.screenPadding,
     paddingBottom: theme.spacing.xl,
   },
+  audienceBox: {
+    borderWidth: 1,
+    borderRadius: theme.borderRadius.md,
+    padding: theme.spacing.sm,
+    marginTop: theme.spacing.sm,
+  },
+  audienceTitle: { ...theme.typography.subheadline, fontWeight: '600' },
+  audienceHint: { ...theme.typography.caption1, marginTop: 2 },
+  audienceRow: {
+    flexDirection: 'row',
+    gap: theme.spacing.sm,
+    marginTop: theme.spacing.sm,
+  },
+  audienceChip: {
+    flex: 1,
+    borderWidth: 1,
+    borderRadius: theme.borderRadius.md,
+    paddingVertical: theme.spacing.sm,
+    alignItems: 'center',
+  },
+  audienceChipText: { ...theme.typography.subheadline, fontWeight: '600' },
   input: {
     ...theme.typography.body,
     minHeight: Platform.OS === 'ios' ? 120 : 100,
@@ -325,17 +409,34 @@ const styles = StyleSheet.create({
     paddingVertical: theme.spacing.md,
     marginBottom: theme.spacing.lg,
   },
-  imageWrap: { position: 'relative', marginBottom: theme.spacing.lg },
-  preview: {
-    width: '100%',
+  imagesGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: theme.spacing.sm,
+  },
+  thumbWrap: {
+    width: '31%',
     aspectRatio: 4 / 3,
-    borderRadius: theme.borderRadius.lg,
+    position: 'relative',
+  },
+  thumb: {
+    width: '100%',
+    height: '100%',
+    borderRadius: theme.borderRadius.md,
+  },
+  addThumb: {
+    borderWidth: 2,
+    borderStyle: 'dashed',
+    borderRadius: theme.borderRadius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   removeImage: {
     position: 'absolute',
-    top: theme.spacing.sm,
-    right: theme.spacing.sm,
+    top: 4,
+    right: 4,
   },
+  imagesCount: { ...theme.typography.caption1, marginTop: theme.spacing.sm },
   addPhoto: {
     borderWidth: 2,
     borderStyle: 'dashed',
@@ -347,6 +448,11 @@ const styles = StyleSheet.create({
   addPhotoText: { ...theme.typography.subheadline, marginTop: theme.spacing.sm },
   footer: {
     padding: theme.spacing.screenPadding,
+  },
+  progressText: {
+    ...theme.typography.caption1,
+    textAlign: 'center',
+    marginBottom: theme.spacing.sm,
   },
   publishBtn: { width: '100%' },
   visibilityBanner: {

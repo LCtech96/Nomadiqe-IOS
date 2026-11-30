@@ -1,6 +1,9 @@
 /**
  * Admin Support Ticket Screen
  * Visualizza conversazione e permette di rispondere (notifica l'utente)
+ *
+ * DISATTIVATA in Fase 1 (non registrata in ProfileStack, sorgente conservato per il porting):
+ * solo admin; support_tickets* non esistono in produzione.
  */
 
 import React, { useState, useCallback } from 'react';
@@ -31,12 +34,12 @@ import {
   type SupportTicketWithDetails,
   type SupportTicketMessage,
 } from '../../services/support.service';
-import type { ProfileScreenProps } from '../../types/navigation';
+import type { DisabledProfileScreenProps } from '../../types/navigation';
 
 export default function AdminSupportTicketScreen({
   navigation,
   route,
-}: ProfileScreenProps<'AdminSupportTicket'>) {
+}: DisabledProfileScreenProps<'AdminSupportTicket'>) {
   const { ticketId } = route.params;
   const { profile } = useAuth();
   const { isDark } = useTheme();

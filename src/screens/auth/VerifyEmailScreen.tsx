@@ -1,113 +1,69 @@
 /**
  * Verify Email Screen
- * Messaggio "controlla la tua email" + pulsante per inviare di nuovo l'email di conferma
+ * Dopo la registrazione (POST /api/auth/register-approved) il sito invia un'email con
+ * il link /auth/verify-email?ct=...: la password si crea SUL SITO, poi si accede
+ * nell'app con email e password. Niente supabase.auth.resend/signUp: "Invia di nuovo"
+ * usa POST /api/auth/send-verification-email (stesso link con ct, nessun magic link,
+ * che con Supabase Auth v2.198 cancellerebbe la password).
  */
 
-import React, { useState } from 'react';
-import { View, Text, StyleSheet, Alert } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { StyleSheet, Alert, ScrollView } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
 
 import { Button } from '../../components/ui';
-import { useTheme } from '../../contexts/ThemeContext';
-import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
 import { AuthService } from '../../services/auth.service';
 import type { AuthScreenProps } from '../../types/navigation';
+import { useAuthTexts } from './authTexts';
+import { AuthStatusHeader, WebsitePasswordSteps, useAuthColors, useCooldown } from './AuthShared';
 
 export default function VerifyEmailScreen({ navigation, route }: AuthScreenProps<'VerifyEmail'>) {
-  const { isDark } = useTheme();
-  const { t } = useI18n();
-  const { email } = route.params;
+  const { t, tx, locale } = useAuthTexts();
+  const colors = useAuthColors();
+  const email = AuthService.normalizeEmail(route.params?.email ?? '');
   const [resending, setResending] = useState(false);
+  const [cooldown, startCooldown] = useCooldown();
 
-  const backgroundColor = isDark
-    ? theme.colors.dark.background
-    : theme.colors.light.background;
+  // L'email è appena partita: evita invii doppi immediati
+  useEffect(() => {
+    startCooldown(30);
+  }, [startCooldown]);
 
-  const textColor = isDark
-    ? theme.colors.dark.label
-    : theme.colors.light.label;
+  const onResend = async () => {
+    try {
+      setResending(true);
+      await AuthService.sendSignUpEmail(email, { locale });
+      startCooldown();
+      Alert.alert(t('common.success'), tx('auth.verify.resendSuccess'));
+    } catch {
+      Alert.alert(t('common.error'), tx('auth.verify.resendError'));
+    } finally {
+      setResending(false);
+    }
+  };
 
   return (
-    <SafeAreaView style={[styles.container, { backgroundColor }]}>
-      <View style={styles.content}>
-        {/* Icon */}
-        <View style={styles.iconContainer}>
-          <Ionicons
-            name="mail"
-            size={80}
-            color={theme.colors.primary.blue}
-          />
-        </View>
+    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
+      <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
+        <AuthStatusHeader icon="mail" title={tx('auth.verify.title')} />
+        <WebsitePasswordSteps email={email} />
 
-        {/* Header */}
-        <Text style={[styles.title, { color: textColor }]}>
-          {t('auth.verifyEmail')}
-        </Text>
-        <Text
-          style={[
-            styles.message,
-            {
-              color: isDark
-                ? theme.colors.dark.secondaryLabel
-                : theme.colors.light.secondaryLabel,
-            },
-          ]}
-        >
-          {t('auth.verifyEmailMessage')}
-        </Text>
-        <Text
-          style={[
-            styles.email,
-            { color: theme.colors.primary.blue },
-          ]}
-        >
-          {email}
-        </Text>
-
-        <Text
-          style={[
-            styles.instructions,
-            {
-              color: isDark
-                ? theme.colors.dark.tertiaryLabel
-                : theme.colors.light.tertiaryLabel,
-            },
-          ]}
-        >
-          {t('auth.verifyEmailInstructions')}
-        </Text>
-
-        <Button
-          onPress={async () => {
-            try {
-              setResending(true);
-              await AuthService.resendVerificationEmail(email);
-              Alert.alert(t('common.success'), t('auth.resendVerificationSuccess'));
-            } catch (e: any) {
-              Alert.alert(t('common.error'), e?.message ?? t('auth.resendVerificationError'));
-            } finally {
-              setResending(false);
-            }
-          }}
-          loading={resending}
-          disabled={resending}
-          variant="outline"
-          size="lg"
-          style={styles.resendButton}
-        >
-          {t('auth.resendVerificationEmail')}
+        <Button onPress={() => navigation.navigate('SignIn')} size="lg" style={styles.button}>
+          {tx('auth.verify.goToSignIn')}
         </Button>
 
         <Button
-          onPress={() => navigation.navigate('SignIn')}
+          onPress={onResend}
+          loading={resending}
+          disabled={resending || cooldown > 0 || !email}
+          variant="outline"
           size="lg"
           style={styles.button}
         >
-          {t('auth.backToSignIn')}
+          {cooldown > 0 ? tx('auth.resendIn', { seconds: cooldown }) : tx('auth.verify.resend')}
         </Button>
-      </View>
+      </ScrollView>
     </SafeAreaView>
   );
 }
@@ -117,42 +73,12 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   content: {
-    flex: 1,
-    alignItems: 'center',
+    flexGrow: 1,
     justifyContent: 'center',
     padding: theme.spacing.screenPadding,
   },
-  iconContainer: {
-    marginBottom: theme.spacing['3xl'],
-  },
-  title: {
-    ...theme.typography.largeTitle,
-    fontWeight: '700',
-    marginBottom: theme.spacing.md,
-    textAlign: 'center',
-  },
-  message: {
-    ...theme.typography.body,
-    textAlign: 'center',
-    marginBottom: theme.spacing.sm,
-  },
-  email: {
-    ...theme.typography.headline,
-    fontWeight: '600',
-    marginBottom: theme.spacing['2xl'],
-    textAlign: 'center',
-  },
-  instructions: {
-    ...theme.typography.subheadline,
-    textAlign: 'center',
-    marginBottom: theme.spacing.xl,
-    paddingHorizontal: theme.spacing.lg,
-  },
-  resendButton: {
-    width: '100%',
-    marginBottom: theme.spacing.md,
-  },
   button: {
     width: '100%',
+    marginBottom: theme.spacing.md,
   },
 });

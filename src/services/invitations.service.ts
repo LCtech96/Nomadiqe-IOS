@@ -1,12 +1,17 @@
 /**
  * Invitations Service
  * Invita host / Invita creator: genera link univoci e gestisce invitati
+ *
+ * Fase 2: la tabella invitations non esiste in produzione e nessuna schermata usa
+ * questo servizio; gli inviti del sito passano dai codici referral (/api/referral/*).
  */
 
 import { supabase } from './supabase';
+import { config } from '../constants/config';
+import { PROFILE_PUBLIC_COLUMNS } from './profiles.service';
 import type { UserProfile } from '../types';
 
-const INVITE_BASE_URL = 'https://nomadiqe.app/invite';
+const INVITE_BASE_URL = `${config.website.baseUrl}/invite`;
 const ALPHANUM = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function generateInviteCode(): string {
@@ -117,15 +122,16 @@ export async function getInvitedByMe(
   if (list.length === 0) return list as InvitationWithInvited[];
 
   const ids = list.map((i) => i.invited_id).filter(Boolean) as string[];
+  // select('*') su profiles è negato in produzione (colonne PII)
   const { data: profiles } = await supabase
     .from('profiles')
-    .select('*')
+    .select(PROFILE_PUBLIC_COLUMNS)
     .in('id', ids);
 
-  const profileMap = new Map((profiles || []).map((p) => [p.id, p]));
+  const profileMap = new Map(((profiles as unknown as UserProfile[]) || []).map((p) => [p.id, p]));
 
   return list.map((inv) => ({
     ...inv,
-    invited: inv.invited_id ? (profileMap.get(inv.invited_id) as UserProfile) : null,
+    invited: inv.invited_id ? profileMap.get(inv.invited_id) ?? null : null,
   })) as InvitationWithInvited[];
 }

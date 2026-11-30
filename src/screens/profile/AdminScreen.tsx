@@ -1,6 +1,9 @@
 /**
  * Admin Screen
  * Solo per lucacorrao1996@gmail.com: approva/rifiuta post e commenti in attesa
+ *
+ * DISATTIVATA in Fase 1 (non registrata in ProfileStack, sorgente conservato per il porting):
+ * solo admin; in produzione la moderazione si fa dal pannello admin del sito (property_media e le RPC dei media non esistono).
  */
 
 import React, { useState, useEffect } from 'react';
@@ -36,13 +39,13 @@ import { formatRelativeTime } from '../../utils/formatters';
 import { STRUCTURE_OPPORTUNITIES } from '../../constants/creator';
 import type { Post, PostComment } from '../../types';
 import type { UserProfile } from '../../types';
-import type { ProfileScreenProps } from '../../types/navigation';
+import type { DisabledProfileScreenProps } from '../../types/navigation';
 
 type Tab = 'posts' | 'comments' | 'bio' | 'support' | 'media' | 'creators';
 
 export default function AdminScreen({
   navigation,
-}: ProfileScreenProps<'Admin'>) {
+}: DisabledProfileScreenProps<'Admin'>) {
   const { user } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();

@@ -1,9 +1,13 @@
 /**
  * Messages List Screen
  * Lista conversazioni (ultimo messaggio, non letti)
+ *
+ * Fase 1 (backend di produzione): dati da GET /api/messages?view=conversations del sito
+ * (MessagesService; la tabella messages non è accessibile dall'app). La lista si ricarica
+ * a ogni ritorno sulla schermata (niente realtime: i conteggi non letti si aggiornano così).
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useCallback } from 'react';
 import {
   View,
   Text,
@@ -15,6 +19,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import { useFocusEffect } from '@react-navigation/native';
 
 import { Avatar } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
@@ -32,23 +37,28 @@ export default function MessagesListScreen({
   const [conversations, setConversations] = useState<ConversationPreview[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
 
   const load = async () => {
     if (!user?.id) return;
     try {
       const data = await MessagesService.getConversations(user.id);
       setConversations(data);
+      setLoadError(false);
     } catch (e) {
-      console.error(e);
+      console.warn('[messages] conversazioni non caricate:', (e as Error)?.message);
+      setLoadError(true);
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
   };
 
-  useEffect(() => {
-    load();
-  }, [user?.id]);
+  useFocusEffect(
+    useCallback(() => {
+      load();
+    }, [user?.id])
+  );
 
   const onRefresh = () => {
     setRefreshing(true);
@@ -95,7 +105,9 @@ export default function MessagesListScreen({
         ListEmptyComponent={
           <View style={styles.empty}>
             <Ionicons name="chatbubbles-outline" size={48} color={secondary} />
-            <Text style={[styles.emptyText, { color: secondary }]}>Nessuna conversazione</Text>
+            <Text style={[styles.emptyText, { color: secondary }]}>
+              {loadError ? 'Impossibile caricare i messaggi. Trascina per riprovare.' : 'Nessuna conversazione'}
+            </Text>
           </View>
         }
         renderItem={({ item }) => (

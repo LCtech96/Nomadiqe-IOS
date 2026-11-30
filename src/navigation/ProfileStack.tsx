@@ -1,6 +1,22 @@
 /**
  * Profile Stack Navigation
  * Stack per profilo, settings, dashboard
+ *
+ * Fase 1 (backend di produzione): NON sono registrate, e quindi non raggiungibili,
+ * le schermate costruite su tabelle che in produzione non esistono o solo admin.
+ * I file restano nel repo per il porting futuro (tipi in DisabledProfileStackParamList):
+ *  - AdminScreen, AdminSupportTicketScreen → solo admin; la moderazione si fa dal pannello admin del sito
+ *  - RequestSupportScreen, SupportConversationScreen → support_tickets* assenti
+ *    (l'assistenza è un link email/sito in Impostazioni)
+ *  - AffiliateLinkRequestsScreen → affiliate_* assenti
+ *  - HostTravelerLinkScreen → traveler_booking_links assente
+ *  - JollyProductListScreen, JollyMyProductsScreen → jolly_products assente
+ *
+ * Registrate ma adattate alla produzione:
+ *  - MessagesList / NewConversation / Conversation → /api/messages del sito (messages senza grant per l'app)
+ *  - Notifications → /api/notifications/inbox del sito (notifications senza grant per l'app)
+ *  - HostStructure / HostStructureView / EditStructure / NewPropertyOnboarding → lettura di properties +
+ *    scritture via /api/properties/* (forma ridotta: video, calendario e iCal → "Gestisci dal sito")
  */
 
 import React from 'react';
@@ -8,7 +24,6 @@ import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { ProfileStackParamList } from '../types/navigation';
 
 import ProfileScreen from '../screens/profile/ProfileScreen';
-import AdminScreen from '../screens/profile/AdminScreen';
 import DashboardScreen from '../screens/profile/DashboardScreen';
 import HostStructureScreen from '../screens/host/HostStructureScreen';
 import HostStructureViewScreen from '../screens/host/HostStructureViewScreen';
@@ -21,15 +36,8 @@ import ConversationScreen from '../screens/messages/ConversationScreen';
 
 import SettingsScreen from '../screens/profile/SettingsScreen';
 import EditProfileScreen from '../screens/profile/EditProfileScreen';
-import RequestSupportScreen from '../screens/profile/RequestSupportScreen';
-import SupportConversationScreen from '../screens/profile/SupportConversationScreen';
-import AdminSupportTicketScreen from '../screens/profile/AdminSupportTicketScreen';
 import HostCollaborationRequestDetailScreen from '../screens/profile/HostCollaborationRequestDetailScreen';
-import HostTravelerLinkScreen from '../screens/profile/HostTravelerLinkScreen';
 import ViewUserProfileScreen from '../screens/profile/ViewUserProfileScreen';
-import AffiliateLinkRequestsScreen from '../screens/profile/AffiliateLinkRequestsScreen';
-import JollyProductListScreen from '../screens/jolly/JollyProductListScreen';
-import JollyMyProductsScreen from '../screens/jolly/JollyMyProductsScreen';
 import PostDetailScreen from '../screens/home/PostDetailScreen';
 
 const Stack = createNativeStackNavigator<ProfileStackParamList>();
@@ -45,21 +53,13 @@ export function ProfileStack() {
       <Stack.Screen name="Profile" component={ProfileScreen} />
       <Stack.Screen name="EditProfile" component={EditProfileScreen} />
       <Stack.Screen name="Settings" component={SettingsScreen} />
-      <Stack.Screen name="RequestSupport" component={RequestSupportScreen} />
-      <Stack.Screen name="SupportConversation" component={SupportConversationScreen} />
       <Stack.Screen name="Dashboard" component={DashboardScreen} />
       <Stack.Screen name="HostCollaborationRequestDetail" component={HostCollaborationRequestDetailScreen} />
-      <Stack.Screen name="HostTravelerLink" component={HostTravelerLinkScreen} />
       <Stack.Screen name="ViewUserProfile" component={ViewUserProfileScreen} />
-      <Stack.Screen name="AffiliateLinkRequests" component={AffiliateLinkRequestsScreen} />
-      <Stack.Screen name="JollyProductList" component={JollyProductListScreen} />
-      <Stack.Screen name="JollyMyProducts" component={JollyMyProductsScreen} />
       <Stack.Screen name="HostStructure" component={HostStructureScreen} />
       <Stack.Screen name="HostStructureView" component={HostStructureViewScreen} />
       <Stack.Screen name="EditStructure" component={EditStructureScreen} />
       <Stack.Screen name="NewPropertyOnboarding" component={NewPropertyOnboardingScreen} />
-      <Stack.Screen name="Admin" component={AdminScreen} />
-      <Stack.Screen name="AdminSupportTicket" component={AdminSupportTicketScreen} />
       <Stack.Screen name="MessagesList" component={MessagesListScreen} />
       <Stack.Screen name="NewConversation" component={NewConversationScreen} />
       <Stack.Screen name="Conversation" component={ConversationScreen} />

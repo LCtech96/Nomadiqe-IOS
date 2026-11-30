@@ -1,6 +1,11 @@
 /**
  * Host Base Price Screen
- * Nona fase onboarding host: imposta prezzo base per i giorni feriali
+ * Nona fase onboarding host: imposta prezzo base per i giorni feriali e CREA la struttura
+ * con POST /api/properties/create (dati raccolti nel PropertyOnboardingContext):
+ * name, property_type (enum di produzione), address/city/country (+ coordinate best-effort),
+ * price_per_night, max_guests, bedrooms, bathrooms, amenities, images (URL Cloudinary, copertina prima).
+ * Va fatto prima di /api/onboarding/complete: la route consente la creazione al ruolo host e, dopo il
+ * completamento, solo con il toggle admin dashboard_enabled.
  */
 
 import React, { useState } from 'react';
@@ -11,6 +16,7 @@ import {
   ScrollView,
   TextInput,
   TouchableOpacity,
+  Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -18,18 +24,25 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { usePropertyOnboarding } from '../../contexts/PropertyOnboardingContext';
 import { theme } from '../../theme';
-import { PropertiesService } from '../../services/properties.service';
+import { OnboardingService } from '../../services/onboarding.service';
+import {
+  amenitiesToDbValues,
+  structureTypeToApiPropertyType,
+} from '../../constants/propertyOnboarding';
 import type { OnboardingScreenProps } from '../../types/navigation';
 
 export default function HostBasePriceScreen({
   navigation,
-  route,
 }: OnboardingScreenProps<'HostBasePrice'>) {
-  const { propertyId } = route.params;
   const { isDark } = useTheme();
   const { t } = useI18n();
-  const [basePrice, setBasePrice] = useState<string>('');
+  const { state, setBasePriceWeekday, setPropertyId } = usePropertyOnboarding();
+  const [basePrice, setBasePrice] = useState<string>(
+    state.basePriceWeekday > 0 ? String(state.basePriceWeekday) : ''
+  );
+  const [saving, setSaving] = useState(false);
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
@@ -38,13 +51,66 @@ export default function HostBasePriceScreen({
   const value = basePrice ? Math.max(0, parseFloat(basePrice.replace(',', '.')) || 0) : 0;
 
   const handleContinue = async () => {
-    if (!propertyId || value <= 0) return;
+    if (value <= 0 || saving) return;
+    setBasePriceWeekday(value);
+
+    // Struttura già creata (l'utente è tornato indietro dall'ultimo passo): niente duplicati
+    if (state.propertyId) {
+      navigation.navigate('HostOnboarding');
+      return;
+    }
+
+    const name = state.propertyTitle.trim() || t('propertyOnboarding.myStructure');
+    const street = state.address.trim();
+    const city = state.city.trim();
+    const country = state.country.trim();
+    if (!street || !city || !country) {
+      // Dati obbligatori mancanti (es. stato perso): si torna al passo con indirizzo e città
+      Alert.alert(
+        t('common.error'),
+        t('propertyOnboarding.missingLocation', { defaultValue: 'Inserisci indirizzo, città e paese della struttura.' })
+      );
+      navigation.navigate('HostPropertyBasicInfo');
+      return;
+    }
+
+    setSaving(true);
     try {
-      await PropertiesService.updateProperty(propertyId, {
-        base_price_per_night: value,
+      // Coordinate per la mappa (come il sito): indirizzo completo, poi solo città + paese
+      const coords =
+        (await OnboardingService.geocode([street, city, country].join(', '))) ??
+        (await OnboardingService.geocode(`${city}, ${country}`));
+
+      // Copertina come prima immagine
+      const images = [...state.images];
+      if (state.coverIndex > 0 && state.coverIndex < images.length) {
+        const [cover] = images.splice(state.coverIndex, 1);
+        images.unshift(cover);
+      }
+
+      const property = await OnboardingService.createProperty({
+        name,
+        property_type: structureTypeToApiPropertyType(state.structureType),
+        address: [street, city, country].join(', '),
+        city,
+        country,
+        latitude: coords?.latitude ?? null,
+        longitude: coords?.longitude ?? null,
+        price_per_night: value,
+        max_guests: state.guests,
+        bedrooms: state.bedrooms,
+        bathrooms: state.bathrooms,
+        amenities: amenitiesToDbValues(state.amenities),
+        images,
+        booking_type: 'request',
       });
-    } catch (_) {}
-    navigation.navigate('HostOnboarding');
+      setPropertyId(property.id);
+      navigation.navigate('HostOnboarding');
+    } catch (e: unknown) {
+      Alert.alert(t('common.error'), (e as Error)?.message || t('onboarding.saveError'));
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -95,7 +161,8 @@ export default function HostBasePriceScreen({
           onPress={handleContinue}
           size="lg"
           style={styles.button}
-          disabled={value <= 0}
+          loading={saving}
+          disabled={value <= 0 || saving}
         >
           {t('onboarding.continue')}
         </Button>

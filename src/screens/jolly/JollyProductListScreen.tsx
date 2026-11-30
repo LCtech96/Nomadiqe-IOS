@@ -1,6 +1,9 @@
 /**
  * Catalogo prodotti di un Jolly (prodotti per la casa / e-commerce)
  * Visibile da host/altri dalla card KOL&BED
+ *
+ * DISATTIVATA in Fase 1 (non registrata in ProfileStack, sorgente conservato per il porting):
+ * jolly_products non esiste in produzione.
  */
 
 import React, { useEffect, useState } from 'react';
@@ -21,13 +24,13 @@ import { useI18n } from '../../contexts/I18nContext';
 import { ProfilesService } from '../../services/profiles.service';
 import { JollyService, type JollyProduct } from '../../services/jolly.service';
 import { theme } from '../../theme';
-import type { ProfileScreenProps } from '../../types/navigation';
+import type { DisabledProfileScreenProps } from '../../types/navigation';
 import type { UserProfile } from '../../types';
 
 export default function JollyProductListScreen({
   navigation,
   route,
-}: ProfileScreenProps<'JollyProductList'>) {
+}: DisabledProfileScreenProps<'JollyProductList'>) {
   const { jollyId } = route.params;
   const { isDark } = useTheme();
   const { t } = useI18n();

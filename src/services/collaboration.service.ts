@@ -1,260 +1,264 @@
 /**
- * Collaboration requests: host ↔ creator/jolly (KOL&BED)
- * Host o creator possono avviare la richiesta (swipe). L'host guadagna punti accettando richieste da creator.
+ * Richieste di collaborazione KOL&BED (host ↔ creator/jolly).
+ *
+ * Fase 1 (backend di produzione):
+ * - `host_creator_collaboration_requests` in produzione ha solo id, host_id, creator_id,
+ *   property_id, created_at (+ colonne dettagli lato server): NON esistono status,
+ *   initiated_by, request_extras, preferred_dates_*, kolbed_partial_type… Non ha policy
+ *   UPDATE (gli update dal client non toccano nessuna riga) e l'INSERT è consentito solo
+ *   all'host (host_id = auth.uid()).
+ * - Lo stato delle richieste vive nella tabella unificata `collaboration_requests`,
+ *   gestita SOLO dalle API del sito (Bearer Supabase, vedi services/api.ts):
+ *     GET  /api/collaborations/mine          → lista (utente initiator o target)
+ *     GET  /api/collaborations/[id]          → dettaglio
+ *     POST /api/collaborations/[id]/action   → accept / reject / cancel
+ *     POST /api/collaborations/request       → host → creator/jolly
+ *     POST /api/kol-bed/creator-request      → creator → host
+ * - I punti li assegna il server (nessuna chiamata a points.service).
+ * - Fase 2: controproposte (propose), firma, biglietti e calendario (wizard in 5 step)
+ *   restano sul sito: l'app mostra il link alla pagina della collaborazione.
  */
 
 import { supabase } from './supabase';
-import { awardPoints } from './points.service';
+import { apiGet, apiPost } from './api';
+import { config } from '../constants/config';
 import type { UserProfile } from '../types';
 
-export type InitiatedBy = 'host' | 'creator';
-export type CollaborationStatus = 'pending' | 'accepted' | 'rejected';
+/** Stati della tabella unificata collaboration_requests (lib/collab-funnel.ts del sito). */
+export type CollaborationStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'cancelled'
+  | 'negotiation'
+  | 'contract_pending'
+  | 'active'
+  | 'completed'
+  | 'expired';
 
-export interface CollaborationRequest {
+/** Azioni che l'app esegue in Fase 1 via POST /api/collaborations/[id]/action. */
+export type CollaborationAction = 'accept' | 'reject' | 'cancel';
+
+/** Profilo pubblico della controparte (public_profiles lato sito). */
+export interface CollaborationCounterpart {
   id: string;
-  host_id: string;
-  creator_id: string;
-  initiated_by?: InitiatedBy | null;
-  status?: CollaborationStatus | null;
+  full_name?: string | null;
+  username?: string | null;
+  role?: string | null;
+  avatar_url?: string | null;
+  bio?: string | null;
+}
+
+/** Elemento di GET /api/collaborations/mine. */
+export interface CollaborationItem {
+  id: string;
+  direction: string | null;
+  status: CollaborationStatus | null;
+  current_step: number | null;
+  goal: string | null;
+  message: string | null;
+  requested_start_date: string | null;
+  requested_end_date: string | null;
+  requested_nights: number | null;
   created_at: string;
-  preferred_dates_from?: string | null;
-  preferred_dates_to?: string | null;
-  accessory_services?: string[] | null;
-  paid_collaboration?: boolean | null;
-  description?: string | null;
-  kolbed_partial_type?: string | null;
-  content_quantity_desired?: string | null;
   updated_at?: string | null;
-  request_extras?: CollaborationRequestExtras | Record<string, unknown> | null;
+  expires_at?: string | null;
+  viewer: { role: 'initiator' | 'target' };
+  counterpart: CollaborationCounterpart | null;
+  counterpart_role: string | null;
 }
 
-export interface CollaborationRequestWithCreator extends CollaborationRequest {
-  creator?: UserProfile | null;
+/** Riga collab restituita da GET /api/collaborations/[id] (solo i campi usati dall'app). */
+export interface CollaborationRow {
+  id: string;
+  initiator_id: string;
+  target_id: string;
+  initiator_role: string | null;
+  target_role: string | null;
+  direction: string | null;
+  status: CollaborationStatus | null;
+  current_step?: number | null;
+  goal?: string | null;
+  message?: string | null;
+  requested_start_date?: string | null;
+  requested_end_date?: string | null;
+  requested_nights?: number | null;
+  offer_covers_travel_costs?: boolean | null;
+  offer_travel_budget_notes?: string | null;
+  created_at: string;
+  updated_at?: string | null;
+  expires_at?: string | null;
 }
 
-export type KolbedPartialType = 'cleaning_only' | '50_discount' | 'full' | 'half_coverage';
-
-/** Extra inviati alla creazione della richiesta (JSON su DB: request_extras) */
-export interface CollaborationRequestExtras {
-  cover_flights?: boolean;
-  selected_jolly_ids?: string[];
-  notes?: string;
-  /** Struttura per cui si chiede la collaborazione (creator → host) */
-  property_id?: string;
-  /** Date ISO yyyy-MM-dd selezionate nel calendario */
-  requested_dates?: string[];
+/** Risposta di GET /api/collaborations/[id]. */
+export interface CollaborationDetail {
+  collab: CollaborationRow;
+  initiator: CollaborationCounterpart | null;
+  target: CollaborationCounterpart | null;
+  viewer: { id: string; role: 'initiator' | 'target' };
 }
 
-export interface CollaborationRequestDetails {
-  preferred_dates_from?: string | null;
-  preferred_dates_to?: string | null;
-  accessory_services?: string[];
-  paid_collaboration?: boolean;
-  description?: string | null;
-  kolbed_partial_type?: KolbedPartialType | null;
-  content_quantity_desired?: string | null;
+/** Struttura attiva di un host (selezione nella richiesta di collaborazione). */
+export interface CollaborationPropertyOption {
+  id: string;
+  title: string | null;
+  name: string | null;
+  city: string | null;
 }
 
-function extrasPayload(extras?: CollaborationRequestExtras): Record<string, unknown> | undefined {
-  if (!extras) return undefined;
-  const out: Record<string, unknown> = {};
-  if (extras.cover_flights !== undefined) out.cover_flights = extras.cover_flights;
-  if (extras.selected_jolly_ids?.length) out.selected_jolly_ids = extras.selected_jolly_ids;
-  if (extras.notes) out.notes = extras.notes;
-  if (extras.property_id) out.property_id = extras.property_id;
-  if (extras.requested_dates?.length) out.requested_dates = extras.requested_dates;
-  return Object.keys(out).length ? out : undefined;
+/** Dati opzionali inviati con una nuova richiesta. */
+export interface CollaborationRequestInput {
+  message?: string;
+  /** ISO yyyy-MM-dd */
+  requestedStartDate?: string;
+  /** ISO yyyy-MM-dd */
+  requestedEndDate?: string;
+  requestedNights?: number;
 }
 
-async function insertCollaborationRequest(payload: Record<string, unknown>): Promise<CollaborationRequest> {
-  let { data, error } = await supabase
-    .from('host_creator_collaboration_requests')
-    .insert(payload)
-    .select()
-    .single();
-  if (error && payload.request_extras && (String(error.message).includes('request_extras') || error.code === 'PGRST204')) {
-    const retry = { ...payload };
-    delete retry.request_extras;
-    ({ data, error } = await supabase.from('host_creator_collaboration_requests').insert(retry).select().single());
-  }
-  if (error) throw error;
-  return data as CollaborationRequest;
+/** Stati finali: nessuna azione possibile. */
+const CLOSED_STATUSES: CollaborationStatus[] = ['rejected', 'cancelled', 'expired', 'completed'];
+
+/** Etichette degli stati (it/en: le chiavi i18n non coprono ancora la tabella unificata). */
+const STATUS_LABELS: Record<'it' | 'en', Record<CollaborationStatus, string>> = {
+  it: {
+    pending: 'In attesa',
+    approved: 'Accordo in corso',
+    negotiation: 'Accordo in corso',
+    contract_pending: 'Contratto in corso',
+    active: 'Attiva',
+    completed: 'Completata',
+    rejected: 'Rifiutata',
+    cancelled: 'Annullata',
+    expired: 'Scaduta',
+  },
+  en: {
+    pending: 'Pending',
+    approved: 'Agreement in progress',
+    negotiation: 'Agreement in progress',
+    contract_pending: 'Contract in progress',
+    active: 'Active',
+    completed: 'Completed',
+    rejected: 'Rejected',
+    cancelled: 'Cancelled',
+    expired: 'Expired',
+  },
+};
+
+/** Etichetta leggibile dello stato di una collaborazione. */
+export function collaborationStatusLabel(status: CollaborationStatus | null | undefined, locale: string): string {
+  const labels = locale === 'it' ? STATUS_LABELS.it : STATUS_LABELS.en;
+  return labels[(status ?? 'pending') as CollaborationStatus] ?? String(status ?? '');
 }
 
 export class CollaborationService {
   /**
-   * Jolly con cui l'host ha già una collaborazione accettata.
+   * Collaborazioni dell'utente loggato (come initiator o target) da GET /api/collaborations/mine.
+   * Se la tabella unificata non esiste ancora il sito risponde con items vuoti.
    */
-  static async getAcceptedJollyProfilesForHost(hostId: string): Promise<UserProfile[]> {
-    const { data: rows, error } = await supabase
-      .from('host_creator_collaboration_requests')
-      .select('creator_id')
-      .eq('host_id', hostId)
-      .eq('status', 'accepted');
-    if (error) throw error;
-    const ids = [...new Set((rows || []).map((r: { creator_id: string }) => r.creator_id))];
-    if (ids.length === 0) return [];
-    const { data: profiles, error: pErr } = await supabase
-      .from('profiles')
-      .select('*')
-      .in('id', ids)
-      .eq('role', 'jolly');
-    if (pErr) throw pErr;
-    return (profiles || []) as UserProfile[];
+  static async getMyCollaborations(limit = 100): Promise<CollaborationItem[]> {
+    const res = await apiGet<{ items?: CollaborationItem[] }>('/api/collaborations/mine', { limit });
+    return Array.isArray(res?.items) ? res.items : [];
   }
 
-  /**
-   * Host richiede collaborazione a un creator/jolly (swipe destra).
-   * Inserisce con initiated_by='host'. Il trigger DB notifica il creator.
-   */
-  static async requestCollaboration(hostId: string, creatorId: string): Promise<CollaborationRequest> {
-    return CollaborationService.requestCollaborationWithExtras(hostId, creatorId, undefined);
-  }
-
-  static async requestCollaborationWithExtras(
-    hostId: string,
-    creatorId: string,
-    extras?: CollaborationRequestExtras
-  ): Promise<CollaborationRequest> {
-    const payload: Record<string, unknown> = {
-      host_id: hostId,
-      creator_id: creatorId,
-      initiated_by: 'host',
-      status: 'pending',
+  /** Dettaglio di una collaborazione (id della tabella unificata) da GET /api/collaborations/[id]. */
+  static async getCollaborationById(id: string): Promise<CollaborationDetail | null> {
+    const res = await apiGet<Partial<CollaborationDetail>>(`/api/collaborations/${encodeURIComponent(id)}`);
+    if (!res?.collab || !res.viewer) return null;
+    return {
+      collab: res.collab,
+      initiator: res.initiator ?? null,
+      target: res.target ?? null,
+      viewer: res.viewer,
     };
-    const ex = extrasPayload(extras);
-    if (ex) payload.request_extras = ex;
-    return insertCollaborationRequest(payload);
   }
 
   /**
-   * Creator richiede collaborazione a un host (swipe destra). L'host potrà accettare e guadagnare punti.
+   * Accetta / rifiuta / annulla via POST /api/collaborations/[id]/action.
+   * Le regole (solo il destinatario accetta/rifiuta una richiesta in attesa, ecc.) le applica
+   * il server: in caso di transizione non valida lancia ApiError con il messaggio del sito.
    */
-  static async creatorRequestCollaboration(creatorId: string, hostId: string): Promise<CollaborationRequest> {
-    return CollaborationService.creatorRequestCollaborationWithExtras(creatorId, hostId, undefined);
+  static async performAction(id: string, action: CollaborationAction): Promise<void> {
+    await apiPost(`/api/collaborations/${encodeURIComponent(id)}/action`, { action });
   }
 
-  static async creatorRequestCollaborationWithExtras(
+  /** L'utente può accettare/rifiutare: è il destinatario e la richiesta è in attesa (step 1). */
+  static canRespond(item: { status: CollaborationStatus | null; viewer: { role: 'initiator' | 'target' } }): boolean {
+    return item.viewer.role === 'target' && (item.status ?? 'pending') === 'pending';
+  }
+
+  /** Collaborazione ancora aperta (non rifiutata/annullata/scaduta/completata). */
+  static isOpen(status: CollaborationStatus | null | undefined): boolean {
+    return !CLOSED_STATUSES.includes((status ?? 'pending') as CollaborationStatus);
+  }
+
+  /** Pagina del sito dove gestire la collaborazione (controproposte, firma, biglietti…). */
+  static websiteUrl(id?: string | null): string {
+    const base = `${config.website.baseUrl}/collaborations`;
+    return id ? `${base}/${encodeURIComponent(id)}` : base;
+  }
+
+  /**
+   * Host → creator/jolly: POST /api/collaborations/request.
+   * Il server verifica i ruoli, evita i duplicati (400 "Hai già richiesto…"), scrive anche nella
+   * tabella unificata e notifica il destinatario. `propertyId` è obbligatorio se l'host ha più
+   * di una struttura attiva.
+   */
+  static async hostRequestCollaboration(
     creatorId: string,
-    hostId: string,
-    extras?: CollaborationRequestExtras
-  ): Promise<CollaborationRequest> {
-    const payload: Record<string, unknown> = {
-      host_id: hostId,
-      creator_id: creatorId,
-      initiated_by: 'creator',
-      status: 'pending',
-    };
-    const dates = extras?.requested_dates?.length
-      ? [...extras.requested_dates].sort()
-      : [];
-    if (dates.length > 0) {
-      payload.preferred_dates_from = dates[0];
-      payload.preferred_dates_to = dates[dates.length - 1];
-    }
-    const ex = extrasPayload(extras);
-    if (ex) payload.request_extras = ex;
-    return insertCollaborationRequest(payload);
-  }
-
-  /**
-   * Richieste in entrata per l'host (inviate da creator), in attesa di accettazione.
-   */
-  static async getPendingRequestsToHost(hostId: string): Promise<CollaborationRequestWithCreator[]> {
-    const { data: requests, error } = await supabase
-      .from('host_creator_collaboration_requests')
-      .select('*')
-      .eq('host_id', hostId)
-      .eq('initiated_by', 'creator')
-      .eq('status', 'pending')
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    const list = (requests || []) as CollaborationRequest[];
-    if (list.length === 0) return [];
-    const creatorIds = [...new Set(list.map((r) => r.creator_id))];
-    const { data: profiles } = await supabase
-      .from('profiles')
-      .select('*')
-      .in('id', creatorIds);
-    const profileMap = new Map<string, UserProfile>();
-    (profiles || []).forEach((p) => profileMap.set(p.id, p as UserProfile));
-    return list.map((r) => ({
-      ...r,
-      creator: profileMap.get(r.creator_id) ?? null,
-    }));
-  }
-
-  /**
-   * Host accetta una richiesta inviata da un creator → aggiorna status e assegna punti all'host.
-   */
-  static async hostAcceptCollaborationRequest(requestId: string, hostId: string): Promise<void> {
-    const { data: req, error: fetchErr } = await supabase
-      .from('host_creator_collaboration_requests')
-      .select('id, initiated_by, status')
-      .eq('id', requestId)
-      .eq('host_id', hostId)
-      .single();
-    if (fetchErr || !req) throw fetchErr || new Error('Request not found');
-    if ((req as CollaborationRequest).initiated_by !== 'creator' || (req as CollaborationRequest).status !== 'pending') {
-      throw new Error('Solo le richieste inviate da creator in attesa possono essere accettate');
-    }
-    const { error: updateErr } = await supabase
-      .from('host_creator_collaboration_requests')
-      .update({ status: 'accepted' })
-      .eq('id', requestId)
-      .eq('host_id', hostId);
-    if (updateErr) throw updateErr;
-    await awardPoints(hostId, 'host_accept_collaboration');
-  }
-
-  /**
-   * Host rifiuta una richiesta inviata da un creator.
-   */
-  static async hostRejectCollaborationRequest(requestId: string, hostId: string): Promise<void> {
-    const { error } = await supabase
-      .from('host_creator_collaboration_requests')
-      .update({ status: 'rejected' })
-      .eq('id', requestId)
-      .eq('host_id', hostId)
-      .eq('initiated_by', 'creator')
-      .eq('status', 'pending');
-    if (error) throw error;
-  }
-
-  /**
-   * Host: controfferta gialla — accetta con copertura parziale costi o sconto (kolbed_partial_type).
-   */
-  static async hostCounterOfferCollaboration(
-    requestId: string,
-    hostId: string,
-    partialType: 'half_coverage' | '50_discount'
+    input: CollaborationRequestInput & { propertyId?: string | null } = {}
   ): Promise<void> {
-    const { data: req, error: fetchErr } = await supabase
-      .from('host_creator_collaboration_requests')
-      .select('id, initiated_by, status')
-      .eq('id', requestId)
-      .eq('host_id', hostId)
-      .single();
-    if (fetchErr || !req) throw fetchErr || new Error('Request not found');
-    const r = req as CollaborationRequest;
-    if (r.initiated_by !== 'creator' || r.status !== 'pending') {
-      throw new Error('Richiesta non valida');
-    }
-    const { error: updateErr } = await supabase
-      .from('host_creator_collaboration_requests')
-      .update({
-        status: 'accepted',
-        kolbed_partial_type: partialType,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', requestId)
-      .eq('host_id', hostId);
-    if (updateErr) throw updateErr;
-    await awardPoints(hostId, 'host_accept_collaboration');
+    await apiPost('/api/collaborations/request', {
+      creatorId,
+      propertyId: input.propertyId || undefined,
+      message: input.message?.trim() || undefined,
+      requestedStartDate: input.requestedStartDate || undefined,
+      requestedEndDate: input.requestedEndDate || undefined,
+      requestedNights: input.requestedNights || undefined,
+    });
   }
 
   /**
-   * Verifica se l'host ha già inviato richiesta a questo creator.
+   * Creator → host: POST /api/kol-bed/creator-request (la RLS non consente al creator di inserire
+   * in host_creator_collaboration_requests). Duplicati: 400 "Hai già inviato una richiesta…".
+   */
+  static async creatorRequestCollaboration(hostId: string, input: CollaborationRequestInput = {}): Promise<void> {
+    await apiPost('/api/kol-bed/creator-request', {
+      host_id: hostId,
+      message: input.message?.trim() || undefined,
+      requestedStartDate: input.requestedStartDate || undefined,
+      requestedEndDate: input.requestedEndDate || undefined,
+      requestedNights: input.requestedNights || undefined,
+    });
+  }
+
+  /**
+   * Strutture attive di un host (colonne esplicite, filtro su owner_id).
+   * Leggibili dal client: la RLS di properties consente SELECT delle strutture attive.
+   */
+  static async getActivePropertiesOfHost(hostId: string): Promise<CollaborationPropertyOption[]> {
+    const { data, error } = await supabase
+      .from('properties')
+      .select('id, title, name, city')
+      .eq('owner_id', hostId)
+      .eq('is_active', true)
+      .order('created_at', { ascending: true });
+    if (error) throw error;
+    return (data || []) as CollaborationPropertyOption[];
+  }
+
+  /**
+   * @deprecated Fase 2: i Jolly collaboratori di un host non sono leggibili dal client
+   * (host_creator_collaboration_requests non ha status e la RLS mostra le righe solo a host e
+   * creator coinvolti). Restituisce sempre [] senza interrogare il DB.
+   */
+  static async getAcceptedJollyProfilesForHost(_hostId: string): Promise<UserProfile[]> {
+    return [];
+  }
+
+  /**
+   * Verifica se l'host ha già inviato una richiesta a questo creator
+   * (solo colonne esistenti in produzione; più righe possibili per gli admin).
    */
   static async hasRequestedCollaboration(hostId: string, creatorId: string): Promise<boolean> {
     const { data, error } = await supabase
@@ -262,81 +266,9 @@ export class CollaborationService {
       .select('id')
       .eq('host_id', hostId)
       .eq('creator_id', creatorId)
+      .limit(1)
       .maybeSingle();
     if (error) throw error;
     return !!data;
-  }
-
-  /**
-   * Lista richieste inviate dall'host (per Dashboard).
-   */
-  static async getRequestsByHost(hostId: string): Promise<CollaborationRequestWithCreator[]> {
-    const { data: requests, error } = await supabase
-      .from('host_creator_collaboration_requests')
-      .select('*')
-      .eq('host_id', hostId)
-      .order('created_at', { ascending: false });
-    if (error) throw error;
-    const list = (requests || []) as CollaborationRequest[];
-    if (list.length === 0) return [];
-    const creatorIds = [...new Set(list.map((r) => r.creator_id))];
-    const { data: profiles } = await supabase
-      .from('profiles')
-      .select('*')
-      .in('id', creatorIds);
-    const profileMap = new Map<string, UserProfile>();
-    (profiles || []).forEach((p) => profileMap.set(p.id, p as UserProfile));
-    return list.map((r) => ({
-      ...r,
-      creator: profileMap.get(r.creator_id) ?? null,
-    }));
-  }
-
-  /**
-   * Singola richiesta per id (per dettaglio e form).
-   */
-  static async getRequestById(requestId: string): Promise<CollaborationRequestWithCreator | null> {
-    const { data: req, error } = await supabase
-      .from('host_creator_collaboration_requests')
-      .select('*')
-      .eq('id', requestId)
-      .single();
-    if (error || !req) return null;
-    const { data: creator } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', (req as CollaborationRequest).creator_id)
-      .single();
-    return {
-      ...(req as CollaborationRequest),
-      creator: creator as UserProfile | null,
-    };
-  }
-
-  /**
-   * Aggiorna i dettagli della richiesta (form host: date, servizi, descrizione, ecc.).
-   */
-  static async updateRequestDetails(
-    requestId: string,
-    hostId: string,
-    details: CollaborationRequestDetails
-  ): Promise<void> {
-    const payload: Record<string, unknown> = {
-      updated_at: new Date().toISOString(),
-    };
-    if (details.preferred_dates_from !== undefined) payload.preferred_dates_from = details.preferred_dates_from || null;
-    if (details.preferred_dates_to !== undefined) payload.preferred_dates_to = details.preferred_dates_to || null;
-    if (details.accessory_services !== undefined) payload.accessory_services = details.accessory_services || [];
-    if (details.paid_collaboration !== undefined) payload.paid_collaboration = details.paid_collaboration;
-    if (details.description !== undefined) payload.description = details.description?.slice(0, 500) || null;
-    if (details.kolbed_partial_type !== undefined) payload.kolbed_partial_type = details.kolbed_partial_type || null;
-    if (details.content_quantity_desired !== undefined) payload.content_quantity_desired = details.content_quantity_desired || null;
-
-    const { error } = await supabase
-      .from('host_creator_collaboration_requests')
-      .update(payload)
-      .eq('id', requestId)
-      .eq('host_id', hostId);
-    if (error) throw error;
   }
 }

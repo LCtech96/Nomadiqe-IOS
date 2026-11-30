@@ -1,6 +1,7 @@
 /**
  * Post Card Component
- * Card per visualizzare un post nel feed
+ * Card per visualizzare un post nel feed (colonne di produzione: images, video_url,
+ * like_count, comments_count; "mi piace" iniziale da post.is_liked).
  */
 
 import React, { useState } from 'react';
@@ -29,7 +30,8 @@ export function PostCard({ post, onPress, onLike, onComment, onShare }: PostCard
   const { isDark } = useTheme();
   const { user } = useAuth();
   const [liked, setLiked] = useState(Boolean(post.is_liked));
-  const [likesCount, setLikesCount] = useState(post.likes_count);
+  const [likesCount, setLikesCount] = useState(post.like_count);
+  const [liking, setLiking] = useState(false);
 
   const textColor = isDark
     ? theme.colors.dark.label
@@ -40,14 +42,17 @@ export function PostCard({ post, onPress, onLike, onComment, onShare }: PostCard
     : theme.colors.light.secondaryLabel;
 
   const handleLike = async () => {
-    if (!user) return;
+    if (!user || liking) return;
 
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    
+
     // Optimistic update
-    const newLiked = !liked;
+    const prevLiked = liked;
+    const prevCount = likesCount;
+    const newLiked = !prevLiked;
+    setLiking(true);
     setLiked(newLiked);
-    setLikesCount(newLiked ? likesCount + 1 : likesCount - 1);
+    setLikesCount(newLiked ? prevCount + 1 : Math.max(0, prevCount - 1));
 
     try {
       if (newLiked) {
@@ -58,9 +63,11 @@ export function PostCard({ post, onPress, onLike, onComment, onShare }: PostCard
       onLike?.(post.id);
     } catch (error) {
       // Revert on error
-      setLiked(!newLiked);
-      setLikesCount(newLiked ? likesCount - 1 : likesCount + 1);
+      setLiked(prevLiked);
+      setLikesCount(prevCount);
       console.error('Error liking post:', error);
+    } finally {
+      setLiking(false);
     }
   };
 
@@ -68,15 +75,11 @@ export function PostCard({ post, onPress, onLike, onComment, onShare }: PostCard
     <Card style={styles.card}>
       {/* Author Header */}
       <TouchableOpacity style={styles.header} onPress={onPress}>
-        <Avatar
-          uri={post.author?.avatar_url}
-          size={44}
-          verified={Boolean(post.author?.is_verified)}
-        />
+        <Avatar uri={post.author?.avatar_url} size={44} />
         <View style={styles.authorInfo}>
           <View style={styles.authorNameRow}>
             <Text style={[styles.authorName, { color: textColor }]}>
-              {post.author?.full_name || 'Unknown'}
+              {post.author?.full_name || post.author?.username || 'Utente'}
             </Text>
             {post.author?.role && (
               <Badge variant="outline" style={styles.roleBadge}>
@@ -92,15 +95,17 @@ export function PostCard({ post, onPress, onLike, onComment, onShare }: PostCard
 
       {/* Content */}
       <TouchableOpacity onPress={onPress} activeOpacity={0.9}>
-        <Text style={[styles.content, { color: textColor }]}>{post.content}</Text>
+        {post.content ? (
+          <Text style={[styles.content, { color: textColor }]}>{post.content}</Text>
+        ) : null}
 
-        {/* Media */}
-        {post.media && post.media.length > 0 && (
+        {/* Media: immagini (il video si apre dal dettaglio) */}
+        {post.images.length > 0 && (
           <View style={styles.mediaContainer}>
-            {post.media.map((media, index) => (
+            {post.images.map((url, index) => (
               <Image
-                key={index}
-                source={{ uri: media.url }}
+                key={`${url}-${index}`}
+                source={{ uri: url }}
                 style={styles.mediaImage}
                 contentFit="cover"
               />
@@ -111,7 +116,7 @@ export function PostCard({ post, onPress, onLike, onComment, onShare }: PostCard
 
       {/* Actions */}
       <View style={styles.actions}>
-        <TouchableOpacity style={styles.actionButton} onPress={handleLike}>
+        <TouchableOpacity style={styles.actionButton} onPress={handleLike} disabled={!user || liking}>
           <Ionicons
             name={liked ? 'heart' : 'heart-outline'}
             size={24}

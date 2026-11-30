@@ -1,6 +1,9 @@
 /**
  * Host Structure View Screen
  * Vista struttura con galleria foto e link di condivisione (copia link per inviare a clienti).
+ *
+ * Fase 1: sola lettura di `properties` (colonne di produzione normalizzate da PropertiesService:
+ * nome da name/title, prezzo da price_per_night).
  */
 
 import React, { useState, useEffect } from 'react';
@@ -24,8 +27,7 @@ import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { config } from '../../constants/config';
 import { theme } from '../../theme';
-import { PropertiesService } from '../../services/properties.service';
-import type { Property } from '../../types/property';
+import { PropertiesService, type ProductionProperty } from '../../services/properties.service';
 import type { ProfileScreenProps } from '../../types/navigation';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -42,7 +44,7 @@ export default function HostStructureViewScreen({
 }: ProfileScreenProps<'HostStructureView'>) {
   const { propertyId } = route.params;
   const { isDark } = useTheme();
-  const [property, setProperty] = useState<Property | null>(null);
+  const [property, setProperty] = useState<ProductionProperty | null>(null);
   const [loading, setLoading] = useState(true);
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;

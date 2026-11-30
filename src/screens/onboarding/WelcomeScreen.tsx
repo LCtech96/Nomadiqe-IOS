@@ -1,20 +1,43 @@
 /**
  * Welcome Screen
- * Prima schermata onboarding
+ * Prima schermata onboarding.
+ * Come il sito: se il ruolo è già assegnato (waitlist / registrazione) non si mostra la selezione ruolo.
+ * Salva anche la lingua dell'app come lingua preferita se il profilo non ne ha una (best-effort).
  */
 
-import React from 'react';
+import React, { useRef } from 'react';
 import { View, Text, StyleSheet } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 
 import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
+import { useAuth } from '../../contexts/AuthContext';
+import { useI18n } from '../../contexts/I18nContext';
+import { OnboardingService } from '../../services/onboarding.service';
 import { theme } from '../../theme';
 import type { OnboardingScreenProps } from '../../types/navigation';
 
 export default function WelcomeScreen({ navigation }: OnboardingScreenProps<'Welcome'>) {
   const { isDark } = useTheme();
+  const { profile } = useAuth();
+  const { locale } = useI18n();
+  const languageSyncedRef = useRef(false);
+
+  const handleStart = () => {
+    // Lingua preferita (step "language" del sito): solo se manca e se il profilo esiste già
+    if (profile && !profile.preferred_language && !languageSyncedRef.current) {
+      languageSyncedRef.current = true;
+      void OnboardingService.setPreferredLanguage(locale);
+    }
+    const role = profile?.role ?? null;
+    if (!role) {
+      navigation.navigate('RoleSelection');
+    } else {
+      // Ruolo già scelto: si passa direttamente al profilo (poi flusso specifico del ruolo)
+      navigation.navigate('ProfileCompletion', { role });
+    }
+  };
 
   return (
     <SafeAreaView style={styles.container} edges={['bottom']}>
@@ -46,7 +69,7 @@ export default function WelcomeScreen({ navigation }: OnboardingScreenProps<'Wel
           {/* CTA */}
           <View style={styles.buttonContainer}>
             <Button
-              onPress={() => navigation.navigate('RoleSelection')}
+              onPress={handleStart}
               size="lg"
               variant="secondary"
               style={styles.button}

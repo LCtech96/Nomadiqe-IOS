@@ -1,6 +1,10 @@
 /**
  * Conversation Screen
  * Thread messaggi con un utente: lista, input, invio, segna come letto
+ *
+ * Fase 1 (backend di produzione): tutto passa da /api/messages del sito (MessagesService).
+ * Niente realtime: il thread si aggiorna ogni POLL_INTERVAL_MS mentre la schermata è aperta.
+ * Il server blocca numeri, link e domini nei messaggi: l'errore viene mostrato all'utente.
  */
 
 import React, { useState, useEffect, useRef } from 'react';
@@ -14,6 +18,7 @@ import {
   KeyboardAvoidingView,
   Platform,
   ActivityIndicator,
+  Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -21,9 +26,12 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
-import { MessagesService, type Message } from '../../services/messages.service';
+import { MessagesService, isBlockedMessageError, type Message } from '../../services/messages.service';
 import { formatRelativeTime } from '../../utils/formatters';
 import type { ProfileScreenProps } from '../../types/navigation';
+
+/** Aggiornamento periodico del thread (al posto del realtime) */
+const POLL_INTERVAL_MS = 15000;
 
 export default function ConversationScreen({
   navigation,
@@ -43,9 +51,14 @@ export default function ConversationScreen({
     try {
       const data = await MessagesService.getMessages(user.id, recipientId);
       setMessages(data);
-      await MessagesService.markAsRead(user.id, recipientId);
+      // Segna come letti solo se ci sono messaggi ricevuti non letti
+      if (data.some((m) => m.sender_id === recipientId && !m.is_read)) {
+        MessagesService.markAsRead(user.id, recipientId).catch((err) =>
+          console.warn('[messages] lettura non segnata:', (err as Error)?.message)
+        );
+      }
     } catch (e) {
-      console.error(e);
+      console.warn('[messages] thread non caricato:', (e as Error)?.message);
     } finally {
       setLoading(false);
     }
@@ -53,6 +66,8 @@ export default function ConversationScreen({
 
   useEffect(() => {
     load();
+    const timer = setInterval(load, POLL_INTERVAL_MS);
+    return () => clearInterval(timer);
   }, [user?.id, recipientId]);
 
   const send = async () => {
@@ -65,8 +80,12 @@ export default function ConversationScreen({
       setMessages((prev) => [...prev, newMsg]);
       setTimeout(() => flatListRef.current?.scrollToEnd({ animated: true }), 100);
     } catch (e) {
-      console.error(e);
       setInputText(text);
+      if (isBlockedMessageError(e)) {
+        Alert.alert('Messaggio non inviato', 'Per sicurezza non è possibile inviare numeri di telefono, link o indirizzi di siti nei messaggi.');
+      } else {
+        Alert.alert('Errore', (e as Error)?.message || 'Impossibile inviare il messaggio. Riprova.');
+      }
     } finally {
       setSending(false);
     }

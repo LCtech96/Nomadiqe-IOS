@@ -75,6 +75,8 @@ web-build/
 .env.*
 .env.local
 .env.production
+# Modello pubblico delle variabili (nessun segreto): va committato
+!.env.example
 
 # Misc
 *.log

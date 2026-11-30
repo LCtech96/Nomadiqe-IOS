@@ -1,40 +1,53 @@
-# Setup variabili ambiente – Supabase
+# Setup variabili ambiente – backend dell'app
 
-## Cosa mettere nell’app (solo pubblico)
+L'app usa **lo stesso backend del sito**:
 
-Crea un file **`.env`** nella root del progetto (`nomadiqe-ios`) con **solo** queste due righe:
+- progetto Supabase di produzione `umodgqcplvwmhfagihhu` (login, letture consentite dalle regole RLS);
+- API del sito su `https://www.nomadiqe.com/api/...` (profilo, onboarding, follow, upload, ecc.),
+  chiamate con `Authorization: Bearer <access_token Supabase>` (vedi `src/services/api.ts`).
+
+## Default: produzione, nessun `.env` necessario
+
+Senza file `.env` l'app usa già questi valori **pubblici** (definiti in `src/constants/config.ts`
+e nei profili di build di `eas.json`):
 
 ```
-EXPO_PUBLIC_SUPABASE_URL=https://sbmginfbpcogjoxrdphi.supabase.co
-EXPO_PUBLIC_SUPABASE_ANON_KEY=sb_publishable_2Qc6GRxrznSLoOdoETw4Dg_HJsemxDU
+EXPO_PUBLIC_SUPABASE_URL=https://umodgqcplvwmhfagihhu.supabase.co
+EXPO_PUBLIC_SUPABASE_ANON_KEY=sb_publishable_0q5HOrw3IY5tFxulm9n_PA_ZWhflwm1
+EXPO_PUBLIC_API_BASE_URL=https://www.nomadiqe.com
 ```
 
-- **Nell’app** vanno solo URL e chiave **anon** (publishable).  
-- **Non** mettere mai nell’app: connection string PostgreSQL, `sb_secret_*`, chiavi lunghe tipo `wMAoA...`, o password DB.
+- La chiave `sb_publishable_...` è pubblica per design (le protezioni sono RLS e grant sul database).
+- Non c'è più il ripiego silenzioso su `placeholder.supabase.co`: se le variabili mancano si usa la produzione.
 
-## Come creare `.env`
+## Puntare a staging o a un ambiente locale
 
-1. Nella cartella `nomadiqe-ios` crea un file chiamato `.env`.
-2. Incolla le due righe sopra (senza spazi strani).
-3. Salva. Il file è già in `.gitignore`, non verrà committato.
-
-Se Supabase ti dà una **anon key** che inizia con `eyJ...` (JWT), usa quella al posto di `sb_publishable_...` in `EXPO_PUBLIC_SUPABASE_ANON_KEY`. La trovi in: Supabase → Project Settings → API → Project API keys → **anon public**.
-
-## Cosa tenere segreto (mai nel repo / nell’app)
-
-- `postgresql://postgres....` (connection string)
-- `sb_secret_*`
-- Qualsiasi chiave lunga (es. encryption key)
-- Password del database
-
-Usali solo in backend, EAS Secrets, o strumenti tipo Supabase Dashboard, mai nel codice o in un file committato.
-
-## Dopo aver creato `.env`
-
-Riavvia il server:
+1. Copia `.env.example` in `.env` nella root di `nomadiqe-ios` (`.env` è in `.gitignore`).
+2. Decommenta e imposta **tutte e tre** le variabili `EXPO_PUBLIC_*` dello stesso ambiente:
+   il token emesso dal progetto Supabase deve essere riconosciuto dalle API indicate in
+   `EXPO_PUBLIC_API_BASE_URL`, altrimenti le API rispondono 401 e l'app mostra
+   "Impossibile caricare il profilo".
+3. Riavvia Metro pulendo la cache (le variabili `EXPO_PUBLIC_*` vengono incorporate nel bundle):
 
 ```powershell
 pnpm start --clear
 ```
 
-Poi connetti da iPhone con Expo Go (Scan QR code dall’app Expo Go).
+Note:
+- Le anteprime Vercel protette (Vercel Authentication) non sono raggiungibili dall'app: usa un
+  ambiente senza protezione o il sito di produzione.
+- Per le build EAS i valori arrivano dal blocco `env` del profilo in `eas.json`
+  (development, preview, production). Per una build di staging aggiungi un profilo con i suoi valori.
+
+## Cosa tenere segreto (mai nel repo / nell'app)
+
+- `postgresql://postgres....` (connection string)
+- `sb_secret_*` e la service role key
+- Qualsiasi chiave lunga (es. encryption key)
+- Password del database
+
+Usali solo nel backend (Vercel), in EAS Secrets o nella dashboard Supabase, mai nel codice o in un file committato.
+
+## Dopo aver cambiato `.env`
+
+Riavvia il server con `pnpm start --clear`, poi connetti da iPhone con Expo Go (Scan QR code dall'app Expo Go).

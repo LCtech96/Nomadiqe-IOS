@@ -1,8 +1,11 @@
 /**
- * Host Onboarding Screen
+ * Host Onboarding Screen (ultimo passo dell'onboarding host, struttura già creata)
  * Step 1: Benvenuto + Feature overview
- * Step 2: Scelta tier struttura (basic / medium / luxury)
- * Step 3: Collaborazioni a pagamento + Disclaimer contenuti
+ * Step 2: Collaborazioni a pagamento + Disclaimer contenuti → POST /api/onboarding/complete
+ *
+ * In produzione non esistono host_tier né accepts_paid_collaborations: lo step "tier struttura"
+ * è stato tolto (structure_level lo assegna l'admin sul sito) e la risposta sulle collaborazioni
+ * a pagamento è SOLO UI (non viene salvata). Il disclaimer va accettato per completare.
  */
 
 import React, { useState } from 'react';
@@ -24,25 +27,10 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { AuthService } from '../../services/auth.service';
+import { OnboardingService } from '../../services/onboarding.service';
 import type { OnboardingScreenProps } from '../../types/navigation';
 
-const STEPS = 3;
-type HostTier = 'basic' | 'medium' | 'luxury';
-
-// ──────────────────────────────────────────────────────────────────────────
-// Tier data
-// ──────────────────────────────────────────────────────────────────────────
-interface TierOption {
-  tier: HostTier;
-  icon: keyof typeof Ionicons.glyphMap;
-  color: string;
-}
-const TIER_OPTIONS: TierOption[] = [
-  { tier: 'basic',  icon: 'home-outline',          color: '#34C759' },
-  { tier: 'medium', icon: 'business-outline',       color: '#007AFF' },
-  { tier: 'luxury', icon: 'diamond-outline',        color: '#FF9500' },
-];
+const STEPS = 2;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Main
@@ -54,7 +42,6 @@ export default function HostOnboardingScreen({ navigation }: OnboardingScreenPro
 
   const [step, setStep] = useState(1);
   const [loading, setLoading] = useState(false);
-  const [selectedTier, setSelectedTier] = useState<HostTier | null>(null);
   const [acceptsPaidCollab, setAcceptsPaidCollab] = useState<boolean | null>(null);
   const [disclaimerVisible, setDisclaimerVisible] = useState(false);
   const [disclaimerAccepted, setDisclaimerAccepted] = useState(false);
@@ -64,8 +51,7 @@ export default function HostOnboardingScreen({ navigation }: OnboardingScreenPro
   const secondaryColor = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
   const cardBg = isDark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.05)';
 
-  const canProceedStep2 = selectedTier !== null;
-  const canProceedStep3 = acceptsPaidCollab !== null && disclaimerAccepted;
+  const canProceedStep2 = acceptsPaidCollab !== null && disclaimerAccepted;
 
   const handleComplete = async () => {
     if (!user) return;
@@ -75,11 +61,9 @@ export default function HostOnboardingScreen({ navigation }: OnboardingScreenPro
     }
     try {
       setLoading(true);
-      await AuthService.updateProfile(user.id, {
-        onboarding_completed: true,
-        host_tier: selectedTier,
-        accepts_paid_collaborations: acceptsPaidCollab ?? false,
-      } as Parameters<typeof AuthService.updateProfile>[1]);
+      // onboarding_completed lo scrive il server; acceptsPaidCollab resta solo UI (nessuna colonna)
+      await OnboardingService.completeOnboarding();
+      // Profilo completato → il RootNavigator passa all'app
       await refreshProfile();
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'Errore durante il completamento dell\'onboarding';
@@ -146,48 +130,8 @@ export default function HostOnboardingScreen({ navigation }: OnboardingScreenPro
           </>
         )}
 
-        {/* ── STEP 2: Scelta tier ───────────────────────────── */}
+        {/* ── STEP 2: Paid collab + Disclaimer ─────────────── */}
         {step === 2 && (
-          <>
-            <Text style={[styles.title, { color: textColor }]}>{t('onboarding.hostTierTitle')}</Text>
-            <Text style={[styles.subtitle, { color: secondaryColor }]}>{t('onboarding.hostTierSubtitle')}</Text>
-
-            <View style={styles.tierList}>
-              {TIER_OPTIONS.map(({ tier, icon, color }) => {
-                const isSelected = selectedTier === tier;
-                const labelKey = `onboarding.hostTier${tier.charAt(0).toUpperCase() + tier.slice(1)}` as
-                  'onboarding.hostTierBasic' | 'onboarding.hostTierMedium' | 'onboarding.hostTierLuxury';
-                const descKey = `onboarding.hostTier${tier.charAt(0).toUpperCase() + tier.slice(1)}Desc` as
-                  'onboarding.hostTierBasicDesc' | 'onboarding.hostTierMediumDesc' | 'onboarding.hostTierLuxuryDesc';
-                return (
-                  <TouchableOpacity
-                    key={tier}
-                    style={[
-                      styles.tierCard,
-                      { backgroundColor: cardBg, borderColor: isSelected ? color : 'transparent', borderWidth: 2 },
-                    ]}
-                    onPress={() => setSelectedTier(tier)}
-                    activeOpacity={0.75}
-                  >
-                    <View style={[styles.tierIconWrap, { backgroundColor: `${color}22` }]}>
-                      <Ionicons name={icon} size={28} color={color} />
-                    </View>
-                    <View style={styles.tierInfo}>
-                      <Text style={[styles.tierLabel, { color: textColor }]}>{t(labelKey)}</Text>
-                      <Text style={[styles.tierDesc, { color: secondaryColor }]}>{t(descKey)}</Text>
-                    </View>
-                    {isSelected && (
-                      <Ionicons name="checkmark-circle" size={22} color={color} />
-                    )}
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          </>
-        )}
-
-        {/* ── STEP 3: Paid collab + Disclaimer ─────────────── */}
-        {step === 3 && (
           <>
             <Text style={[styles.title, { color: textColor }]}>{t('onboarding.paidCollabTitle')}</Text>
             <Text style={[styles.subtitle, { color: secondaryColor }]}>{t('onboarding.paidCollabSubtitle')}</Text>
@@ -252,11 +196,7 @@ export default function HostOnboardingScreen({ navigation }: OnboardingScreenPro
         <Button
           onPress={goNext}
           loading={loading}
-          disabled={
-            loading ||
-            (step === 2 && !canProceedStep2) ||
-            (step === 3 && !canProceedStep3)
-          }
+          disabled={loading || (step === 2 && !canProceedStep2)}
           size="lg"
           style={styles.ctaBtn}
         >
@@ -332,27 +272,7 @@ const styles = StyleSheet.create({
   featureTitle: { ...theme.typography.headline, fontWeight: '600' },
   featureDesc: { ...theme.typography.subheadline, marginTop: 2 },
 
-  // Tier cards (step 2)
-  tierList: { gap: theme.spacing.md, marginTop: theme.spacing.sm },
-  tierCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: theme.spacing.md,
-    borderRadius: theme.borderRadius.xl,
-    padding: theme.spacing.md,
-  },
-  tierIconWrap: {
-    width: 52,
-    height: 52,
-    borderRadius: theme.borderRadius.lg,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  tierInfo: { flex: 1 },
-  tierLabel: { ...theme.typography.headline, fontWeight: '700' },
-  tierDesc: { ...theme.typography.caption1, marginTop: 2 },
-
-  // Paid collab cards (step 3)
+  // Paid collab cards (step 2)
   infoBox: {
     flexDirection: 'row',
     gap: theme.spacing.sm,
@@ -373,7 +293,7 @@ const styles = StyleSheet.create({
   },
   choiceLabel: { ...theme.typography.subheadline, fontWeight: '600' },
 
-  // Disclaimer box (step 3)
+  // Disclaimer box (step 2)
   disclaimerBox: {
     borderRadius: theme.borderRadius.xl,
     padding: theme.spacing.md,

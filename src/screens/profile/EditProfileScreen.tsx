@@ -1,6 +1,11 @@
 /**
  * Edit Profile Screen
  * Modifica nome, username e bio (e foto profilo)
+ *
+ * Fase 1 (backend di produzione): il salvataggio passa da POST /api/profile/update
+ * (AuthService.updateProfile). Bio con link: approvazione e avviso all'admin li gestisce
+ * il server (bio_link_approvals + notifica); l'app non scrive più su notifications
+ * (nessun grant per i client) né la colonna bio_links_approved (assente in produzione).
  */
 
 import React, { useEffect } from 'react';
@@ -26,9 +31,7 @@ import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
 import { AuthService } from '../../services/auth.service';
-import { NotificationsService } from '../../services/notifications.service';
 import { usernameSchema, bioSchema } from '../../utils/validators';
-import { containsLink } from '../../utils/bio';
 import type { ProfileScreenProps } from '../../types/navigation';
 
 type EditProfileFormData = {
@@ -124,15 +127,7 @@ export default function EditProfileScreen({
         username: data.username.trim().toLowerCase(),
         bio,
       };
-      if (bio && containsLink(bio)) {
-        updates.bio_links_approved = false;
-      }
       await AuthService.updateProfile(user.id, updates);
-      if (bio && containsLink(bio)) {
-        try {
-          await NotificationsService.notifyAdminsBioLinkApproval(user.id, user.email ?? '');
-        } catch (_) {}
-      }
       await refreshProfile();
       Alert.alert(t('common.success'), t('common.save'));
       navigation.goBack();
@@ -167,10 +162,7 @@ export default function EditProfileScreen({
         showsVerticalScrollIndicator={false}
       >
         <TouchableOpacity style={styles.avatarWrap} onPress={pickImage} disabled={uploadingAvatar}>
-          <Avatar
-            source={profile.avatar_url ? { uri: profile.avatar_url } : undefined}
-            size={100}
-          />
+          <Avatar uri={profile.avatar_url} size={100} />
           {uploadingAvatar && (
             <View style={styles.avatarOverlay}>
               <ActivityIndicator size="large" color="#fff" />
@@ -259,7 +251,7 @@ const styles = StyleSheet.create({
   content: { padding: theme.spacing.screenPadding, paddingBottom: 40 },
   avatarWrap: { alignSelf: 'center', marginBottom: theme.spacing.xl, position: 'relative' },
   avatarOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     borderRadius: 50,
     backgroundColor: 'rgba(0,0,0,0.5)',
     justifyContent: 'center',

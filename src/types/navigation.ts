@@ -27,9 +27,10 @@ export type OnboardingStackParamList = {
   HostPropertyBasicInfo: undefined;
   HostPropertyAmenities: undefined;
   HostPropertyPhotos: undefined;
-  HostCollaborationSettings: { propertyId: string };
-  HostKolbedProgram: { propertyId: string };
-  HostBasePrice: { propertyId: string };
+  // Onboarding host: la struttura si crea solo all'ultimo passo (HostBasePrice), quindi niente propertyId
+  HostCollaborationSettings: undefined;
+  HostKolbedProgram: undefined;
+  HostBasePrice: undefined;
   HostOnboarding: undefined;
   CreatorOnboarding: undefined;
   JollyOnboarding: undefined;
@@ -76,23 +77,34 @@ export type ProfileStackParamList = {
   HostStructureView: { propertyId: string };
   EditStructure: { propertyId: string };
   NewPropertyOnboarding: undefined;
-  Admin: undefined;
   MessagesList: undefined;
   NewConversation: undefined;
   Conversation: { recipientId: string; recipientName: string };
   Notifications: undefined;
+  HostCollaborationRequestDetail: { requestId: string };
+  ViewUserProfile: { userId: string };
+  /** Dettaglio post: immagini, like, commenti (stesso stack del profilo) */
+  PostDetail: { postId: string };
+};
+
+/**
+ * Schermate del profilo TOLTE dalla navigazione (Fase 1): i loro dati stanno su tabelle
+ * che in produzione non esistono (support_tickets*, affiliate_*, traveler_booking_links,
+ * jolly_products) oppure sono solo admin (la moderazione si fa dal pannello admin del sito).
+ * I sorgenti restano per il porting futuro su API del sito; non sono registrate in
+ * ProfileStack, quindi dalle schermate raggiungibili non si può navigare qui (il tipo
+ * ProfileStackParamList non le contiene).
+ */
+export type DisabledProfileStackParamList = {
+  Admin: undefined;
   RequestSupport: undefined;
   SupportConversation: { ticketId?: string };
   AdminSupportTicket: { ticketId: string };
-  HostCollaborationRequestDetail: { requestId: string };
   /** Host: link pagamento / anteprima per viaggiatori */
   HostTravelerLink: undefined;
-  ViewUserProfile: { userId: string };
   AffiliateLinkRequests: undefined;
   JollyProductList: { jollyId: string };
   JollyMyProducts: undefined;
-  /** Dettaglio post: immagini, like, commenti (stesso stack del profilo) */
-  PostDetail: { postId: string };
 };
 
 // Dashboard Stack (per ruolo)
@@ -155,8 +167,12 @@ export type MainTabScreenProps<T extends keyof MainTabParamList> =
 export type HomeScreenProps<T extends keyof HomeStackParamList> = 
   NativeStackScreenProps<HomeStackParamList, T>;
 
-export type ProfileScreenProps<T extends keyof ProfileStackParamList> = 
+export type ProfileScreenProps<T extends keyof ProfileStackParamList> =
   NativeStackScreenProps<ProfileStackParamList, T>;
+
+/** Props delle schermate disattivate (vedi DisabledProfileStackParamList): solo per far compilare i sorgenti conservati. */
+export type DisabledProfileScreenProps<T extends keyof DisabledProfileStackParamList> =
+  NativeStackScreenProps<ProfileStackParamList & DisabledProfileStackParamList, T>;
 
 export type RootStackScreenProps<T extends keyof RootStackParamList> =
   NativeStackScreenProps<RootStackParamList, T>;

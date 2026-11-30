@@ -3,6 +3,13 @@
  * Host  → vede Creator (swipe) oppure Jolly filtrati per subcategoria (swipe)
  * Creator → vede Host (swipe) con badge tier gratuito/a pagamento
  * Jolly → vede Host e Creator
+ *
+ * Fase 1 (backend di produzione):
+ * - creator "approvato" = profiles.creator_verified_at valorizzato (verifica admin, come sul sito):
+ *   creator_status non esiste in produzione.
+ * - nicchie creator non caricate (creator_niches non ha grant per il client).
+ * - le richieste di collaborazione passano dalle API del sito (vedi CollaborationRequestSheet).
+ * - il dettaglio struttura si apre nella tab Esplora solo se è abilitata (permissions.explore).
  */
 
 import React, { useState, useEffect, useMemo } from 'react';
@@ -29,9 +36,9 @@ import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
 import { ProfilesService } from '../../services/profiles.service';
 import { PropertiesService } from '../../services/properties.service';
-import { CollaborationService } from '../../services/collaboration.service';
 import { KolbedSwipeStack } from './KolbedSwipeStack';
 import { CollaborationRequestSheet } from './CollaborationRequestSheet';
+import { isSiteAdminEmail } from '../../constants/permissions';
 import type { UserProfile } from '../../types';
 import type { UserRole } from '../../types/user';
 import type { Property } from '../../types/property';
@@ -70,6 +77,9 @@ const ROLES_FOR_OTHER: Record<NonNullable<UserRole>, NonNullable<UserRole>[]> = 
   creator: ['host', 'jolly'],
   jolly: ['host', 'creator'],
   manager: ['host', 'creator', 'jolly'],
+  // traveler/cleaner: nessun deck KOL&BED nell'app (il traveler non ha KOL&BED, vedi constants/permissions.ts)
+  traveler: [],
+  cleaner: [],
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -89,7 +99,7 @@ function isFreeMatchForCreator(hostProfile: UserProfile, creatorCategory: string
 // ──────────────────────────────────────────────────────────────────────────
 export default function KOLBEDScreen() {
   const navigation = useNavigation();
-  const { profile } = useAuth();
+  const { user, profile, permissions } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();
 
@@ -121,10 +131,12 @@ export default function KOLBEDScreen() {
       ? ROLES_FOR_OTHER[myRole as keyof typeof ROLES_FOR_OTHER]
       : [];
 
-  const creatorStatus = profile?.creator_status ?? null;
-  const creatorApproved = isCreator && creatorStatus === 'approved';
-  const creatorPending = isCreator && (creatorStatus === 'pending' || creatorStatus == null);
-  const creatorRejected = isCreator && creatorStatus === 'rejected';
+  // Fase 1: in produzione l'approvazione del creator è creator_verified_at (creator_status non esiste);
+  // nessun segnale di "rifiutato" leggibile dal client. Admin del sito: sempre abilitato (come sul sito).
+  const creatorVerified = !!profile?.creator_verified_at || isSiteAdminEmail(profile?.email ?? user?.email);
+  const creatorApproved = isCreator && creatorVerified;
+  const creatorPending = isCreator && !creatorVerified;
+  const creatorRejected = false;
 
   const backgroundColor = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
@@ -134,15 +146,9 @@ export default function KOLBEDScreen() {
   const load = async () => {
     try {
       if (isHost) {
+        // Fase 2: nicchie creator (creator_niches non è leggibile dal client in produzione)
         const creatorAndJolly = await ProfilesService.getProfilesByRoles(['creator', 'jolly']);
-        const creatorIds = creatorAndJolly.filter((p) => p.role === 'creator').map((p) => p.id);
-        const nichesMap = creatorIds.length > 0
-          ? await ProfilesService.getCreatorNichesByUserIds(creatorIds)
-          : {};
-        const withNiches = creatorAndJolly.map((p) =>
-          p.role === 'creator' && nichesMap[p.id] ? { ...p, niches_display: nichesMap[p.id] } : p
-        );
-        setUsers(withNiches);
+        setUsers(creatorAndJolly);
         setStructures([]);
       } else if (isCreator) {
         if (creatorPending || creatorRejected) {
@@ -187,14 +193,14 @@ export default function KOLBEDScreen() {
 
   useEffect(() => {
     load();
-  }, [profile?.role, profile?.creator_status, profile?.admin_approved_opportunities, isCreator, isHost]);
+  }, [profile?.role, profile?.creator_verified_at, profile?.admin_approved_opportunities, isCreator, isHost]);
 
   // ── Filtered lists ─────────────────────────────────────────────────────
   /** Lista filtrata per host: Creator approvati oppure Jolly (con subcategoria) */
   const hostFilteredUsers = useMemo(() => {
     if (!isHost) return [];
     if (hostFilter === 'creator') {
-      return users.filter((u) => u.role === 'creator' && u.creator_status === 'approved');
+      return users.filter((u) => u.role === 'creator' && !!u.creator_verified_at);
     }
     // Jolly
     const jollyList = users.filter((u) => u.role === 'jolly');
@@ -222,7 +228,10 @@ export default function KOLBEDScreen() {
   };
 
   // ── Actions ────────────────────────────────────────────────────────────
+  /** La tab Esplora è montata solo se permissions.explore (MainTabs): altrimenti niente dettaglio */
+  const canOpenPropertyDetail = permissions.explore;
   const openPropertyDetail = (propertyId: string) => {
+    if (!canOpenPropertyDetail) return;
     (navigation.getParent() as { navigate: (tab: string, params?: { screen: string; params: { propertyId: string } }) => void })
       ?.navigate('ExploreTab', { screen: 'PropertyDetail', params: { propertyId } });
   };
@@ -246,10 +255,8 @@ export default function KOLBEDScreen() {
   const removeProfileFromStack = (id: string) =>
     setSwipeStack((prev) => prev.filter((x) => x.id !== id));
 
-  const handleViewCatalog = (jollyId: string) => {
-    (navigation.getParent() as { navigate: (name: string, params?: { screen: string; params: { jollyId: string } }) => void } | undefined)
-      ?.navigate('ProfileTab', { screen: 'JollyProductList', params: { jollyId } });
-  };
+  // "Vedi catalogo" (Jolly prodotti per la casa): tolto in Fase 1, jolly_products non esiste
+  // in produzione e la schermata JollyProductList non è registrata (vedi ProfileStack).
 
   // ── Render ─────────────────────────────────────────────────────────────
   if (loading) {
@@ -350,7 +357,6 @@ export default function KOLBEDScreen() {
               profiles={swipeStack}
               onSwipeLeft={handleSwipeLeft}
               onRequestCollaboration={openCollaborationSheet}
-              onPressViewCatalog={handleViewCatalog}
             />
           </View>
         </>
@@ -399,7 +405,6 @@ export default function KOLBEDScreen() {
                 profiles={swipeStack}
                 onSwipeLeft={handleSwipeLeft}
                 onRequestCollaboration={openCollaborationSheet}
-                onPressViewCatalog={handleViewCatalog}
               />
             </View>
           ) : (
@@ -420,10 +425,14 @@ export default function KOLBEDScreen() {
                   {structures.map((prop) => {
                     const freeTiers = CREATOR_FREE_TIERS[profile?.creator_category ?? ''] ?? [];
                     const isFree = !prop.offer_type || freeTiers.includes(prop.offer_type);
+                    // In produzione il prezzo è price_per_night (base_price_per_night è legacy app)
+                    const nightPrice =
+                      prop.base_price_per_night || (prop as { price_per_night?: number | null }).price_per_night || 0;
                     return (
                       <TouchableOpacity
                         key={prop.id}
-                        activeOpacity={0.7}
+                        activeOpacity={canOpenPropertyDetail ? 0.7 : 1}
+                        disabled={!canOpenPropertyDetail}
                         onPress={() => openPropertyDetail(prop.id)}
                       >
                         <Card style={styles.structureCard}>
@@ -450,9 +459,9 @@ export default function KOLBEDScreen() {
                                 {prop.city}{prop.country ? `, ${prop.country}` : ''}
                               </Text>
                             )}
-                            {prop.base_price_per_night > 0 && (
+                            {nightPrice > 0 && (
                               <Text style={[styles.structurePrice, { color: theme.colors.primary.blue }]}>
-                                €{prop.base_price_per_night} {t('properties.perNight')}
+                                €{nightPrice} {t('properties.perNight')}
                               </Text>
                             )}
                           </View>
@@ -479,7 +488,7 @@ export default function KOLBEDScreen() {
             <TouchableOpacity activeOpacity={0.7}>
               <Card style={styles.card}>
                 <View style={styles.row}>
-                  <Avatar uri={item.avatar_url} size={56} verified={Boolean(item.is_verified)} />
+                  <Avatar uri={item.avatar_url} size={56} verified={Boolean(item.creator_verified_at)} />
                   <View style={styles.info}>
                     <Text style={[styles.name, { color: textColor }]} numberOfLines={1}>
                       {item.full_name || t('common.user')}

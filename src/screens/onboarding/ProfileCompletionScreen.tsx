@@ -1,6 +1,12 @@
 /**
  * Profile Completion Screen
  * Creazione profilo: avatar, username, descrizione (max 30 caratteri). Fase generica per tutti i ruoli.
+ * Salvataggio tramite le API del sito (mai update diretti su `profiles`):
+ * - avatar           → POST /api/upload/cloudinary + /api/profile/update (AuthService.uploadAvatar)
+ * - nome/username/bio→ POST /api/profile/update (per gli host i link in bio vanno in approvazione lato server)
+ * - traveler         → POST /api/onboarding/complete-traveler-profile (completa l'onboarding)
+ * - jolly e altri    → POST /api/onboarding/complete
+ * - host / creator   → proseguono con il loro flusso (completamento alla fine)
  */
 
 import React, { useState } from 'react';
@@ -22,16 +28,12 @@ import { z } from 'zod';
 
 import { Button, Input, Avatar } from '../../components/ui';
 import { useAuth } from '../../contexts/AuthContext';
-import { useInvite } from '../../contexts/InviteContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
 import { AuthService } from '../../services/auth.service';
-import { claimInvite } from '../../services/invitations.service';
-import { awardPoints } from '../../services/points.service';
-import { NotificationsService } from '../../services/notifications.service';
+import { OnboardingService } from '../../services/onboarding.service';
 import { usernameSchema, bioSchema } from '../../utils/validators';
-import { containsLink } from '../../utils/bio';
 import type { OnboardingScreenProps } from '../../types/navigation';
 
 type ProfileFormData = {
@@ -43,10 +45,9 @@ type ProfileFormData = {
 export default function ProfileCompletionScreen({ navigation, route }: OnboardingScreenProps<'ProfileCompletion'>) {
   const { user, profile, refreshProfile } = useAuth();
   const selectedRole = route.params?.role;
-  const { pendingInviteCode, clearPendingInviteCode } = useInvite();
   const { isDark } = useTheme();
   const { t } = useI18n();
-  const [avatarUri, setAvatarUri] = useState<string | null>(null);
+  const [avatarUri, setAvatarUri] = useState<string | null>(profile?.avatar_url ?? null);
   const [uploading, setUploading] = useState(false);
   const [loading, setLoading] = useState(false);
 
@@ -66,7 +67,12 @@ export default function ProfileCompletionScreen({ navigation, route }: Onboardin
     formState: { errors },
   } = useForm<ProfileFormData>({
     resolver: zodResolver(profileSchema),
-    defaultValues: { fullName: '', username: '', bio: '' },
+    // Precompilato con i valori creati da set-role / registrazione (modificabili)
+    defaultValues: {
+      fullName: profile?.full_name ?? '',
+      username: profile?.username ?? '',
+      bio: (profile?.bio ?? '').slice(0, 30),
+    },
   });
 
   const pickImage = async () => {
@@ -81,16 +87,12 @@ export default function ProfileCompletionScreen({ navigation, route }: Onboardin
       allowsEditing: true,
       aspect: [1, 1],
       quality: 0.8,
-      base64: true,
     });
     if (result.canceled || !result.assets[0]) return;
     setUploading(true);
     try {
-      const url = await AuthService.uploadAvatar(
-        user.id,
-        result.assets[0].uri,
-        result.assets[0].base64 ?? null
-      );
+      // Cloudinary via sito + salvataggio avatar_url con /api/profile/update
+      const url = await AuthService.uploadAvatar(user.id, result.assets[0].uri);
       setAvatarUri(url);
     } catch (e) {
       Alert.alert(t('common.error'), t('common.photoError'));
@@ -104,51 +106,56 @@ export default function ProfileCompletionScreen({ navigation, route }: Onboardin
       Alert.alert(t('common.error'), t('common.error'));
       return;
     }
-    if (!profile) {
-      Alert.alert(t('common.error'), t('onboarding.saveError'));
+    // Ruolo dal parametro (appena scelto) o dal profilo; senza ruolo non si può proseguire
+    const role = selectedRole ?? profile?.role ?? null;
+    if (!role) {
+      navigation.navigate('RoleSelection');
       return;
     }
     try {
       setLoading(true);
-      const bio = data.bio || null;
-      const role = selectedRole ?? profile.role;
-      const isHost = role === 'host';
-      const isCreator = role === 'creator';
-      const updates: Parameters<typeof AuthService.updateProfile>[1] = {
-        full_name: data.fullName.trim(),
-        username: data.username.trim().toLowerCase(),
-        bio,
-        // Host: completa onboarding dopo la scelta tipo struttura (fase successiva)
-        // Creator: completa onboarding dopo CreatorOnboarding (categoria, strutture, social)
-        ...(isHost || isCreator ? {} : { onboarding_completed: true }),
-      };
-      if (containsLink(bio ?? '')) {
-        updates.bio_links_approved = false;
+      const fullName = data.fullName.trim();
+      const username = data.username.trim().toLowerCase();
+      const bio = data.bio.trim() || null;
+
+      if (role === 'traveler') {
+        // Come traveler-profile-step del sito: username/bio, poi nome + avatar con completamento
+        await OnboardingService.updateProfileFields({ username, bio });
+        await OnboardingService.completeTravelerProfile({
+          full_name: fullName,
+          ...(avatarUri ? { avatar_url: avatarUri } : {}),
+        });
+        // Profilo completo → il RootNavigator passa all'app
+        await refreshProfile();
+        return;
       }
-      await AuthService.updateProfile(user.id, updates);
-      if (bio && containsLink(bio)) {
-        try {
-          await NotificationsService.notifyAdminsBioLinkApproval(user.id, user.email ?? '');
-        } catch (_) {}
-      }
-      if (pendingInviteCode) {
-        try {
-          const result = await claimInvite(pendingInviteCode, user.id);
-          if (result) {
-            const actionType = result.role === 'host' ? 'invite_host' : 'invite_creator';
-            await awardPoints(result.inviterId, actionType);
-          }
-        } catch (_) {}
-        await clearPendingInviteCode();
-      }
-      await refreshProfile();
-      if (isHost) {
+
+      await OnboardingService.updateProfileFields({ full_name: fullName, username, bio });
+
+      if (role === 'host') {
+        // Host: struttura e completamento nelle fasi successive
+        await refreshProfile();
         navigation.navigate('HostPropertyTypeSelection');
-      } else if (isCreator) {
+      } else if (role === 'creator') {
+        // Creator: completa l'onboarding alla fine di CreatorOnboarding (richiesta all'admin)
+        await refreshProfile();
         navigation.navigate('CreatorOnboarding');
+      } else {
+        // Jolly (e ruoli assegnati dall'admin): onboarding completato qui.
+        // Il jolly resta confinato sul Profilo finché l'admin non lo approva.
+        await OnboardingService.completeOnboarding();
+        await refreshProfile();
       }
-    } catch (e: any) {
-      Alert.alert(t('common.error'), e?.message || t('common.saveProfileError'));
+    } catch (e: unknown) {
+      const message = (e as Error)?.message || '';
+      // Username già usato: vincolo unique su profiles.username (errore Postgres 23505)
+      const duplicate = /duplicate|unique|23505/i.test(message);
+      Alert.alert(
+        t('common.error'),
+        duplicate
+          ? t('onboarding.usernameTaken', { defaultValue: 'Username già in uso, scegline un altro.' })
+          : message || t('common.saveProfileError')
+      );
     } finally {
       setLoading(false);
     }
@@ -264,7 +271,7 @@ const styles = StyleSheet.create({
   subtitle: { ...theme.typography.body },
   avatarWrap: { alignSelf: 'center', marginBottom: theme.spacing.xl, position: 'relative' },
   avatarOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     borderRadius: 50,
     backgroundColor: 'rgba(0,0,0,0.5)',
     justifyContent: 'center',

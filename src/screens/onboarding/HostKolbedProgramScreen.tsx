@@ -1,6 +1,9 @@
 /**
  * Host KOL&BED Program Screen
- * Ottava fase onboarding host: adesione programma KOL&BED, notti minime, tipo programma (100%, Pulizie, Visibilità)
+ * Ottava fase onboarding host: adesione programma KOL&BED, notti minime, tipo programma (100%, Pulizie, Visibilità).
+ * SOLO UI: kolbed_program / paid_collab_*_budget non esistono su `properties` in produzione
+ * (sul sito le preferenze KOL&BED vanno in host_kol_bed_preferences, senza API Bearer per ora).
+ * Le scelte restano nel PropertyOnboardingContext e non vengono salvate sul server.
  */
 
 import React, { useState } from 'react';
@@ -14,31 +17,28 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { usePropertyOnboarding, type KolbedProgram } from '../../contexts/PropertyOnboardingContext';
 import { theme } from '../../theme';
-import { PropertiesService } from '../../services/properties.service';
 import type { OnboardingScreenProps } from '../../types/navigation';
 
-type KolbedProgramType = 'kolbed_100' | 'gigo_50' | 'paid_collab';
+type KolbedProgramType = KolbedProgram;
 
-const ONBOARDING_KOLBED_MIN_NIGHTS_KEY = '@nomadiqe/onboarding_kolbed_min_nights';
 const MIN_NIGHTS_OPTIONS = [7, 14, 21, 28, 35];
 
 export default function HostKolbedProgramScreen({
   navigation,
-  route,
 }: OnboardingScreenProps<'HostKolbedProgram'>) {
-  const { propertyId } = route.params;
   const { isDark } = useTheme();
   const { t } = useI18n();
+  const { state, setKolbedProgram, setPaidCollabBudget } = usePropertyOnboarding();
   const [minNights, setMinNights] = useState(7);
-  const [program, setProgram] = useState<KolbedProgramType | null>(null);
-  const [paidMin, setPaidMin] = useState('');
-  const [paidMax, setPaidMax] = useState('');
+  const [program, setProgram] = useState<KolbedProgramType | null>(state.kolbedProgram);
+  const [paidMin, setPaidMin] = useState(state.paidCollabMin != null ? String(state.paidCollabMin) : '');
+  const [paidMax, setPaidMax] = useState(state.paidCollabMax != null ? String(state.paidCollabMax) : '');
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
@@ -50,19 +50,15 @@ export default function HostKolbedProgramScreen({
     (program !== 'paid_collab' ||
       (paidMin !== '' && paidMax !== '' && parseFloat(paidMin) <= parseFloat(paidMax)));
 
-  const handleContinue = async () => {
-    if (!canContinue || !propertyId) return;
-    try {
-      await AsyncStorage.setItem(ONBOARDING_KOLBED_MIN_NIGHTS_KEY, String(minNights));
-      await PropertiesService.updateProperty(propertyId, {
-        kolbed_program: program,
-        paid_collab_min_budget:
-          program === 'paid_collab' && paidMin ? parseFloat(paidMin) : null,
-        paid_collab_max_budget:
-          program === 'paid_collab' && paidMax ? parseFloat(paidMax) : null,
-      });
-    } catch (_) {}
-    navigation.navigate('HostBasePrice', { propertyId });
+  const handleContinue = () => {
+    if (!canContinue) return;
+    // Solo stato locale (nessuna colonna in produzione); le notti minime non sono salvate
+    setKolbedProgram(program);
+    setPaidCollabBudget(
+      program === 'paid_collab' && paidMin ? parseFloat(paidMin) : null,
+      program === 'paid_collab' && paidMax ? parseFloat(paidMax) : null
+    );
+    navigation.navigate('HostBasePrice');
   };
 
   const cardStyle = (value: KolbedProgramType) => ({

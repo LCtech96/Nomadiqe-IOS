@@ -2,6 +2,14 @@
  * Profile Screen
  * Profilo utente corrente – header orizzontale (avatar sinistra + info destra),
  * menu navigazione in grid card 2 colonne con icone, "I miei post" compatto.
+ *
+ * Fase 1 (backend di produzione): tolte le voci verso schermate non registrate
+ * (Admin, richieste link affiliato, link viaggiatori, prodotti Jolly) e il badge
+ * dei ticket di assistenza: le loro tabelle non esistono in produzione.
+ * La voce Dashboard segue i permessi per ruolo/toggle admin (constants/permissions.ts).
+ * Messaggi e Notifiche passano dalle API del sito (/api/messages, /api/notifications/inbox):
+ * le tabelle messages/notifications non sono accessibili dall'app.
+ * "La mia struttura" legge le strutture con owner_id (host_id non esiste in produzione).
  */
 
 import React, { useState, useCallback } from 'react';
@@ -27,10 +35,8 @@ import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
 import { formatNumberAbbreviated } from '../../utils/formatters';
 import { AuthService } from '../../services/auth.service';
-import { SupportService } from '../../services/support.service';
 import { PropertiesService } from '../../services/properties.service';
 import { PostsService } from '../../services/posts.service';
-import { isAdminEmail } from '../../constants/admin';
 import type { Property } from '../../types/property';
 import type { Post } from '../../types/post';
 import { useFocusEffect } from '@react-navigation/native';
@@ -84,21 +90,21 @@ function GridCard({ icon, label, onPress, badge, color, bgColor }: GridCardProps
 // Main screen
 // ──────────────────────────────────────────────────────────────────────────
 export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profile'>) {
-  const { user, profile, signOut, refreshProfile } = useAuth();
+  const { user, profile, signOut, refreshProfile, permissions } = useAuth();
   const { isDark, setTheme } = useTheme();
   const { t } = useI18n();
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [languagePickerVisible, setLanguagePickerVisible] = useState(false);
-  const [supportUnread, setSupportUnread] = useState(0);
   const [hostStructures, setHostStructures] = useState<Property[]>([]);
   const [myPosts, setMyPosts] = useState<Post[]>([]);
 
   useFocusEffect(
     useCallback(() => {
       if (!user?.id) return;
-      SupportService.getUnreadSupportCount(user.id).then(setSupportUnread);
       if (profile?.role === 'host') {
-        PropertiesService.getPropertiesByHost(user.id).then(setHostStructures);
+        PropertiesService.getPropertiesByHost(user.id)
+          .then(setHostStructures)
+          .catch(() => setHostStructures([]));
       }
       PostsService.getPostsByAuthor(user.id, 0, 20)
         .then(({ posts }) => setMyPosts(posts))
@@ -141,8 +147,7 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
   if (!profile) return null;
 
   const isHost = profile.role === 'host';
-  const isJolly = profile.role === 'jolly';
-  const isAdmin = isAdminEmail(profile.email);
+  const showDashboard = !!profile.role && permissions.dashboard;
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor }]} edges={['top']}>
@@ -160,11 +165,6 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
             </TouchableOpacity>
             <TouchableOpacity onPress={() => navigation.navigate('Settings')} style={styles.topBarBtn} hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}>
               <Ionicons name="settings-outline" size={22} color={textColor} />
-              {supportUnread > 0 && (
-                <View style={styles.gearBadge}>
-                  <Text style={styles.gearBadgeText}>{supportUnread > 99 ? '99+' : supportUnread}</Text>
-                </View>
-              )}
             </TouchableOpacity>
           </View>
         </View>
@@ -302,49 +302,26 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
             />
           </View>
 
-          {/* Row 2: Dashboard + (Admin se applicabile) */}
-          <View style={styles.gridRow}>
-            {profile.role && (
-              <GridCard
-                icon="bar-chart-outline"
-                label={t('nav.dashboard')}
-                onPress={() => navigation.navigate('Dashboard')}
-              />
-            )}
-            {isAdmin && (
-              <GridCard
-                icon="shield-checkmark-outline"
-                label={t('profile.adminPage')}
-                onPress={() => navigation.navigate('Admin')}
-              />
-            )}
-            {/* Filler per row dispari */}
-            {profile.role && !isAdmin && <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />}
-          </View>
-
-          {/* Row 3: La mia struttura + Richieste link (solo host) */}
-          {isHost && (
+          {/* Row 2: Dashboard (se consentita) + La mia struttura (solo host).
+              Admin, richieste link affiliato e link viaggiatori: tolti in Fase 1 (vedi intestazione). */}
+          {(showDashboard || isHost) && (
             <View style={styles.gridRow}>
-              <GridCard
-                icon="business-outline"
-                label={t('profile.myStructure')}
-                onPress={() => navigation.navigate('HostStructure', {})}
-              />
-              <GridCard
-                icon="link-outline"
-                label={t('affiliate.richiesteLink')}
-                onPress={() => navigation.navigate('AffiliateLinkRequests')}
-              />
-            </View>
-          )}
-          {isHost && (
-            <View style={styles.gridRow}>
-              <GridCard
-                icon="card-outline"
-                label={t('travelerLink.menuLabel')}
-                onPress={() => navigation.navigate('HostTravelerLink')}
-              />
-              <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />
+              {showDashboard && (
+                <GridCard
+                  icon="bar-chart-outline"
+                  label={t('nav.dashboard')}
+                  onPress={() => navigation.navigate('Dashboard')}
+                />
+              )}
+              {isHost && (
+                <GridCard
+                  icon="business-outline"
+                  label={t('profile.myStructure')}
+                  onPress={() => navigation.navigate('HostStructure', {})}
+                />
+              )}
+              {/* Filler per row dispari */}
+              {!(showDashboard && isHost) && <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />}
             </View>
           )}
 
@@ -381,17 +358,7 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
             </View>
           )}
 
-          {/* I miei prodotti (solo Jolly home_products) */}
-          {isJolly && profile.jolly_subcategory === 'home_products' && (
-            <View style={styles.gridRow}>
-              <GridCard
-                icon="cart-outline"
-                label={t('kolbed.jollyMyProducts')}
-                onPress={() => navigation.navigate('JollyMyProducts')}
-              />
-              <View style={{ width: CARD_SIZE }} />
-            </View>
-          )}
+          {/* I miei prodotti (Jolly home_products): tolto in Fase 1, jolly_products non esiste in produzione */}
         </View>
 
         {/* ── Sign Out ── */}
@@ -426,19 +393,6 @@ const styles = StyleSheet.create({
   },
   topBarIcons: { flexDirection: 'row', alignItems: 'center', gap: theme.spacing.sm },
   topBarBtn: { padding: 4, position: 'relative' },
-  gearBadge: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    minWidth: 16,
-    height: 16,
-    borderRadius: 8,
-    backgroundColor: theme.colors.error,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 3,
-  },
-  gearBadgeText: { color: '#fff', fontSize: 10, fontWeight: '700' },
 
   // Profile card
   profileCard: {
@@ -454,7 +408,7 @@ const styles = StyleSheet.create({
   },
   avatarWrap: { position: 'relative' },
   avatarOverlay: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     borderRadius: 43,
     backgroundColor: 'rgba(0,0,0,0.5)',
     justifyContent: 'center',

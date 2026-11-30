@@ -1,15 +1,32 @@
 /**
  * Messages Service
- * DM tra utenti (lista conversazioni, messaggi, invio, segna come letto)
+ * DM tra utenti (lista conversazioni, messaggi, invio, segna come letto).
+ *
+ * Fase 1 (backend di produzione): la tabella `messages` non è accessibile dai client
+ * (nessun grant): tutto passa da /api/messages del sito con il Bearer Supabase
+ * (services/api.ts). Contratto della route:
+ *   GET   ?view=conversations           → { messages, serverTime } (tutti i messaggi visibili)
+ *   GET   ?view=conversation&with=<id>  → { messages, serverTime } (thread, dal più vecchio)
+ *   POST  { receiverId, content }       → { message }
+ *   PATCH { with }                      → segna come letti i messaggi ricevuti da <id>
+ * Colonne di produzione: sender_id, receiver_id, content, read, created_at
+ * (+ sender/receiver: profili essenziali inclusi dalla route).
+ * Fase 2: conversazione con l'assistente AI (sender_id null / messaggi a sé stessi) e
+ * richieste di prenotazione: per ora solo dal sito, escluse dalla lista dell'app.
  */
 
-import { supabase } from './supabase';
+import { apiFetch, apiGet, apiPost, isApiError } from './api';
+
+/** Codice d'errore della route quando il testo contiene numeri, link o domini (lib/chat-content-filter). */
+export const MESSAGE_BLOCKED_CONTENT_CODE = 'blocked_content';
 
 export interface Message {
   id: string;
-  sender_id: string;
+  sender_id: string | null;
+  /** receiver_id in produzione (nome legacy dell'app mantenuto) */
   recipient_id: string;
   content: string;
+  /** read in produzione (nome legacy dell'app mantenuto) */
   is_read: boolean;
   created_at: string;
 }
@@ -23,117 +40,109 @@ export interface ConversationPreview {
   unreadCount: number;
 }
 
+/** Profilo essenziale incluso dalla route (sender/receiver) */
+interface MessageProfile {
+  id: string;
+  username?: string | null;
+  full_name?: string | null;
+  avatar_url?: string | null;
+  role?: string | null;
+}
+
+/** Riga restituita da /api/messages */
+interface ApiMessageRow {
+  id: string;
+  sender_id: string | null;
+  receiver_id: string;
+  content: string | null;
+  read?: boolean | null;
+  created_at: string;
+  booking_request_data?: unknown;
+  sender?: MessageProfile | null;
+  receiver?: MessageProfile | null;
+}
+
+function toMessage(row: ApiMessageRow): Message {
+  return {
+    id: row.id,
+    sender_id: row.sender_id,
+    recipient_id: row.receiver_id,
+    content: row.content ?? '',
+    is_read: row.read === true,
+    created_at: row.created_at,
+  };
+}
+
+/** true se l'errore è il blocco contenuti della chat (numeri, link, domini). */
+export function isBlockedMessageError(err: unknown): boolean {
+  if (!isApiError(err)) return false;
+  return err.code === MESSAGE_BLOCKED_CONTENT_CODE || (err.status === 400 && /caratteri non accettati/i.test(err.message));
+}
+
 export class MessagesService {
   /**
-   * Lista conversazioni per l'utente corrente (ultimo messaggio + conteggio non letti)
+   * Lista conversazioni per l'utente corrente (ultimo messaggio + conteggio non letti).
+   * `userId` serve a distinguere mittente/destinatario (il server usa comunque il Bearer).
    */
   static async getConversations(userId: string): Promise<ConversationPreview[]> {
-    const { data: sent } = await supabase
-      .from('messages')
-      .select('recipient_id, content, created_at')
-      .eq('sender_id', userId);
+    const res = await apiGet<{ messages?: ApiMessageRow[] }>('/api/messages', { view: 'conversations' });
+    const rows = res?.messages ?? [];
 
-    const { data: received } = await supabase
-      .from('messages')
-      .select('sender_id, content, created_at, is_read')
-      .eq('recipient_id', userId);
-
-    const otherIds = new Set<string>();
-    (sent || []).forEach((r) => otherIds.add(r.recipient_id));
-    (received || []).forEach((r) => otherIds.add(r.sender_id));
-
-    if (otherIds.size === 0) return [];
-
-    const { data: profiles } = await supabase
-      .from('profiles')
-      .select('id, full_name, avatar_url')
-      .in('id', Array.from(otherIds));
-
-    const profileMap = new Map(
-      (profiles || []).map((p) => [p.id, { name: p.full_name, avatar: p.avatar_url }])
-    );
-
-    const all: { otherId: string; content: string; created_at: string; isRead?: boolean }[] = [];
-    (sent || []).forEach((r) => all.push({ otherId: r.recipient_id, content: r.content, created_at: r.created_at }));
-    (received || []).forEach((r) =>
-      all.push({ otherId: r.sender_id, content: r.content, created_at: r.created_at, isRead: r.is_read })
-    );
-    all.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-
+    // La route restituisce i messaggi dal più recente: il primo per utente è l'ultimo messaggio
     const byOther = new Map<string, ConversationPreview>();
-    for (const m of all) {
-      if (byOther.has(m.otherId)) continue;
-      const profile = profileMap.get(m.otherId);
-      const unreadCount = (received || []).filter(
-        (r) => r.sender_id === m.otherId && !r.is_read
-      ).length;
-      byOther.set(m.otherId, {
-        otherUserId: m.otherId,
-        otherUserName: profile?.name ?? null,
-        otherUserAvatar: profile?.avatar ?? null,
-        lastMessage: m.content,
-        lastMessageAt: m.created_at,
-        unreadCount,
-      });
+    for (const row of rows) {
+      // Fase 2: assistente AI (mittente null) e note a sé stessi non entrano nella lista
+      if (!row.sender_id || row.sender_id === row.receiver_id) continue;
+      const isMine = row.sender_id === userId;
+      const otherId = isMine ? row.receiver_id : row.sender_id;
+      if (!otherId) continue;
+      const other = isMine ? row.receiver : row.sender;
+
+      let preview = byOther.get(otherId);
+      if (!preview) {
+        preview = {
+          otherUserId: otherId,
+          otherUserName: other?.full_name || other?.username || null,
+          otherUserAvatar: other?.avatar_url ?? null,
+          lastMessage: row.content ?? null,
+          lastMessageAt: row.created_at,
+          unreadCount: 0,
+        };
+        byOther.set(otherId, preview);
+      }
+      if (!isMine && row.read !== true) preview.unreadCount += 1;
     }
     return Array.from(byOther.values());
   }
 
   /**
-   * Messaggi tra due utenti (thread)
+   * Messaggi tra l'utente corrente e un altro utente (thread, dal più vecchio)
    */
-  static async getMessages(
-    currentUserId: string,
-    otherUserId: string
-  ): Promise<Message[]> {
-    const { data, error } = await supabase
-      .from('messages')
-      .select('*')
-      .or(
-        `and(sender_id.eq.${currentUserId},recipient_id.eq.${otherUserId}),and(sender_id.eq.${otherUserId},recipient_id.eq.${currentUserId})`
-      )
-      .order('created_at', { ascending: true });
-
-    if (error) throw error;
-    return (data || []) as Message[];
+  static async getMessages(_currentUserId: string, otherUserId: string): Promise<Message[]> {
+    const res = await apiGet<{ messages?: ApiMessageRow[] }>('/api/messages', {
+      view: 'conversation',
+      with: otherUserId,
+    });
+    return (res?.messages ?? []).map(toMessage);
   }
 
   /**
-   * Invia messaggio
+   * Invia messaggio (il mittente è sempre l'utente del Bearer).
+   * Testo con numeri, link o domini → ApiError 400 (vedi isBlockedMessageError).
    */
-  static async sendMessage(
-    senderId: string,
-    recipientId: string,
-    content: string
-  ): Promise<Message> {
-    const { data, error } = await supabase
-      .from('messages')
-      .insert({
-        sender_id: senderId,
-        recipient_id: recipientId,
-        content: content.trim(),
-      })
-      .select()
-      .single();
-
-    if (error) throw error;
-    return data as Message;
+  static async sendMessage(_senderId: string, recipientId: string, content: string): Promise<Message> {
+    const res = await apiPost<{ message?: ApiMessageRow }>('/api/messages', {
+      receiverId: recipientId,
+      content: content.trim(),
+    });
+    if (!res?.message) throw new Error('Invio del messaggio non riuscito');
+    return toMessage(res.message);
   }
 
   /**
-   * Segna messaggi come letti (es. quando l'utente apre la conversazione)
+   * Segna come letti i messaggi ricevuti da `senderId` (il destinatario è l'utente del Bearer).
    */
-  static async markAsRead(
-    recipientId: string,
-    senderId: string
-  ): Promise<void> {
-    const { error } = await supabase
-      .from('messages')
-      .update({ is_read: true })
-      .eq('recipient_id', recipientId)
-      .eq('sender_id', senderId)
-      .eq('is_read', false);
-
-    if (error) throw error;
+  static async markAsRead(_recipientId: string, senderId: string): Promise<void> {
+    await apiFetch('/api/messages', { method: 'PATCH', body: { with: senderId } });
   }
 }

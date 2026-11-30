@@ -1,9 +1,11 @@
 /**
  * Host Property Amenities Screen
- * Quinta fase onboarding host: servizi e sistemi di sicurezza dell'alloggio
+ * Quinta fase onboarding host: servizi e sistemi di sicurezza dell'alloggio.
+ * Selezione nel PropertyOnboardingContext; alla creazione le chiavi diventano le etichette
+ * usate dal sito in properties.amenities (amenitiesToDbValues).
  */
 
-import React, { useState } from 'react';
+import React from 'react';
 import {
   View,
   Text,
@@ -13,11 +15,11 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { usePropertyOnboarding } from '../../contexts/PropertyOnboardingContext';
 import { theme } from '../../theme';
 import {
   AMENITIES_REQUESTED,
@@ -26,8 +28,6 @@ import {
   type AmenityKey,
 } from '../../constants/propertyOnboarding';
 import type { OnboardingScreenProps } from '../../types/navigation';
-
-const ONBOARDING_AMENITIES_KEY = '@nomadiqe/onboarding_amenities';
 
 function AmenityChip({
   id,
@@ -71,23 +71,17 @@ export default function HostPropertyAmenitiesScreen({
 }: OnboardingScreenProps<'HostPropertyAmenities'>) {
   const { isDark } = useTheme();
   const { t } = useI18n();
-  const [selected, setSelected] = useState<AmenityKey[]>([]);
+  const { state, toggleAmenity } = usePropertyOnboarding();
+  const selected = state.amenities;
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
   const secondary = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
   const cardBg = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)';
 
-  const toggle = (key: AmenityKey) => {
-    setSelected((prev) =>
-      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
-    );
-  };
+  const toggle = (key: AmenityKey) => toggleAmenity(key);
 
-  const handleContinue = async () => {
-    try {
-      await AsyncStorage.setItem(ONBOARDING_AMENITIES_KEY, JSON.stringify(selected));
-    } catch (_) {}
+  const handleContinue = () => {
     navigation.navigate('HostPropertyPhotos');
   };
 

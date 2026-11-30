@@ -1,6 +1,12 @@
 /**
  * Creator Onboarding Screen
- * Flusso in 3 step: categoria → tipi strutture (min 2) → link social → invio richiesta admin
+ * Flusso in 4 step: categoria → tipi strutture (min 2) → link social → disclaimer → invio richiesta admin.
+ * Salvataggio come l'onboarding creator del sito (niente colonne inesistenti su `profiles`):
+ * - categoria  → creator_onboarding.kol_bed_level (ugc_creator=base, micro_influencer=medio, influencer=lusso)
+ * - strutture  → creator_onboarding.preferred_structure_levels (basic | medium | luxury)
+ * - social     → PUT /api/social-accounts (almeno Instagram o TikTok, come sul sito)
+ * - disclaimer → final_terms_accepted + completeOnboarding con POST /api/onboarding/creator/state
+ * Poi il creator attende la verifica admin (creator_verified_at).
  */
 
 import React, { useState } from 'react';
@@ -25,7 +31,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { ProfilesService } from '../../services/profiles.service';
+import { OnboardingService } from '../../services/onboarding.service';
 import type { OnboardingScreenProps } from '../../types/navigation';
 import {
   CREATOR_CATEGORIES,
@@ -38,6 +44,23 @@ import {
 } from '../../constants/creator';
 
 const STEPS = 4;
+
+/** Categoria dell'app → livello KOL&BED del sito (KOL_LEVEL_OPTIONS: UGC / Micro / Macro) */
+const KOL_BED_LEVEL_BY_CATEGORY: Record<CreatorCategory, 'base' | 'medio' | 'lusso'> = {
+  ugc_creator: 'base',
+  micro_influencer: 'medio',
+  influencer: 'lusso',
+};
+
+/** Opportunità struttura dell'app → livelli struttura del sito (senza duplicati) */
+function toPreferredStructureLevels(selections: StructureOpportunity[]): string[] {
+  const levels: string[] = [];
+  for (const s of selections) {
+    const level = s.startsWith('basic') ? 'basic' : s.startsWith('medium') ? 'medium' : 'luxury';
+    if (!levels.includes(level)) levels.push(level);
+  }
+  return levels;
+}
 
 export default function CreatorOnboardingScreen({ navigation }: OnboardingScreenProps<'CreatorOnboarding'>) {
   const { user, refreshProfile } = useAuth();
@@ -64,12 +87,14 @@ export default function CreatorOnboardingScreen({ navigation }: OnboardingScreen
 
   const canProceedStep1 = category != null;
   const canProceedStep2 = structureSelections.length >= MIN_STRUCTURE_SELECTIONS;
+  // Come il sito: serve almeno Instagram o TikTok
+  const canProceedStep3 = !!(socialLinks.instagram?.trim() || socialLinks.tiktok?.trim());
   const canProceedStep4 = disclaimerAccepted;
 
   const handleNext = () => {
     if (step === 1 && canProceedStep1) setStep(2);
     else if (step === 2 && canProceedStep2) setStep(3);
-    else if (step === 3) setStep(4);
+    else if (step === 3 && canProceedStep3) setStep(4);
   };
 
   const handleSubmit = async () => {
@@ -79,15 +104,24 @@ export default function CreatorOnboardingScreen({ navigation }: OnboardingScreen
     }
     try {
       setLoading(true);
-      const links: Record<string, string | null> = {};
-      SOCIAL_PLATFORMS.forEach(({ key }) => {
-        links[key] = socialLinks[key] ?? null;
+      // 1. Account social (scrittura lato server: il client non scrive su social_accounts)
+      const accounts = SOCIAL_PLATFORMS.map(({ key }) => ({
+        platform: key,
+        username: (socialLinks[key] ?? '').trim(),
+      })).filter((a) => a.username);
+      if (accounts.length > 0) {
+        await OnboardingService.replaceSocialAccounts(accounts);
+      }
+      // 2. Preferenze creator + termini accettati + onboarding completato (lo scrive il server)
+      await OnboardingService.saveCreatorState({
+        onboarding: {
+          kol_bed_level: KOL_BED_LEVEL_BY_CATEGORY[category],
+          preferred_structure_levels: toPreferredStructureLevels(structureSelections),
+          final_terms_accepted: true,
+        },
+        completeOnboarding: true,
       });
-      await ProfilesService.submitCreatorApplication(user.id, {
-        creator_category: category,
-        creator_structure_preferences: structureSelections,
-        social_links: links,
-      });
+      // Profilo completato → il RootNavigator passa all'app (creator in attesa di verifica admin)
       await refreshProfile();
       Alert.alert(t('common.success'), t('creator.submitSuccess'), [
         { text: t('common.ok'), onPress: () => {} },
@@ -240,6 +274,9 @@ export default function CreatorOnboardingScreen({ navigation }: OnboardingScreen
               <Text style={[styles.hint, { color: secondaryColor }]}>
                 {t('creator.socialVisibleToHosts')}
               </Text>
+              <Text style={[styles.hint, { color: secondaryColor }]}>
+                {t('creator.socialRequiredHint', { defaultValue: 'Inserisci almeno Instagram o TikTok.' })}
+              </Text>
               {SOCIAL_PLATFORMS.map(({ key, labelKey, placeholder }) => (
                 <Input
                   key={key}
@@ -263,7 +300,8 @@ export default function CreatorOnboardingScreen({ navigation }: OnboardingScreen
               onPress={handleNext}
               disabled={
                 (step === 1 && !canProceedStep1) ||
-                (step === 2 && !canProceedStep2)
+                (step === 2 && !canProceedStep2) ||
+                (step === 3 && !canProceedStep3)
               }
               size="lg"
               style={styles.button}
