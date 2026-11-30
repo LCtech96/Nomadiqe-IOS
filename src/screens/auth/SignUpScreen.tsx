@@ -10,6 +10,12 @@
  *      ruolo, codice invito facoltativo). Creator/Jolly/Host sono approvati subito
  *      (fast-track) e passano direttamente al punto 2a; i Traveler attendono l'admin.
  *
+ * Accettazione obbligatoria di Termini, Privacy e Regole della community con tolleranza
+ * zero verso i contenuti abusivi (App Store 1.2): casella nel passo email (che precede
+ * ogni registrazione e richiesta) e ripetuta nel modulo waitlist, stesso stato. Le API
+ * /api/waitlist/submit e /api/auth/register-approved non hanno campi per salvare il
+ * consenso: per ora è solo un controllo nell'app (nessun campo inventato).
+ *
  * La schermata è montata anche nel GuestStack (PropertyGuestView, SignUp, SignIn,
  * ForgotPassword e VerifyEmail): i pulsanti verso le altre schermate compaiono solo se
  * la rotta esiste nello stack corrente.
@@ -66,6 +72,17 @@ const ROLE_TEXTS: Record<WaitlistRole, { label: AuthTextKey; desc: AuthTextKey; 
   jolly: { label: 'auth.waitlist.roleJolly', desc: 'auth.waitlist.roleJollyDesc', icon: 'construct-outline' },
 };
 
+/**
+ * Link delle pagine legali del sito nel testo di accettazione: i segnaposto
+ * [terms], [privacy] e [rules] di 'auth.terms.accept' (Regole della community =
+ * Codice di Condotta Utenti, app/legal/user-conduct, con la tolleranza zero).
+ */
+const TERMS_LINKS: Record<string, { label: AuthTextKey; path: string }> = {
+  '[terms]': { label: 'auth.waitlist.legalTerms', path: '/legal/terms' },
+  '[privacy]': { label: 'auth.waitlist.legalPrivacy', path: '/legal/privacy' },
+  '[rules]': { label: 'auth.terms.communityRules', path: '/legal/user-conduct' },
+};
+
 export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) {
   const { t, tx, locale } = useAuthTexts();
   const colors = useAuthColors();
@@ -84,6 +101,10 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
   const [roles, setRoles] = useState<WaitlistRole[]>([...WAITLIST_ROLES]);
   const [rolesLoading, setRolesLoading] = useState(false);
   const [duplicateRequest, setDuplicateRequest] = useState(false);
+
+  // Accettazione Termini + Privacy + Regole della community (obbligatoria)
+  const [termsAccepted, setTermsAccepted] = useState(false);
+  const [termsError, setTermsError] = useState<string | undefined>();
 
   const [resendRemaining, startResendCooldown] = useCooldown();
   const [resending, setResending] = useState(false);
@@ -159,11 +180,9 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
 
   const onSubmitEmail = async () => {
     const parsed = emailSchema.safeParse(normalizedEmail);
-    if (!parsed.success) {
-      setEmailError(tx('auth.signup.invalidEmail'));
-      return;
-    }
-    setEmailError(undefined);
+    setEmailError(parsed.success ? undefined : tx('auth.signup.invalidEmail'));
+    setTermsError(termsAccepted ? undefined : tx('auth.terms.required'));
+    if (!parsed.success || !termsAccepted) return;
     setEmail(normalizedEmail);
 
     try {
@@ -195,7 +214,8 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
     const phoneOk = digits.length >= 6 && digits.length <= 15;
     setPhoneError(phoneOk ? undefined : tx('auth.waitlist.phoneInvalid'));
     setRoleError(role ? undefined : tx('auth.waitlist.roleRequired'));
-    if (!phoneOk || !role) return;
+    setTermsError(termsAccepted ? undefined : tx('auth.terms.required'));
+    if (!phoneOk || !role || !termsAccepted) return;
 
     try {
       setLoading(true);
@@ -259,6 +279,56 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
       </View>
     ) : null;
 
+  const toggleTerms = () => {
+    setTermsAccepted((v) => !v);
+    if (termsError) setTermsError(undefined);
+  };
+
+  /** Casella obbligatoria: Termini + Privacy + Regole della community (tolleranza zero). */
+  const renderTermsConsent = () => (
+    <View style={styles.termsBlock}>
+      <View style={styles.termsRow}>
+        <TouchableOpacity
+          onPress={toggleTerms}
+          hitSlop={8}
+          accessibilityRole="checkbox"
+          accessibilityState={{ checked: termsAccepted }}
+          accessibilityLabel={tx('auth.terms.a11y')}
+        >
+          <Ionicons
+            name={termsAccepted ? 'checkbox' : 'square-outline'}
+            size={24}
+            color={termsAccepted ? theme.colors.primary.blue : termsError ? theme.colors.error : colors.secondary}
+          />
+        </TouchableOpacity>
+        <View style={styles.termsTextWrap}>
+          <Text style={[styles.termsText, { color: colors.text }]} onPress={toggleTerms}>
+            {tx('auth.terms.accept')
+              .split(/(\[terms\]|\[privacy\]|\[rules\])/)
+              .map((part, index) => {
+                const link = TERMS_LINKS[part];
+                if (!link) return <React.Fragment key={index}>{part}</React.Fragment>;
+                return (
+                  <Text
+                    key={index}
+                    style={[styles.termsLink, { color: theme.colors.primary.blue }]}
+                    onPress={() => openWebsitePage(link.path)}
+                    accessibilityRole="link"
+                  >
+                    {tx(link.label)}
+                  </Text>
+                );
+              })}
+          </Text>
+          <Text style={[styles.termsNote, { color: colors.secondary }]} onPress={toggleTerms}>
+            {tx('auth.terms.zeroTolerance')}
+          </Text>
+        </View>
+      </View>
+      {termsError ? <Text style={styles.errorText}>{termsError}</Text> : null}
+    </View>
+  );
+
   const renderEmailStep = () => (
     <>
       <View style={styles.header}>
@@ -283,6 +353,7 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
           returnKeyType="go"
           onSubmitEditing={onSubmitEmail}
         />
+        {renderTermsConsent()}
         <Button onPress={onSubmitEmail} loading={loading} disabled={loading} size="lg" style={styles.primaryButton}>
           {tx('auth.signup.continue')}
         </Button>
@@ -377,6 +448,8 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
             containerStyle={styles.referralInput}
           />
 
+          {renderTermsConsent()}
+
           <Button
             onPress={onSubmitWaitlist}
             loading={loading}
@@ -387,15 +460,6 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
             {fastTrack ? tx('auth.waitlist.submitFastTrack') : tx('auth.waitlist.submit')}
           </Button>
 
-          <View style={styles.legalRow}>
-            <TouchableOpacity onPress={() => openWebsitePage('/legal/terms')} hitSlop={6}>
-              <Text style={[styles.legalLink, { color: colors.secondary }]}>{tx('auth.waitlist.legalTerms')}</Text>
-            </TouchableOpacity>
-            <Text style={[styles.legalLink, { color: colors.tertiary }]}> · </Text>
-            <TouchableOpacity onPress={() => openWebsitePage('/legal/privacy')} hitSlop={6}>
-              <Text style={[styles.legalLink, { color: colors.secondary }]}>{tx('auth.waitlist.legalPrivacy')}</Text>
-            </TouchableOpacity>
-          </View>
         </View>
       </>
     );
@@ -619,13 +683,26 @@ const styles = StyleSheet.create({
   referralInput: {
     marginTop: theme.spacing.md,
   },
-  legalRow: {
-    flexDirection: 'row',
-    justifyContent: 'center',
-    marginTop: theme.spacing.lg,
+  termsBlock: {
+    marginTop: theme.spacing.md,
   },
-  legalLink: {
+  termsRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+  },
+  termsTextWrap: {
+    flex: 1,
+    marginLeft: theme.spacing.sm,
+  },
+  termsText: {
+    ...theme.typography.subheadline,
+  },
+  termsLink: {
+    fontWeight: '600',
+  },
+  termsNote: {
     ...theme.typography.footnote,
+    marginTop: theme.spacing.xs,
   },
   infoText: {
     ...theme.typography.callout,

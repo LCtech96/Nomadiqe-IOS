@@ -9,9 +9,12 @@
  *   rimozione e copertina allo stesso modo. Con foto nuove il server rimette la struttura
  *   in attesa di approvazione admin (media_approval_status = 'pending').
  * - elimina struttura → DELETE /api/properties/delete
- * Fase 2: video (HOST_VIDEO_UPLOAD_ENABLED = false sul sito, nessun bucket video),
- * calendario disponibilità/prezzi per data (property_availability in sola lettura per l'app)
- * e sincronizzazione iCal Airbnb/Booking (edge function non verificata): per ora c'è solo
+ * - "Calendario e prezzi" (HostPricingCalendar): stato e prezzo per data dei prossimi 6 mesi
+ *   (GET/POST /api/properties/daily-pricing, mai scritture dirette su property_daily_pricing)
+ *   e link del feed iCal. Visibile solo con permissions.calendar (toggle admin "Calendario",
+ *   come la pagina /calendar del sito).
+ * Fase 2: video (HOST_VIDEO_UPLOAD_ENABLED = false sul sito, nessun bucket video) e import
+ * iCal Airbnb/Booking con sincronizzazione (edge function non verificata): per ora c'è solo
  * il link "Gestisci dal sito" verso /properties/<id>/manage.
  */
 
@@ -43,6 +46,7 @@ import {
   type ProductionProperty,
 } from '../../services/properties.service';
 import type { ProfileScreenProps } from '../../types/navigation';
+import { HostPricingCalendar } from './HostPricingCalendar';
 
 /** Foto scelta dalla galleria, non ancora caricata */
 interface PickedPhoto {
@@ -65,6 +69,8 @@ export default function HostStructureScreen({
   const { user, permissions } = useAuth();
   // /api/properties/create richiede la dashboard abilitata dall'admin (requireFeatureApi 'dashboard')
   const canAddProperty = !!permissions?.dashboard;
+  // Calendario host: toggle admin "Calendario" (sul sito /calendar usa lo stesso gate)
+  const canUseCalendar = !!permissions?.calendar;
   const { isDark } = useTheme();
   const { t } = useI18n();
   const propertyId = route.params?.propertyId;
@@ -493,11 +499,24 @@ export default function HostStructureScreen({
           </Text>
         </View>
 
-        {/* Fase 2: video, calendario disponibilità/prezzi e sincronizzazione iCal → dal sito */}
+        {/* Calendario e prezzi per data (API del sito) + link iCal */}
+        {property?.id && canUseCalendar && (
+          <HostPricingCalendar
+            key={property.id}
+            propertyId={property.id}
+            basePricePerNight={Number(price) || 0}
+          />
+        )}
+
+        {/* Fase 2: video e import iCal da Airbnb/Booking → dal sito */}
         <View style={[styles.websiteCard, { backgroundColor: cardBg }]}>
-          <Text style={[styles.sectionTitle, { color: textColor }]}>Video, calendario e prezzi per data</Text>
+          <Text style={[styles.sectionTitle, { color: textColor }]}>
+            {canUseCalendar ? 'Video e sincronizzazione calendari' : 'Video, calendario e prezzi per data'}
+          </Text>
           <Text style={[styles.websiteHint, { color: secondary }]}>
-            Video, disponibilità, prezzi per data e sincronizzazione con Airbnb e Booking.com si gestiscono per ora dal sito Nomadiqe.
+            {canUseCalendar
+              ? 'Video e importazione dei calendari di Airbnb e Booking.com si gestiscono per ora dal sito Nomadiqe.'
+              : 'Video, disponibilità, prezzi per data e sincronizzazione con Airbnb e Booking.com si gestiscono per ora dal sito Nomadiqe.'}
           </Text>
           <TouchableOpacity style={styles.websiteLink} onPress={openOnWebsite} disabled={!property?.id}>
             <Ionicons name="open-outline" size={20} color={theme.colors.primary.blue} />

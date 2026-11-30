@@ -148,6 +148,8 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
 
   const isHost = profile.role === 'host';
   const showDashboard = !!profile.role && permissions.dashboard;
+  // Fase 2: dashboard jolly in sola lettura (jolly approvati: permissions.dashboard è false se in attesa)
+  const showJollyDashboard = profile.role === 'jolly' && permissions.dashboard;
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor }]} edges={['top']}>
@@ -324,6 +326,30 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
               {!(showDashboard && isHost) && <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />}
             </View>
           )}
+
+          {/* Row 3 (Fase 2): Le mie prenotazioni (tutti) + Prenotazioni ricevute (host) / Dashboard jolly (jolly) */}
+          <View style={styles.gridRow}>
+            <GridCard
+              icon="calendar-outline"
+              label="Le mie prenotazioni"
+              onPress={() => navigation.navigate('MyBookings')}
+            />
+            {isHost ? (
+              <GridCard
+                icon="file-tray-full-outline"
+                label="Prenotazioni ricevute"
+                onPress={() => navigation.navigate('HostBookings')}
+              />
+            ) : showJollyDashboard ? (
+              <GridCard
+                icon="briefcase-outline"
+                label="Dashboard jolly"
+                onPress={() => navigation.navigate('JollyDashboard')}
+              />
+            ) : (
+              <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />
+            )}
+          </View>
 
           {/* Strutture host (card lista strutture) */}
           {isHost && hostStructures.length > 0 && (

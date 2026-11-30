@@ -9,10 +9,14 @@
  *   creator_status non esiste in produzione.
  * - nicchie creator non caricate (creator_niches non ha grant per il client).
  * - le richieste di collaborazione passano dalle API del sito (vedi CollaborationRequestSheet).
- * - il dettaglio struttura si apre nella tab Esplora solo se è abilitata (permissions.explore).
+ * - il dettaglio struttura si apre nella tab Esplora (ExploreStack 'PropertyDetail') solo se è
+ *   abilitata (permissions.explore); altrimenti si apre la pagina della struttura sul sito.
+ * - limite giornaliero degli swipe (host, creator e jolly con account Base, contati dal server):
+ *   ogni swipe passa da POST /api/kol-bed/swipe (vedi kolbedSwipeLimit.ts). Al limite solo un
+ *   messaggio neutro, senza promuovere né collegare l'account a pagamento (Apple 3.1.1).
  */
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -26,8 +30,9 @@ import {
   Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useNavigation } from '@react-navigation/native';
+import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
+import * as WebBrowser from 'expo-web-browser';
 
 import { Card, Avatar, Badge, BioText } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
@@ -39,6 +44,16 @@ import { PropertiesService } from '../../services/properties.service';
 import { KolbedSwipeStack } from './KolbedSwipeStack';
 import { CollaborationRequestSheet } from './CollaborationRequestSheet';
 import { isSiteAdminEmail } from '../../constants/permissions';
+import { config } from '../../constants/config';
+import {
+  KOLBED_LIMITED_ROLES,
+  KOLBED_SWIPE_LIMIT_MESSAGE,
+  KOLBED_SWIPE_LIMIT_TITLE,
+  fetchKolbedSwipeQuota,
+  isKolbedSwipeLimitReached,
+  registerKolbedSwipe,
+  type KolbedSwipeQuota,
+} from './kolbedSwipeLimit';
 import type { UserProfile } from '../../types';
 import type { UserRole } from '../../types/user';
 import type { Property } from '../../types/property';
@@ -119,6 +134,11 @@ export default function KOLBEDScreen() {
 
   // Creator view
   const [creatorViewMode, setCreatorViewMode] = useState<'structures' | 'hosts'>('structures');
+
+  // Limite giornaliero swipe (stato dal server; null = sconosciuto → si chiede a ogni swipe)
+  const [swipeQuota, setSwipeQuota] = useState<KolbedSwipeQuota | null>(null);
+  const swipeQuotaRef = useRef<KolbedSwipeQuota | null>(null);
+  swipeQuotaRef.current = swipeQuota;
 
   const myRole = profile?.role ?? null;
   const hostId = profile?.id ?? null;
@@ -227,13 +247,70 @@ export default function KOLBEDScreen() {
     load();
   };
 
+  // ── Limite giornaliero swipe ───────────────────────────────────────────
+  const swipeLimitedRole = !!myRole && (KOLBED_LIMITED_ROLES as readonly string[]).includes(myRole);
+
+  // Stato aggiornato a ogni ritorno sulla tab (cambio giorno, account aggiornato dal sito)
+  useFocusEffect(
+    useCallback(() => {
+      if (!swipeLimitedRole) {
+        setSwipeQuota(null);
+        return;
+      }
+      let cancelled = false;
+      fetchKolbedSwipeQuota().then((quota) => {
+        if (!cancelled && quota) setSwipeQuota(quota);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [swipeLimitedRole, profile?.id])
+  );
+
+  const showSwipeLimitMessage = () => {
+    Alert.alert(KOLBED_SWIPE_LIMIT_TITLE, KOLBED_SWIPE_LIMIT_MESSAGE);
+  };
+
+  /**
+   * Prima di ogni swipe (destra o sinistra): il server conta e decide (POST /api/kol-bed/swipe).
+   * Account senza limite (limit null dal server) o ruoli non limitati: nessuna chiamata, come il sito.
+   */
+  const beforeSwipe = useCallback(async (): Promise<boolean> => {
+    if (!swipeLimitedRole) return true;
+    const known = swipeQuotaRef.current;
+    if (known && known.limit === null) return true;
+    const { allowed, quota } = await registerKolbedSwipe();
+    if (quota) setSwipeQuota(quota);
+    if (!allowed) {
+      showSwipeLimitMessage();
+      return false;
+    }
+    return true;
+  }, [swipeLimitedRole]);
+
+  const swipeLimitReached = swipeLimitedRole && isKolbedSwipeLimitReached(swipeQuota);
+  const swipeLimitBanner = swipeLimitReached ? (
+    <View style={styles.limitBanner}>
+      <Ionicons name="time-outline" size={16} color={secondaryColor} />
+      <Text style={[styles.limitBannerText, { color: secondaryColor }]}>{KOLBED_SWIPE_LIMIT_MESSAGE}</Text>
+    </View>
+  ) : null;
+
   // ── Actions ────────────────────────────────────────────────────────────
-  /** La tab Esplora è montata solo se permissions.explore (MainTabs): altrimenti niente dettaglio */
-  const canOpenPropertyDetail = permissions.explore;
+  /**
+   * La tab Esplora è montata solo se permissions.explore (MainTabs): in quel caso il dettaglio
+   * si apre in ExploreStack 'PropertyDetail', altrimenti la pagina della struttura sul sito.
+   */
   const openPropertyDetail = (propertyId: string) => {
-    if (!canOpenPropertyDetail) return;
-    (navigation.getParent() as { navigate: (tab: string, params?: { screen: string; params: { propertyId: string } }) => void })
-      ?.navigate('ExploreTab', { screen: 'PropertyDetail', params: { propertyId } });
+    if (permissions.explore) {
+      (navigation.getParent() as { navigate: (tab: string, params?: { screen: string; params: { propertyId: string } }) => void })
+        ?.navigate('ExploreTab', { screen: 'PropertyDetail', params: { propertyId } });
+      return;
+    }
+    const url = `${config.website.baseUrl}/properties/${encodeURIComponent(propertyId)}`;
+    WebBrowser.openBrowserAsync(url).catch(() =>
+      Alert.alert(t('common.error'), 'Impossibile aprire la pagina della struttura.')
+    );
   };
 
   const handleSwipeLeft = (p: UserProfile) => {
@@ -352,11 +429,13 @@ export default function KOLBEDScreen() {
           )}
 
           {/* Swipe stack */}
+          {swipeLimitBanner}
           <View style={styles.swipeArea}>
             <KolbedSwipeStack
               profiles={swipeStack}
               onSwipeLeft={handleSwipeLeft}
               onRequestCollaboration={openCollaborationSheet}
+              onBeforeSwipe={beforeSwipe}
             />
           </View>
         </>
@@ -400,13 +479,17 @@ export default function KOLBEDScreen() {
 
           {creatorViewMode === 'hosts' ? (
             /* Swipe Host */
-            <View style={styles.swipeArea}>
-              <KolbedSwipeStack
-                profiles={swipeStack}
-                onSwipeLeft={handleSwipeLeft}
-                onRequestCollaboration={openCollaborationSheet}
-              />
-            </View>
+            <>
+              {swipeLimitBanner}
+              <View style={styles.swipeArea}>
+                <KolbedSwipeStack
+                  profiles={swipeStack}
+                  onSwipeLeft={handleSwipeLeft}
+                  onRequestCollaboration={openCollaborationSheet}
+                  onBeforeSwipe={beforeSwipe}
+                />
+              </View>
+            </>
           ) : (
             /* Strutture per te */
             <ScrollView
@@ -431,8 +514,7 @@ export default function KOLBEDScreen() {
                     return (
                       <TouchableOpacity
                         key={prop.id}
-                        activeOpacity={canOpenPropertyDetail ? 0.7 : 1}
-                        disabled={!canOpenPropertyDetail}
+                        activeOpacity={0.7}
                         onPress={() => openPropertyDetail(prop.id)}
                       >
                         <Card style={styles.structureCard}>
@@ -576,6 +658,20 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     maxWidth: 100,
   },
+
+  // Limite giornaliero swipe (messaggio neutro)
+  limitBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginHorizontal: theme.spacing.screenPadding,
+    marginBottom: theme.spacing.sm,
+    paddingHorizontal: theme.spacing.md,
+    paddingVertical: theme.spacing.sm,
+    borderRadius: theme.borderRadius.md,
+    backgroundColor: 'rgba(120,120,128,0.12)',
+  },
+  limitBannerText: { ...theme.typography.footnote, flex: 1 },
 
   // Swipe area
   swipeArea: {

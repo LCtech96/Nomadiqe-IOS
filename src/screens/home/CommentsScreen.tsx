@@ -2,6 +2,9 @@
  * Comments Screen
  * Lista commenti approvati (più quelli dell'utente in attesa) + input per inviare un nuovo
  * commento (approved=false: visibile a tutti dopo l'approvazione admin, come sul sito).
+ *
+ * Moderazione (App Store 1.2): menu ⋯ / pressione prolungata sui commenti altrui con
+ * "Segnala commento" e "Blocca utente"; i commenti di utenti bloccati sono nascosti subito.
  */
 
 import React, { useState, useEffect } from 'react';
@@ -26,6 +29,14 @@ import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
 import { PostsService, commentAuthorFromProfile } from '../../services/posts.service';
+import { useBlockedUsers, withoutBlocked } from '../../services/moderation.service';
+import {
+  ReportSheet,
+  openActionMenu,
+  toggleBlockUser,
+  type ReportTarget,
+} from '../../components/custom/ReportSheet';
+import { openUserProfile } from '../profile/ViewUserProfileScreen';
 import { formatRelativeTime } from '../../utils/formatters';
 import type { HomeScreenProps } from '../../types/navigation';
 import type { PostComment } from '../../types';
@@ -42,6 +53,29 @@ export default function CommentsScreen({
   const [refreshing, setRefreshing] = useState(false);
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
+  const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
+  const { blockedIds } = useBlockedUsers(user?.id);
+  // Commenti di utenti bloccati nascosti subito (il server li filtrerà una volta attivo)
+  const visibleComments = withoutBlocked(comments, blockedIds, (c) => c.user_id);
+
+  const openCommentMenu = (comment: PostComment) => {
+    if (!user?.id || comment.user_id === user.id) return;
+    const name = comment.user?.full_name || comment.user?.username || 'Utente';
+    openActionMenu(
+      [
+        {
+          label: 'Segnala commento',
+          onPress: () => setReportTarget({ type: 'comment', id: comment.id, name }),
+        },
+        {
+          label: 'Blocca utente',
+          destructive: true,
+          onPress: () => toggleBlockUser({ userId: comment.user_id, name, block: true }),
+        },
+      ],
+      name
+    );
+  };
 
   const loadComments = async () => {
     try {
@@ -120,7 +154,7 @@ export default function CommentsScreen({
         keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
       >
         <FlatList
-          data={comments}
+          data={visibleComments}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.list}
           refreshControl={
@@ -137,27 +171,50 @@ export default function CommentsScreen({
               </Text>
             </View>
           }
-          renderItem={({ item }) => (
-            <View style={styles.commentRow}>
-              <Avatar uri={item.user?.avatar_url} size={36} />
-              <View style={styles.commentBody}>
-                <View style={styles.commentHeader}>
-                  <Text style={[styles.commentAuthor, { color: textColor }]}>
-                    {item.user?.full_name || item.user?.username || 'Utente'}
-                  </Text>
-                  <Text style={[styles.commentTime, { color: secondary }]}>
-                    {formatRelativeTime(item.created_at)}
+          renderItem={({ item }) => {
+            const canModerate = !!user?.id && item.user_id !== user.id;
+            return (
+              <TouchableOpacity
+                style={styles.commentRow}
+                activeOpacity={1}
+                onLongPress={canModerate ? () => openCommentMenu(item) : undefined}
+                delayLongPress={350}
+              >
+                <TouchableOpacity
+                  onPress={() => item.user_id && openUserProfile(navigation, item.user_id)}
+                  disabled={!item.user_id}
+                >
+                  <Avatar uri={item.user?.avatar_url} size={36} />
+                </TouchableOpacity>
+                <View style={styles.commentBody}>
+                  <View style={styles.commentHeader}>
+                    <Text style={[styles.commentAuthor, { color: textColor }]}>
+                      {item.user?.full_name || item.user?.username || 'Utente'}
+                    </Text>
+                    <Text style={[styles.commentTime, { color: secondary }]}>
+                      {formatRelativeTime(item.created_at)}
+                    </Text>
+                  </View>
+                  {!item.approved && (
+                    <Text style={styles.commentPending}>In attesa di approvazione</Text>
+                  )}
+                  <Text style={[styles.commentContent, { color: textColor }]}>
+                    {item.content}
                   </Text>
                 </View>
-                {!item.approved && (
-                  <Text style={styles.commentPending}>In attesa di approvazione</Text>
-                )}
-                <Text style={[styles.commentContent, { color: textColor }]}>
-                  {item.content}
-                </Text>
-              </View>
-            </View>
-          )}
+                {canModerate ? (
+                  <TouchableOpacity
+                    onPress={() => openCommentMenu(item)}
+                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                    style={styles.commentMenuBtn}
+                    accessibilityLabel="Opzioni commento"
+                  >
+                    <Ionicons name="ellipsis-horizontal" size={18} color={secondary} />
+                  </TouchableOpacity>
+                ) : null}
+              </TouchableOpacity>
+            );
+          }}
         />
 
         {user ? (
@@ -199,6 +256,8 @@ export default function CommentsScreen({
           </View>
         )}
       </KeyboardAvoidingView>
+
+      <ReportSheet visible={!!reportTarget} target={reportTarget} onClose={() => setReportTarget(null)} />
     </SafeAreaView>
   );
 }
@@ -231,6 +290,7 @@ const styles = StyleSheet.create({
   commentTime: { ...theme.typography.caption1 },
   commentPending: { ...theme.typography.caption1, color: '#F5A623', fontWeight: '600', marginBottom: 2 },
   commentContent: { ...theme.typography.body },
+  commentMenuBtn: { paddingLeft: theme.spacing.sm, paddingTop: 2 },
   inputRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',

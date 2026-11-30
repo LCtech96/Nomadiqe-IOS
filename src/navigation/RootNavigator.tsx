@@ -10,12 +10,18 @@
  *   2. loggato, profilo in caricamento → splash
  *   3. loggato, profilo NON caricato (rete/server) → schermata errore con "Riprova" (mai l'onboarding)
  *   4. link_only_path valorizzato → schermata "accesso limitato al link" con apertura sul sito
- *   5. ruolo assente o onboarding non completato → Onboarding (traveler e jolly approvato esclusi)
- *   6. altrimenti → Main; tab iniziale Home se consentita dai toggle admin, altrimenti Profilo
+ *   5. Termini + Privacy + Regole della community non ancora accettati nell'app da questo
+ *      account (App Store 1.2) → TermsAcceptanceScreen a schermo intero, una volta per
+ *      utente + versione (services/account.service.ts → useTermsAcceptance)
+ *   6. ruolo assente o onboarding non completato → Onboarding (traveler e jolly approvato esclusi)
+ *   7. altrimenti → Main; tab iniziale Home se consentita dai toggle admin, altrimenti Profilo
+ *
+ * Notifiche push (services/push.service.ts → usePushNotifications): con Main montata si registra
+ * il token Expo e il tocco su una notifica apre la schermata collegata tramite navigationRef.
  */
 
 import React, { useState, useEffect } from 'react';
-import { NavigationContainer } from '@react-navigation/native';
+import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { View, Text, Image, StyleSheet, TouchableOpacity, Alert } from 'react-native';
 import { Linking } from 'react-native';
@@ -27,6 +33,8 @@ import { config } from '../constants/config';
 import { getInitialMainTab, getLinkOnlyPath, needsOnboarding } from '../constants/permissions';
 import { theme } from '../theme';
 import { supabase } from '../services/supabase';
+import { usePushNotifications } from '../services/push.service';
+import { useTermsAcceptance } from '../services/account.service';
 
 // Import navigators
 import { AuthStack } from './AuthStack';
@@ -35,8 +43,12 @@ import { OnboardingStack } from './OnboardingStack';
 import { MainTabs } from './MainTabs';
 
 import CreatePostScreen from '../screens/home/CreatePostScreen';
+import TermsAcceptanceScreen from '../screens/auth/TermsAcceptanceScreen';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
+
+/** Ref del NavigationContainer: serve alle notifiche push per aprire la schermata collegata */
+const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
 const scheme = config.app.shareScheme || 'nomadiqe';
 
@@ -206,9 +218,34 @@ export function RootNavigator() {
     });
   }, []);
 
+  // Accettazione dei Termini (App Store 1.2): letta da AsyncStorage per l'utente loggato
+  const terms = useTermsAcceptance(user?.id ?? null);
+
   // Loggato ma profilo non ancora arrivato: splash (evita il lampo dell'onboarding)
   const waitingProfile = !!user && !profile && (profileStatus === 'idle' || profileStatus === 'loading');
-  const isLoading = Boolean(loading) || waitingProfile;
+  // Loggato ma accettazione ancora in lettura (pochi ms; max 3 s se lo storage non risponde)
+  const waitingTerms = !!user && terms.status === 'loading';
+  const isLoading = Boolean(loading) || waitingProfile || waitingTerms;
+
+  // Notifiche push: registrazione del token dopo il login e apertura della schermata al tocco.
+  // Attive solo con l'app principale montata (profilo pronto, Termini accettati,
+  // niente onboarding / accesso solo link)
+  const [navigationReadyKey, setNavigationReadyKey] = useState(0);
+  const pushActive =
+    !!user &&
+    !!profile &&
+    profileStatus === 'ready' &&
+    !isLoading &&
+    terms.status === 'accepted' &&
+    !getLinkOnlyPath(profile) &&
+    !needsOnboarding(profile);
+  usePushNotifications({
+    userId: user?.id ?? null,
+    active: pushActive,
+    navigationRef,
+    navigationReadyKey,
+    permissions,
+  });
 
   if (isLoading) {
     return (
@@ -234,6 +271,12 @@ export function RootNavigator() {
     return <LinkOnlyScreen path={linkOnlyPath} />;
   }
 
+  // Termini + Privacy + Regole della community da accettare (una volta per utente + versione),
+  // prima dell'onboarding e dell'app principale. accept() sblocca sempre, anche se lo storage fallisce
+  if (user && terms.status === 'required') {
+    return <TermsAcceptanceScreen onAccept={terms.accept} />;
+  }
+
   const showOnboarding = !!user && needsOnboarding(profile);
   const initialTab = getInitialMainTab(profile, permissions);
 
@@ -241,7 +284,7 @@ export function RootNavigator() {
   const showGuestFlow = !user && initialGuestPropertyId;
 
   return (
-    <NavigationContainer>
+    <NavigationContainer ref={navigationRef} onReady={() => setNavigationReadyKey((k) => k + 1)}>
       <Stack.Navigator screenOptions={screenOptions}>
         {!user ? (
           showGuestFlow ? (

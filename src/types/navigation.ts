@@ -37,12 +37,14 @@ export type OnboardingStackParamList = {
 };
 
 // Main Tabs
+// HomeTab / ExploreTab / ProfileTab contengono uno stack: si può aprire direttamente una sua
+// schermata, es. navigate('ProfileTab', { screen: 'MyBookings', initial: false }).
 export type MainTabParamList = {
-  HomeTab: undefined;
-  ExploreTab: undefined;
+  HomeTab: NavigatorScreenParams<HomeStackParamList> | undefined;
+  ExploreTab: NavigatorScreenParams<ExploreStackParamList> | undefined;
   Create: undefined;
   KOLBEDTab: undefined;
-  ProfileTab: undefined;
+  ProfileTab: NavigatorScreenParams<ProfileStackParamList> | undefined;
 };
 
 // Home Stack
@@ -52,12 +54,16 @@ export type HomeStackParamList = {
   UserProfile: { userId: string };
   PropertyDetail: { propertyId: string };
   Comments: { postId: string };
+  /** "Scrivi" dal profilo pubblico aperto dal feed (screens/messages/ConversationScreen) */
+  Conversation: { recipientId: string; recipientName: string };
 };
 
 // Explore Stack
 export type ExploreStackParamList = {
   ExploreMap: undefined;
   PropertyDetail: { propertyId: string };
+  /** Richiesta di prenotazione (schermata in screens/bookings) */
+  BookingRequest: { propertyId: string };
   UserProfile: { userId: string };
   Filters: undefined;
 };
@@ -85,6 +91,15 @@ export type ProfileStackParamList = {
   ViewUserProfile: { userId: string };
   /** Dettaglio post: immagini, like, commenti (stesso stack del profilo) */
   PostDetail: { postId: string };
+  /** Prenotazioni del viaggiatore (screens/bookings) */
+  MyBookings: undefined;
+  /** Host: richieste e prenotazioni ricevute (screens/bookings) */
+  HostBookings: undefined;
+  BookingDetail: { bookingId: string };
+  /** Utenti bloccati (screens/profile/BlockedUsersScreen) */
+  BlockedUsers: undefined;
+  /** Jolly: richieste e prenotazioni dei servizi, sola lettura (screens/jolly) */
+  JollyDashboard: undefined;
 };
 
 /**

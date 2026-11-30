@@ -16,6 +16,13 @@
  *   foto       → upload Cloudinary (OnboardingService.uploadImage) + `images` via /update
  *                (il server rimette media_approval_status = 'pending' → moderazione admin)
  *   link iCal  → PATCH /api/properties/[id]/calendar-sync
+ * - Calendario e prezzi per data (Fase 2, tabella `property_daily_pricing`, come il calendario
+ *   host del sito):
+ *   lettura   → GET  /api/properties/daily-pricing?propertyId=&from=&to= (pubblica); se la route
+ *               non risponde, lettura diretta della tabella (SELECT pubblica)
+ *   scrittura → POST /api/properties/daily-pricing (solo proprietario, il server scrive con il
+ *               client admin). MAI scritture dirette su property_daily_pricing dal client.
+ *   export    → feed iCal pubblico /api/calendar/ical/<id>.ics (date chiuse / riservate KOL&BED)
  * - Fase 2: `property_media`, bucket "properties", RPC *_property_media e l'edge function
  *   sync-property-calendar non esistono (o non sono verificate) in produzione;
  *   `property_availability` è in sola lettura (colonne: date, available, price_override).
@@ -24,7 +31,7 @@
 
 import * as ImageManipulator from 'expo-image-manipulator';
 import { supabase } from './supabase';
-import { apiFetch, apiPost } from './api';
+import { ApiError, apiFetch, apiGet, apiPost, isApiError } from './api';
 import { config } from '../constants/config';
 import {
   OnboardingService,
@@ -56,6 +63,49 @@ export interface PropertyAvailabilityRow {
   price_override: number | null;
   created_at?: string;
   updated_at?: string;
+}
+
+/**
+ * Stato di una data in `property_daily_pricing` (calendario host del sito):
+ * available = aperta · closed = chiusa per tutti · kolbed = aperta solo per KOL&BED
+ * (chiusa per gli ospiti; dall'app si può solo riaprire o chiudere).
+ */
+export type PropertyDailyPricingStatus = 'available' | 'closed' | 'kolbed';
+
+/** Una data del calendario prezzi (solo le date con una riga: le altre sono aperte a prezzo base). */
+export interface PropertyDailyPricingDay {
+  date: string;
+  status: PropertyDailyPricingStatus;
+  /** Prezzo per quella notte in centesimi; null = prezzo base della struttura */
+  price_cents: number | null;
+}
+
+/** Riga da salvare con POST /api/properties/daily-pricing (contratto della route del sito). */
+export interface PropertyDailyPricingEntry {
+  date: string;
+  status: 'available' | 'closed';
+  price_cents: number | null;
+}
+
+/** Codici di errore di saveDailyPricing pensati per la UI. */
+export const DAILY_PRICING_NOT_ENABLED = 'not_enabled';
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function normalizeDailyPricingRow(row: {
+  date?: unknown;
+  status?: unknown;
+  price_cents?: unknown;
+}): PropertyDailyPricingDay | null {
+  if (typeof row?.date !== 'string') return null;
+  const date = row.date.slice(0, 10);
+  if (!ISO_DATE_RE.test(date)) return null;
+  const rawStatus = String(row.status ?? '').trim().toLowerCase();
+  const status: PropertyDailyPricingStatus =
+    rawStatus === 'closed' ? 'closed' : rawStatus === 'kolbed' ? 'kolbed' : 'available';
+  const cents = toNumberOrNull(row.price_cents);
+  // Come computeStayTotal del sito: è un override solo se > 0
+  return { date, status, price_cents: cents !== null && cents > 0 ? Math.round(cents) : null };
 }
 
 /** Media struttura in attesa di approvazione admin (tabella assente in produzione: Fase 2) */
@@ -468,41 +518,203 @@ export class PropertiesService {
   }
 
   /**
-   * Disponibilità per un periodo (sola lettura). `status` è derivato da `available`.
+   * Disponibilità per un periodo (sola lettura, usata dal calendario della richiesta di
+   * collaborazione). Unisce `property_availability` (available=false → occupied) e il
+   * calendario host `property_daily_pricing` che l'host gestisce dal sito o dall'app:
+   * closed → closed, kolbed → collab_available, price_cents → price_override (euro).
+   * Lancia solo se falliscono entrambe le letture.
    */
   static async getAvailability(
     propertyId: string,
     startDate: string,
     endDate: string
   ): Promise<PropertyAvailabilityRow[]> {
-    const { data, error } = await supabase
-      .from('property_availability')
-      .select('id, property_id, date, available, price_override')
-      .eq('property_id', propertyId)
-      .gte('date', startDate)
-      .lte('date', endDate)
-      .order('date');
+    const [legacyRes, dailyRes] = await Promise.allSettled([
+      supabase
+        .from('property_availability')
+        .select('id, property_id, date, available, price_override')
+        .eq('property_id', propertyId)
+        .gte('date', startDate)
+        .lte('date', endDate)
+        .order('date')
+        .then(({ data, error }) => {
+          if (error) throw error;
+          return (data || []) as Array<{
+            id: string;
+            property_id: string;
+            date: string;
+            available: boolean | null;
+            price_override: number | string | null;
+          }>;
+        }),
+      this.getDailyPricing(propertyId, startDate, endDate),
+    ]);
+    if (legacyRes.status === 'rejected' && dailyRes.status === 'rejected') throw legacyRes.reason;
 
+    const byDate = new Map<string, PropertyAvailabilityRow>();
+    if (legacyRes.status === 'fulfilled') {
+      for (const r of legacyRes.value) {
+        byDate.set(r.date, {
+          id: r.id,
+          property_id: r.property_id,
+          date: r.date,
+          available: r.available,
+          status: r.available === false ? 'occupied' : 'available',
+          price_override: toNumberOrNull(r.price_override),
+        });
+      }
+    }
+    if (dailyRes.status === 'fulfilled') {
+      for (const d of dailyRes.value) {
+        const current = byDate.get(d.date);
+        let status: AvailabilityStatus = current?.status ?? 'available';
+        if (d.status === 'closed') status = 'closed';
+        else if (d.status === 'kolbed' && status !== 'occupied') status = 'collab_available';
+        byDate.set(d.date, {
+          id: current?.id ?? `daily-${propertyId}-${d.date}`,
+          property_id: propertyId,
+          date: d.date,
+          available: current?.available ?? null,
+          status,
+          price_override: d.price_cents != null ? d.price_cents / 100 : current?.price_override ?? null,
+        });
+      }
+    }
+    return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  /**
+   * Prezzi e stato per data del calendario host (from/to inclusi, YYYY-MM-DD).
+   * Helper UNICO dell'app per il calendario prezzi (scheda struttura, prenotazione, calendario host).
+   * GET /api/properties/daily-pricing (pubblica); se la route non è disponibile (non ancora
+   * pubblicata, 503, rete) si legge la tabella pubblica property_daily_pricing.
+   * Lo stato 'kolbed' resta tale: per gli ospiti vale come chiuso (vedi isClosedForGuests in
+   * explore.service), l'host lo vede come data riservata KOL&BED.
+   * Lancia solo se falliscono entrambe (o se `options.signal` viene annullato: AbortError).
+   */
+  static async getDailyPricing(
+    propertyId: string,
+    from: string,
+    to: string,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<PropertyDailyPricingDay[]> {
+    const { signal } = options;
+    try {
+      const res = await apiGet<{ items?: unknown }>(
+        '/api/properties/daily-pricing',
+        { propertyId, from, to },
+        { auth: false, signal }
+      );
+      if (Array.isArray(res?.items)) {
+        return (res.items as Array<Record<string, unknown>>)
+          .map((row) => normalizeDailyPricingRow(row))
+          .filter((row): row is PropertyDailyPricingDay => row !== null)
+          .sort((a, b) => a.date.localeCompare(b.date));
+      }
+    } catch (err) {
+      // Annullata dal chiamante (schermata smontata): nessun ripiego sulla tabella
+      if (signal?.aborted) throw err;
+      if (isApiError(err) && err.status !== 0 && err.status !== 404 && err.status !== 503) {
+        console.warn('[properties] daily-pricing API:', err.status, err.message);
+      }
+    }
+
+    // Solo lettura (SELECT pubblica): le scritture passano SEMPRE dall'API
+    let query = supabase
+      .from('property_daily_pricing')
+      .select('date, status, price_cents')
+      .eq('property_id', propertyId)
+      .gte('date', from)
+      .lte('date', to)
+      .order('date');
+    if (signal) query = query.abortSignal(signal);
+    const { data, error } = await query;
     if (error) throw error;
-    return ((data || []) as Array<{
-      id: string;
-      property_id: string;
-      date: string;
-      available: boolean | null;
-      price_override: number | string | null;
-    }>).map((r) => ({
-      id: r.id,
-      property_id: r.property_id,
-      date: r.date,
-      available: r.available,
-      status: r.available === false ? 'occupied' : 'available',
-      price_override: toNumberOrNull(r.price_override),
-    }));
+    return ((data || []) as Array<Record<string, unknown>>)
+      .map((row) => normalizeDailyPricingRow(row))
+      .filter((row): row is PropertyDailyPricingDay => row !== null);
+  }
+
+  /**
+   * Salva stato e prezzo di una o più date con POST /api/properties/daily-pricing
+   * (solo il proprietario; il server scrive con il client admin). Ogni voce sostituisce la
+   * riga di quella data: va inviato anche il valore che non cambia (stato o prezzo).
+   * price_cents null = prezzo base. Errori: ApiError del server; con la funzione non ancora
+   * attiva sul sito (503 not_enabled o route assente) ApiError con code DAILY_PRICING_NOT_ENABLED.
+   */
+  static async saveDailyPricing(propertyId: string, entries: PropertyDailyPricingEntry[]): Promise<void> {
+    if (!propertyId || entries.length === 0) return;
+    const clean = entries.map((e) => {
+      if (!ISO_DATE_RE.test(e.date)) throw new Error(`Data non valida: ${e.date}`);
+      const cents = e.price_cents;
+      if (cents !== null && (!Number.isInteger(cents) || cents <= 0)) {
+        throw new Error('Prezzo non valido.');
+      }
+      return { date: e.date, status: e.status === 'closed' ? 'closed' : 'available', price_cents: cents };
+    });
+    try {
+      await apiPost('/api/properties/daily-pricing', { propertyId, entries: clean });
+    } catch (err) {
+      // Route non ancora pubblicata: 404 della piattaforma (pagina HTML, non il JSON della route)
+      const routeMissing = isApiError(err) && err.status === 404 && !(err.data && typeof err.data === 'object');
+      const notEnabled = isApiError(err) && err.status === 503 && (!err.code || err.code === 'not_enabled');
+      if (isApiError(err) && (routeMissing || notEnabled)) {
+        throw new ApiError(
+          err.status,
+          'Il salvataggio del calendario dall\'app non è ancora attivo. Riprova più tardi o usa il sito Nomadiqe.',
+          DAILY_PRICING_NOT_ENABLED,
+          err.data
+        );
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Notti occupate da prenotazioni (pending / confirmed / completed) nel periodo, per il
+   * calendario host: lettura diretta di `bookings` (RLS: visibili al proprietario).
+   * Non lancia: in errore restituisce un insieme vuoto (il server resta l'unica barriera).
+   */
+  static async getBookedNights(propertyId: string, from: string, to: string): Promise<Set<string>> {
+    const nights = new Set<string>();
+    try {
+      const { data, error } = await supabase
+        .from('bookings')
+        .select('check_in, check_out, status')
+        .eq('property_id', propertyId)
+        .in('status', ['pending', 'confirmed', 'completed'])
+        .lte('check_in', to)
+        .gte('check_out', from);
+      if (error) throw error;
+      for (const b of (data || []) as Array<{ check_in: string | null; check_out: string | null }>) {
+        const checkIn = String(b.check_in ?? '').slice(0, 10);
+        const checkOut = String(b.check_out ?? '').slice(0, 10);
+        if (!ISO_DATE_RE.test(checkIn) || !ISO_DATE_RE.test(checkOut)) continue;
+        // Una notte per ogni giorno tra check_in (incluso) e check_out (escluso), in UTC
+        const cursor = new Date(`${checkIn}T00:00:00Z`);
+        const end = new Date(`${checkOut}T00:00:00Z`).getTime();
+        for (let i = 0; cursor.getTime() < end && i < 400; i++) {
+          nights.add(cursor.toISOString().slice(0, 10));
+          cursor.setUTCDate(cursor.getUTCDate() + 1);
+        }
+      }
+    } catch (err) {
+      console.warn('[properties] prenotazioni per il calendario non lette:', (err as Error)?.message);
+    }
+    return nights;
+  }
+
+  /**
+   * Link del feed iCal della struttura (date chiuse e riservate KOL&BED come "Non disponibile"),
+   * da importare su Airbnb / Booking.com: GET /api/calendar/ical/<id>.ics del sito.
+   */
+  static icalExportUrl(propertyId: string): string {
+    return `${config.website.baseUrl}/api/calendar/ical/${encodeURIComponent(propertyId)}.ics`;
   }
 
   /**
    * Fase 2: property_availability è in sola lettura per i client in produzione
-   * (nessun upsert dall'app): calendario e prezzi per data si gestiscono dal sito.
+   * (nessun upsert dall'app). Il calendario host si salva con saveDailyPricing.
    */
   static async setAvailability(
     _propertyId: string,

@@ -13,17 +13,16 @@
       "backgroundColor": "#4F46E5"
     },
     "ios": {
-      "supportsTablet": true,
+      "supportsTablet": false,
       "bundleIdentifier": "com.nomadiqe.app",
       "infoPlist": {
-        "NSCameraUsageDescription": "Nomadiqe needs access to your camera to upload photos and videos",
-        "NSPhotoLibraryUsageDescription": "Nomadiqe needs access to your photo library to upload photos and videos",
-        "NSLocationWhenInUseUsageDescription": "Nomadiqe needs your location to show nearby properties",
         "UIBackgroundModes": [
-          "remote-notification",
           "remote-notification"
         ],
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSLocationWhenInUseUsageDescription": "Nomadiqe mostra le strutture sulla mappa. La tua posizione viene usata solo se lo consenti.",
+        "NSCameraUsageDescription": "Nomadiqe usa la fotocamera solo se scegli di scattare una foto da caricare.",
+        "NSPhotoLibraryUsageDescription": "Nomadiqe accede alle foto solo per caricare le immagini che scegli."
       }
     },
     "android": {
@@ -50,20 +49,22 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "Nomadiqe needs access to your photos to let you share them."
+          "photosPermission": "Nomadiqe uses your photo library so you can choose the photos you upload: profile picture, property photos and posts.",
+          "cameraPermission": false,
+          "microphonePermission": false
         }
       ],
       [
         "expo-notifications",
         {
-          "icon": "./assets/notification-icon.png",
           "color": "#4F46E5"
         }
       ],
       "expo-localization",
       "expo-image",
       "expo-status-bar",
-      "expo-font"
+      "expo-font",
+      "expo-web-browser"
     ],
     "scheme": "nomadiqe",
     "extra": {

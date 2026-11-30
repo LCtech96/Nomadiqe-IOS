@@ -5,9 +5,12 @@
  * Fase 1 (backend di produzione): dati da GET /api/messages?view=conversations del sito
  * (MessagesService; la tabella messages non è accessibile dall'app). La lista si ricarica
  * a ogni ritorno sulla schermata (niente realtime: i conteggi non letti si aggiornano così).
+ *
+ * Moderazione (App Store 1.2): le conversazioni con utenti bloccati sono nascoste subito
+ * (useBlockedUsers + withoutBlocked), anche prima del filtro lato server.
  */
 
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useMemo } from 'react';
 import {
   View,
   Text,
@@ -26,6 +29,7 @@ import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
 import { MessagesService, type ConversationPreview } from '../../services/messages.service';
+import { useBlockedUsers, withoutBlocked } from '../../services/moderation.service';
 import { formatRelativeTime } from '../../utils/formatters';
 import type { ProfileScreenProps } from '../../types/navigation';
 
@@ -38,6 +42,12 @@ export default function MessagesListScreen({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const { blockedIds } = useBlockedUsers(user?.id);
+  // Conversazioni con utenti bloccati nascoste subito (il server le filtrerà una volta attivo)
+  const visibleConversations = useMemo(
+    () => withoutBlocked(conversations, blockedIds, (c) => c.otherUserId),
+    [conversations, blockedIds]
+  );
 
   const load = async () => {
     if (!user?.id) return;
@@ -96,7 +106,7 @@ export default function MessagesListScreen({
         </TouchableOpacity>
       </View>
       <FlatList
-        data={conversations}
+        data={visibleConversations}
         keyExtractor={(item) => item.otherUserId}
         contentContainerStyle={styles.list}
         refreshControl={
