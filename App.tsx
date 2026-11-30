@@ -23,6 +23,12 @@ import { I18nProvider } from './src/contexts/I18nContext';
 // Navigation
 import { RootNavigator } from './src/navigation';
 
+// Notifiche push: banner anche con l'app aperta + cancellazione del token al logout.
+// Fuori dai componenti, così vale anche per le notifiche arrivate prima del primo render.
+import { configurePushNotifications } from './src/services/push.service';
+
+configurePushNotifications();
+
 // Imposta true solo per verificare che Expo Go si connetta (schermata minima)
       const MINIMAL_APP = false;
 

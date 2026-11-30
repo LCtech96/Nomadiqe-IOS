@@ -6,9 +6,14 @@
  * (NotificationsService; la tabella notifications non è accessibile dall'app).
  * Il tocco segna sempre la notifica come letta e, dove possibile, apre il contenuto
  * collegato (url salvato con la notifica oppure related_id in base al tipo, come la navbar del sito).
+ *
+ * Fase 2: in cima l'interruttore "Attiva notifiche" per le notifiche push (services/push.service.ts).
+ * Spento → token cancellato dal server e scelta ricordata; acceso → permesso iOS (o Impostazioni
+ * se negato) e registrazione del token. Simulatore o server non ancora attivo (503 not_enabled):
+ * interruttore disattivato con un breve messaggio.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -17,6 +22,9 @@ import {
   TouchableOpacity,
   RefreshControl,
   ActivityIndicator,
+  Switch,
+  Alert,
+  AppState,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -25,6 +33,13 @@ import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
 import { NotificationsService, type Notification } from '../../services/notifications.service';
+import {
+  getPushStatus,
+  enablePush,
+  disablePush,
+  openPushSettings,
+  type PushStatus,
+} from '../../services/push.service';
 import { formatRelativeTime } from '../../utils/formatters';
 import type { ProfileScreenProps, ProfileStackParamList } from '../../types/navigation';
 
@@ -58,6 +73,110 @@ function notificationTarget(n: Notification): NotificationTarget | null {
   }
   if (type === 'message' || type === 'new_message') return { screen: 'MessagesList' };
   return null;
+}
+
+/** Interruttore "Attiva notifiche" (push) in cima alla lista. */
+function PushToggleCard({ userId, isDark }: { userId: string; isDark: boolean }) {
+  const [status, setStatus] = useState<PushStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      setStatus(await getPushStatus(userId));
+    } catch (e) {
+      console.warn('[push] stato non letto:', (e as Error)?.message);
+    }
+  }, [userId]);
+
+  useEffect(() => {
+    refresh();
+    // Al ritorno dalle Impostazioni di iOS il permesso può essere cambiato
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') refresh();
+    });
+    return () => sub.remove();
+  }, [refresh]);
+
+  if (!status) return null;
+
+  const notEnabled = status.serverEnabled === false;
+  const blocked = status.permission === 'denied' && !status.disabledByUser;
+  const isOn = status.supported && status.permission === 'granted' && !status.disabledByUser && !notEnabled;
+  const switchDisabled = busy || !status.supported || notEnabled;
+
+  const description = !status.supported
+    ? "Le notifiche push funzionano solo sull'app installata su un dispositivo fisico."
+    : notEnabled
+      ? 'Le notifiche push saranno disponibili a breve.'
+      : blocked
+        ? "Bloccate nelle Impostazioni di iOS: tocca l'interruttore per consentirle."
+        : isOn
+          ? 'Ricevi avvisi su messaggi, prenotazioni e collaborazioni anche ad app chiusa.'
+          : 'Attivale per ricevere avvisi su messaggi, prenotazioni e collaborazioni.';
+
+  const onToggle = async (value: boolean) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      if (value) {
+        const result = await enablePush(userId);
+        if (result === 'denied' || result === 'undetermined') {
+          Alert.alert(
+            'Notifiche bloccate',
+            'Per ricevere le notifiche push consentile a Nomadiqe nelle Impostazioni di iOS.',
+            [
+              { text: 'Annulla', style: 'cancel' },
+              { text: 'Apri Impostazioni', onPress: openPushSettings },
+            ]
+          );
+        } else if (result === 'error') {
+          setNotice('Impossibile attivare le notifiche push. Controlla la connessione e riprova.');
+        }
+        // not_enabled: il messaggio "disponibili a breve" arriva da status.serverEnabled
+      } else {
+        const ok = await disablePush(userId);
+        if (!ok) setNotice('Impossibile disattivare le notifiche push. Controlla la connessione e riprova.');
+      }
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  };
+
+  const cardBg = isDark ? theme.colors.dark.secondaryBackground : theme.colors.light.secondaryBackground;
+  const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
+  const secondary = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
+
+  return (
+    <View style={[styles.pushCard, { backgroundColor: cardBg }]}>
+      <View style={styles.pushRow}>
+        <View style={styles.iconWrap}>
+          <Ionicons
+            name={isOn ? 'notifications' : 'notifications-off-outline'}
+            size={22}
+            color={theme.colors.primary.blue}
+          />
+        </View>
+        <View style={styles.body}>
+          <Text style={[styles.title, { color: textColor }]}>Attiva notifiche</Text>
+          <Text style={[styles.message, { color: secondary }]}>{description}</Text>
+        </View>
+        {busy ? (
+          <ActivityIndicator style={styles.pushSpinner} color={theme.colors.primary.blue} />
+        ) : (
+          <Switch
+            value={isOn}
+            onValueChange={onToggle}
+            disabled={switchDisabled}
+            trackColor={{ true: theme.colors.primary.blue, false: undefined }}
+            accessibilityLabel="Attiva notifiche push"
+          />
+        )}
+      </View>
+      {notice ? <Text style={[styles.pushNotice, { color: theme.colors.error }]}>{notice}</Text> : null}
+    </View>
+  );
 }
 
 export default function NotificationsScreen({
@@ -146,6 +265,7 @@ export default function NotificationsScreen({
         data={list}
         keyExtractor={(item) => item.id}
         contentContainerStyle={styles.list}
+        ListHeaderComponent={user?.id ? <PushToggleCard userId={user.id} isDark={isDark} /> : null}
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.colors.primary.blue} />
         }
@@ -223,4 +343,13 @@ const styles = StyleSheet.create({
   title: { ...theme.typography.headline, fontWeight: '600' },
   message: { ...theme.typography.footnote, marginTop: 2 },
   time: { ...theme.typography.caption2, marginTop: 4 },
+  pushCard: {
+    borderRadius: 12,
+    paddingVertical: theme.spacing.md,
+    paddingHorizontal: theme.spacing.sm,
+    marginBottom: theme.spacing.md,
+  },
+  pushRow: { flexDirection: 'row', alignItems: 'center' },
+  pushSpinner: { marginLeft: theme.spacing.sm, width: 51 },
+  pushNotice: { ...theme.typography.footnote, marginTop: theme.spacing.sm },
 });

@@ -1,0 +1,808 @@
+/**
+ * Push Service - notifiche push con Expo (expo-notifications)
+ *
+ * Flusso:
+ *  - configurePushNotifications() all'avvio (App.tsx, fuori dai componenti): banner anche con
+ *    l'app in primo piano, canale Android, cancellazione del token prima di ogni logout.
+ *  - usePushNotifications() in RootNavigator: dopo il login (profilo pronto, app principale
+ *    montata) chiede il permesso UNA sola volta, ottiene l'Expo push token (projectId da
+ *    expo-constants → extra.eas.projectId) e lo registra sul sito:
+ *      POST   /api/notifications/expo-token { token, platform: 'ios'|'android' } → { ok: true }
+ *      DELETE /api/notifications/expo-token { token }                            → { ok: true }
+ *    Al tocco di una notifica (data { url } oppure { type, related_id }) apre la schermata
+ *    collegata: messaggi → conversazione, prenotazione → BookingDetail, collaborazione →
+ *    Dashboard (più post, profili e strutture); altrimenti la pagina del sito nel browser.
+ *  - Logout: il token viene cancellato dal server PRIMA che la sessione sia revocata
+ *    (installSignOutHook): dopo supabase.auth.signOut() il Bearer non è più valido e la
+ *    DELETE fallirebbe, lasciando arrivare sul telefono le notifiche dell'account uscito.
+ *
+ * Solo dispositivo fisico (expo-device): sul simulatore e sul web non si fa nulla.
+ * Finché la migration non è applicata in produzione le route rispondono 503
+ * { code: 'not_enabled' }: si scrive solo un log, mai un errore a schermo né un crash.
+ * La scelta "Attiva notifiche" (NotificationsScreen) è salvata per utente in AsyncStorage.
+ */
+
+import { useEffect, useRef, useState } from 'react';
+import { AppState, Linking, Platform } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Notifications from 'expo-notifications';
+import * as Device from 'expo-device';
+import * as WebBrowser from 'expo-web-browser';
+import Constants, { ExecutionEnvironment } from 'expo-constants';
+import { CommonActions, type NavigationContainerRefWithCurrent } from '@react-navigation/native';
+
+import { config } from '../constants/config';
+import type { FeatureAccess } from '../constants/permissions';
+import type { RootStackParamList } from '../types/navigation';
+import { apiFetch, isApiError } from './api';
+import { supabase } from './supabase';
+import { ProfilesService } from './profiles.service';
+
+const EXPO_TOKEN_PATH = '/api/notifications/expo-token';
+
+/** Permesso già chiesto almeno una volta su questo dispositivo ("chiedi una volta sola") */
+const ASKED_KEY = 'nomadiqe.push.permissionAsked';
+/** Ultimo token registrato sul server: { token, userId } */
+const REGISTRATION_KEY = 'nomadiqe.push.registration';
+/** Notifiche disattivate dall'utente nell'app (per utente) */
+const disabledKey = (userId: string) => `nomadiqe.push.disabled.${userId}`;
+
+/** Il logout non aspetta la DELETE del token più di così */
+const SIGNOUT_UNREGISTER_TIMEOUT_MS = 5000;
+/** Attesa dopo l'ingresso nell'app prima della richiesta di permesso (niente prompt sopra lo splash) */
+const PROMPT_DELAY_MS = 1200;
+
+export type PushPlatform = 'ios' | 'android';
+
+export type PushRegisterResult =
+  /** token inviato al server (o già inviato in questo avvio) */
+  | 'registered'
+  /** simulatore, web o Expo Go su Android: niente push remote */
+  | 'unsupported'
+  /** disattivate dall'utente con "Attiva notifiche" */
+  | 'disabled'
+  /** permesso di sistema negato */
+  | 'denied'
+  /** permesso mai concesso e richiesta non consentita in questo momento */
+  | 'undetermined'
+  /** server non ancora attivo (503 not_enabled) */
+  | 'not_enabled'
+  /** errore di rete/server o token Expo non ottenuto */
+  | 'error';
+
+export interface PushStatus {
+  supported: boolean;
+  permission: 'granted' | 'denied' | 'undetermined';
+  /** false se iOS non mostrerà più la richiesta (serve Impostazioni) */
+  canAskAgain: boolean;
+  disabledByUser: boolean;
+  /** token registrato sul server per questo utente da questa installazione */
+  registered: boolean;
+  /** false se il server ha risposto not_enabled; null se non ancora noto */
+  serverEnabled: boolean | null;
+}
+
+interface StoredRegistration {
+  token: string;
+  userId: string;
+}
+
+// ---------------------------------------------------------------------------
+// Stato in memoria
+// ---------------------------------------------------------------------------
+
+let configured = false;
+let signOutHookInstalled = false;
+/** Esito noto del server: false dopo un not_enabled, true dopo una registrazione riuscita */
+let serverEnabled: boolean | null = null;
+/** `${userId}|${token}` già registrato in questo avvio (una sola POST per avvio) */
+let registeredKey: string | null = null;
+/** Notifiche già aperte (stessa risposta da listener e da getLastNotificationResponse) */
+const handledResponses = new Set<string>();
+
+/** Coda: registrazione e cancellazione non si sovrappongono mai (es. toggle durante il login) */
+let queue: Promise<unknown> = Promise.resolve();
+function runExclusive<T>(task: () => Promise<T>): Promise<T> {
+  const run = queue.then(task, task);
+  queue = run.catch(() => undefined);
+  return run;
+}
+
+function log(message: string, detail?: unknown): void {
+  const extra = detail instanceof Error ? detail.message : detail;
+  console.log(`[push] ${message}`, extra ?? '');
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Supporto, permessi, storage
+// ---------------------------------------------------------------------------
+
+/** true solo su un dispositivo fisico iOS/Android in grado di ricevere push remote. */
+export function isPushSupported(): boolean {
+  if (!config.notifications.enabled) return false;
+  if (Platform.OS !== 'ios' && Platform.OS !== 'android') return false;
+  if (!Device.isDevice) return false;
+  // Expo Go su Android non riceve più push remote (SDK 53+): serve una development build
+  if (Platform.OS === 'android' && Constants.executionEnvironment === ExecutionEnvironment.StoreClient) {
+    return false;
+  }
+  return true;
+}
+
+/** projectId EAS (app.json → expo.extra.eas.projectId) necessario per l'Expo push token. */
+function getProjectId(): string | null {
+  const extra = Constants.expoConfig?.extra as { eas?: { projectId?: unknown } } | undefined;
+  const fromExtra = extra?.eas?.projectId;
+  if (typeof fromExtra === 'string' && fromExtra) return fromExtra;
+  const fromEas = Constants.easConfig?.projectId;
+  return typeof fromEas === 'string' && fromEas ? fromEas : null;
+}
+
+interface PermissionState {
+  status: PushStatus['permission'];
+  canAskAgain: boolean;
+}
+
+function toPermissionState(p: Notifications.NotificationPermissionsStatus): PermissionState {
+  const iosStatus = p.ios?.status;
+  const granted =
+    p.granted ||
+    iosStatus === Notifications.IosAuthorizationStatus.AUTHORIZED ||
+    iosStatus === Notifications.IosAuthorizationStatus.PROVISIONAL ||
+    iosStatus === Notifications.IosAuthorizationStatus.EPHEMERAL;
+  const status: PermissionState['status'] = granted
+    ? 'granted'
+    : String(p.status) === 'denied'
+      ? 'denied'
+      : 'undetermined';
+  return { status, canAskAgain: p.canAskAgain !== false };
+}
+
+async function readPermission(): Promise<PermissionState> {
+  return toPermissionState(await Notifications.getPermissionsAsync());
+}
+
+async function requestPermission(): Promise<PermissionState> {
+  try {
+    await AsyncStorage.setItem(ASKED_KEY, '1');
+  } catch (_) {
+    // ignore
+  }
+  const res = await Notifications.requestPermissionsAsync({
+    ios: { allowAlert: true, allowBadge: true, allowSound: true },
+  });
+  return toPermissionState(res);
+}
+
+async function wasPermissionAsked(): Promise<boolean> {
+  try {
+    return (await AsyncStorage.getItem(ASKED_KEY)) === '1';
+  } catch (_) {
+    return false;
+  }
+}
+
+async function isDisabledByUser(userId: string): Promise<boolean> {
+  try {
+    return (await AsyncStorage.getItem(disabledKey(userId))) === '1';
+  } catch (_) {
+    return false;
+  }
+}
+
+async function setDisabledByUser(userId: string, disabled: boolean): Promise<void> {
+  try {
+    if (disabled) await AsyncStorage.setItem(disabledKey(userId), '1');
+    else await AsyncStorage.removeItem(disabledKey(userId));
+  } catch (_) {
+    // ignore
+  }
+}
+
+async function readRegistration(): Promise<StoredRegistration | null> {
+  try {
+    const raw = await AsyncStorage.getItem(REGISTRATION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredRegistration>;
+    return typeof parsed?.token === 'string' && typeof parsed?.userId === 'string'
+      ? { token: parsed.token, userId: parsed.userId }
+      : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function writeRegistration(value: StoredRegistration | null): Promise<void> {
+  try {
+    if (value) await AsyncStorage.setItem(REGISTRATION_KEY, JSON.stringify(value));
+    else await AsyncStorage.removeItem(REGISTRATION_KEY);
+  } catch (_) {
+    // ignore
+  }
+}
+
+/**
+ * true se la funzione non è ancora attiva sul server:
+ * 503 { code: 'not_enabled' } (contratto) oppure 404 non JSON (route non ancora pubblicata).
+ */
+export function isPushNotEnabled(err: unknown): boolean {
+  if (!isApiError(err)) return false;
+  if (err.code === 'not_enabled') return true;
+  if (err.status === 503 && !err.code) return true;
+  if (err.status === 404 && (err.data === null || err.data === undefined || typeof err.data === 'string')) {
+    return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Registrazione / cancellazione del token
+// ---------------------------------------------------------------------------
+
+async function registerInternal(
+  userId: string,
+  prompt: 'once' | 'always' | 'never',
+  force: boolean
+): Promise<PushRegisterResult> {
+  if (!isPushSupported()) return 'unsupported';
+  if (await isDisabledByUser(userId)) return 'disabled';
+
+  let permission = await readPermission();
+  if (permission.status !== 'granted' && permission.canAskAgain) {
+    const mayAsk = prompt === 'always' || (prompt === 'once' && !(await wasPermissionAsked()));
+    if (mayAsk) permission = await requestPermission();
+  }
+  if (permission.status !== 'granted') {
+    return permission.status === 'denied' ? 'denied' : 'undetermined';
+  }
+
+  const projectId = getProjectId();
+  if (!projectId) {
+    log('projectId EAS mancante (app.json → expo.extra.eas.projectId): token non richiesto');
+    return 'error';
+  }
+
+  let token: string;
+  try {
+    token = (await Notifications.getExpoPushTokenAsync({ projectId })).data;
+  } catch (err) {
+    // Offline o servizio Expo non raggiungibile: si riprova al prossimo ritorno in primo piano
+    log('Expo push token non ottenuto', err);
+    return 'error';
+  }
+  if (!token) return 'error';
+
+  const key = `${userId}|${token}`;
+  if (!force && registeredKey === key) return 'registered';
+
+  try {
+    const platform: PushPlatform = Platform.OS === 'android' ? 'android' : 'ios';
+    await apiFetch(EXPO_TOKEN_PATH, { method: 'POST', body: { token, platform } });
+    serverEnabled = true;
+    registeredKey = key;
+    await writeRegistration({ token, userId });
+    return 'registered';
+  } catch (err) {
+    if (isPushNotEnabled(err)) {
+      serverEnabled = false;
+      log('registrazione token non attiva sul server (not_enabled)');
+      return 'not_enabled';
+    }
+    log('registrazione token non riuscita', err);
+    return 'error';
+  }
+}
+
+/**
+ * Cancella dal server il token registrato da questa installazione.
+ * true se il server non ha più il token (cancellato, mai salvato o funzione non attiva).
+ */
+async function unregisterInternal(clearOnFailure: boolean): Promise<boolean> {
+  const stored = await readRegistration();
+  registeredKey = null;
+  if (!stored) return true;
+  try {
+    await apiFetch(EXPO_TOKEN_PATH, {
+      method: 'DELETE',
+      body: { token: stored.token },
+      timeoutMs: SIGNOUT_UNREGISTER_TIMEOUT_MS,
+    });
+    await writeRegistration(null);
+    return true;
+  } catch (err) {
+    if (isPushNotEnabled(err)) {
+      serverEnabled = false;
+      await writeRegistration(null);
+      return true;
+    }
+    log('cancellazione token non riuscita', err);
+    // Al logout non si può ritentare (sessione revocata): al prossimo login il server
+    // riassegna comunque il token del dispositivo al nuovo account
+    if (clearOnFailure) await writeRegistration(null);
+    return false;
+  }
+}
+
+/**
+ * Registra il token push dell'utente loggato.
+ * prompt: 'once' = chiede il permesso solo se mai chiesto prima su questo dispositivo;
+ * 'always' = chiede se iOS lo consente ancora (toggle); 'never' = nessuna richiesta.
+ */
+export function registerPushToken(
+  userId: string,
+  options: { prompt?: 'once' | 'always' | 'never'; force?: boolean } = {}
+): Promise<PushRegisterResult> {
+  return runExclusive(() =>
+    registerInternal(userId, options.prompt ?? 'never', options.force === true)
+  ).catch((err) => {
+    log('registrazione interrotta', err);
+    return 'error' as const;
+  });
+}
+
+/** Cancella il token dal server (usato prima del logout). Non lancia mai. */
+export function unregisterPushToken(): Promise<void> {
+  return runExclusive(() => unregisterInternal(true))
+    .then(() => undefined)
+    .catch((err) => log('cancellazione interrotta', err));
+}
+
+/** Stato per il toggle "Attiva notifiche". */
+export async function getPushStatus(userId: string): Promise<PushStatus> {
+  const supported = isPushSupported();
+  if (!supported) {
+    return {
+      supported,
+      permission: 'undetermined',
+      canAskAgain: false,
+      disabledByUser: false,
+      registered: false,
+      serverEnabled,
+    };
+  }
+  const [permission, disabledByUser, stored] = await Promise.all([
+    readPermission().catch((): PermissionState => ({ status: 'undetermined', canAskAgain: true })),
+    isDisabledByUser(userId),
+    readRegistration(),
+  ]);
+  return {
+    supported,
+    permission: permission.status,
+    canAskAgain: permission.canAskAgain,
+    disabledByUser,
+    registered: !!stored && stored.userId === userId,
+    serverEnabled,
+  };
+}
+
+/** Toggle acceso: toglie la disattivazione, chiede il permesso se possibile e registra il token. */
+export async function enablePush(userId: string): Promise<PushRegisterResult> {
+  await setDisabledByUser(userId, false);
+  return registerPushToken(userId, { prompt: 'always', force: true });
+}
+
+/**
+ * Toggle spento: cancella il token dal server e ricorda la scelta.
+ * false se il server non ha confermato (la scelta viene annullata: le push arriverebbero ancora).
+ */
+export async function disablePush(userId: string): Promise<boolean> {
+  await setDisabledByUser(userId, true);
+  const ok = await runExclusive(() => unregisterInternal(false)).catch(() => false);
+  if (!ok) await setDisabledByUser(userId, false);
+  return ok;
+}
+
+/** Apre le Impostazioni di iOS dell'app (permesso negato). */
+export function openPushSettings(): void {
+  Linking.openSettings().catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// Configurazione all'avvio
+// ---------------------------------------------------------------------------
+
+/**
+ * Prima di ogni logout (qualunque schermata lo chiami: Impostazioni, eliminazione account,
+ * schermate di errore, token non più valido) cancella il token push dal server finché il
+ * Bearer è ancora valido. Il logout non viene mai bloccato: al massimo
+ * SIGNOUT_UNREGISTER_TIMEOUT_MS di attesa, errori ignorati.
+ */
+function installSignOutHook(): void {
+  if (signOutHookInstalled) return;
+  signOutHookInstalled = true;
+  const auth = supabase.auth;
+  const originalSignOut = auth.signOut.bind(auth);
+  const signOutWithPushCleanup: typeof auth.signOut = async (options) => {
+    try {
+      await withTimeout(unregisterPushToken(), SIGNOUT_UNREGISTER_TIMEOUT_MS);
+    } catch (err) {
+      log('cancellazione token prima del logout non riuscita', err);
+    }
+    return originalSignOut(options);
+  };
+  auth.signOut = signOutWithPushCleanup;
+}
+
+/**
+ * Da chiamare una volta all'avvio (App.tsx, fuori dai componenti): notifiche mostrate come
+ * banner anche con l'app aperta, canale Android, pulizia del token al logout.
+ */
+export function configurePushNotifications(): void {
+  if (configured) return;
+  configured = true;
+  if (!config.notifications.enabled || Platform.OS === 'web') return;
+  try {
+    Notifications.setNotificationHandler({
+      handleNotification: async () => ({
+        shouldShowBanner: true,
+        shouldShowList: true,
+        shouldPlaySound: true,
+        shouldSetBadge: false,
+      }),
+    });
+  } catch (err) {
+    log('handler notifiche non impostato', err);
+  }
+  if (Platform.OS === 'android') {
+    Notifications.setNotificationChannelAsync('default', {
+      name: 'Notifiche',
+      importance: Notifications.AndroidImportance.DEFAULT,
+      lightColor: '#4F46E5',
+    }).catch(() => {});
+  }
+  installSignOutHook();
+}
+
+// ---------------------------------------------------------------------------
+// Tocco su una notifica → destinazione
+// ---------------------------------------------------------------------------
+
+export type PushTarget =
+  | { kind: 'conversation'; recipientId: string; recipientName: string | null }
+  | { kind: 'messages' }
+  | { kind: 'booking'; bookingId: string }
+  | { kind: 'collaboration'; webUrl: string | null }
+  | { kind: 'post'; postId: string }
+  | { kind: 'profile'; userId: string }
+  | { kind: 'property'; propertyId: string }
+  | { kind: 'notifications' }
+  | { kind: 'web'; url: string };
+
+function str(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const v = value.trim();
+    return v || null;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+/** Id accettati nelle destinazioni (uuid e simili): niente stringhe arbitrarie nei parametri */
+function safeId(value: string | null | undefined): string | null {
+  if (!value) return null;
+  let v = value;
+  try {
+    v = decodeURIComponent(value);
+  } catch (_) {
+    return null;
+  }
+  return /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null;
+}
+
+function hostOf(url: string): string | null {
+  const m = /^https:\/\/([^/?#:]+)/i.exec(url);
+  return m ? m[1].toLowerCase().replace(/^www\./, '') : null;
+}
+
+const WEBSITE_HOST = hostOf(config.website.baseUrl);
+
+/**
+ * Path del sito ('/messages?x=1') da un url relativo o assoluto dello stesso dominio.
+ * Url di altri domini → null (una push non deve poter aprire siti esterni).
+ */
+function toSitePath(rawUrl: string | null): string | null {
+  if (!rawUrl) return null;
+  if (rawUrl.startsWith('/') && !rawUrl.startsWith('//')) return rawUrl;
+  const host = hostOf(rawUrl);
+  if (!host || !WEBSITE_HOST || host !== WEBSITE_HOST) return null;
+  const m = /^https:\/\/[^/?#]+(.*)$/i.exec(rawUrl);
+  const rest = m ? m[1] : '';
+  return rest.startsWith('/') ? rest : `/${rest}`;
+}
+
+function parseQuery(path: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const q = path.split('#')[0].split('?')[1];
+  if (!q) return out;
+  for (const part of q.split('&')) {
+    const [k, v = ''] = part.split('=');
+    if (!k) continue;
+    try {
+      out[decodeURIComponent(k)] = decodeURIComponent(v.replace(/\+/g, ' '));
+    } catch (_) {
+      // ignore
+    }
+  }
+  return out;
+}
+
+/**
+ * Destinazione nell'app dei dati di una notifica ({ url } e/o { type, related_id, ... }),
+ * con la stessa logica della campanella (NotificationsScreen) e dei payload del sito:
+ *  - messaggi: type 'message', related_id = mittente (trigger send_message_notification)
+ *  - collaborazioni: url /collaborations/<id>, type *collab* o jolly_booking_*
+ *  - prenotazioni: booking_id oppure type *booking* con related_id
+ */
+export function resolvePushTarget(data: Record<string, unknown> | null | undefined): PushTarget {
+  const d = data ?? {};
+  const type = (str(d.type) ?? str(d.notification_type) ?? '').toLowerCase();
+  const relatedId = str(d.related_id) ?? str(d.relatedId);
+  const path = toSitePath(str(d.url));
+  const pathname = path ? path.split(/[?#]/)[0] : '';
+  const seg = pathname.split('/').filter(Boolean);
+  const query = path ? parseQuery(path) : {};
+  const webUrl = path && path !== '/' ? `${config.website.baseUrl}${path}` : null;
+
+  // Messaggi → conversazione con il mittente (o lista messaggi)
+  const isMessage = type === 'message' || type === 'new_message' || seg[0] === 'messages';
+  if (isMessage) {
+    const recipientId = safeId(
+      str(d.sender_id) ??
+        str(d.senderId) ??
+        (type === 'message' || type === 'new_message' ? relatedId : null) ??
+        query.user ??
+        query.with ??
+        null
+    );
+    if (recipientId) {
+      return {
+        kind: 'conversation',
+        recipientId,
+        recipientName: str(d.sender_name) ?? str(d.senderName),
+      };
+    }
+    return { kind: 'messages' };
+  }
+
+  // Collaborazioni (incluse le prenotazioni di servizi jolly, che sono collaborazioni)
+  if (
+    seg[0] === 'collaborations' ||
+    seg[0] === 'dashboard' ||
+    type.includes('collab') ||
+    type.startsWith('jolly_booking')
+  ) {
+    return { kind: 'collaboration', webUrl };
+  }
+
+  // Prenotazioni di soggiorni
+  const bookingId = safeId(
+    str(d.booking_id) ??
+      str(d.bookingId) ??
+      (type.includes('booking') ? relatedId : null) ??
+      (seg[0] === 'bookings' ? seg[1] ?? null : null)
+  );
+  if (bookingId) return { kind: 'booking', bookingId };
+
+  if (seg[0] === 'posts' && safeId(seg[1])) return { kind: 'post', postId: safeId(seg[1])! };
+  if (seg[0] === 'profile' && safeId(seg[1])) return { kind: 'profile', userId: safeId(seg[1])! };
+  if (seg[0] === 'properties' && safeId(seg[1])) {
+    return { kind: 'property', propertyId: safeId(seg[1])! };
+  }
+
+  const related = safeId(relatedId);
+  if (related) {
+    if (type.includes('post') || type.includes('like') || type.includes('comment')) {
+      return { kind: 'post', postId: related };
+    }
+    if (type.includes('follow') || type.includes('profile')) return { kind: 'profile', userId: related };
+    if (type.includes('property')) return { kind: 'property', propertyId: related };
+  }
+
+  if (webUrl) return { kind: 'web', url: webUrl };
+  return { kind: 'notifications' };
+}
+
+/** Apre una pagina del sito nel browser di sistema (SFSafariViewController). */
+async function openWebsite(url: string): Promise<void> {
+  try {
+    await WebBrowser.openBrowserAsync(url);
+  } catch (_) {
+    Linking.openURL(url).catch(() => {});
+  }
+}
+
+/** Nome da mostrare nell'intestazione della conversazione (profilo pubblico del mittente). */
+async function fetchDisplayName(userId: string): Promise<string | null> {
+  try {
+    const res = await withTimeout(ProfilesService.getProfilesByIds([userId]), 4000);
+    const p = res?.[0];
+    return p ? str(p.full_name) ?? str(p.username) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+type RootNavigationRef = NavigationContainerRefWithCurrent<RootStackParamList>;
+
+/** Naviga a una schermata annidata nel tab indicato; `initial: false` lascia sotto la radice del tab. */
+function navigateInTab(
+  ref: RootNavigationRef,
+  tab: 'ProfileTab' | 'ExploreTab',
+  screen: string,
+  params?: object
+): void {
+  ref.dispatch(
+    CommonActions.navigate({
+      name: 'Main',
+      params: { screen: tab, params: { screen, params, initial: false } },
+    })
+  );
+}
+
+async function openPushTarget(
+  target: PushTarget,
+  ref: RootNavigationRef,
+  permissions: FeatureAccess
+): Promise<void> {
+  switch (target.kind) {
+    case 'conversation': {
+      const name = target.recipientName ?? (await fetchDisplayName(target.recipientId)) ?? 'Conversazione';
+      navigateInTab(ref, 'ProfileTab', 'Conversation', {
+        recipientId: target.recipientId,
+        recipientName: name,
+      });
+      return;
+    }
+    case 'messages':
+      navigateInTab(ref, 'ProfileTab', 'MessagesList');
+      return;
+    case 'booking':
+      navigateInTab(ref, 'ProfileTab', 'BookingDetail', { bookingId: target.bookingId });
+      return;
+    case 'collaboration':
+      if (permissions.dashboard) navigateInTab(ref, 'ProfileTab', 'Dashboard');
+      else await openWebsite(target.webUrl ?? `${config.website.baseUrl}/dashboard`);
+      return;
+    case 'post':
+      navigateInTab(ref, 'ProfileTab', 'PostDetail', { postId: target.postId });
+      return;
+    case 'profile':
+      navigateInTab(ref, 'ProfileTab', 'ViewUserProfile', { userId: target.userId });
+      return;
+    case 'property':
+      if (permissions.explore) {
+        navigateInTab(ref, 'ExploreTab', 'PropertyDetail', { propertyId: target.propertyId });
+      } else {
+        await openWebsite(`${config.website.baseUrl}/properties/${encodeURIComponent(target.propertyId)}`);
+      }
+      return;
+    case 'notifications':
+      navigateInTab(ref, 'ProfileTab', 'Notifications');
+      return;
+    case 'web':
+      await openWebsite(target.url);
+      return;
+  }
+}
+
+/** Solo il tocco sulla notifica (non le azioni "ignora"). */
+function isTapResponse(response: Notifications.NotificationResponse): boolean {
+  return response.actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER;
+}
+
+function responseId(response: Notifications.NotificationResponse): string {
+  return response.notification.request.identifier || String(response.notification.date);
+}
+
+// ---------------------------------------------------------------------------
+// Hook per RootNavigator
+// ---------------------------------------------------------------------------
+
+export interface UsePushNotificationsOptions {
+  /** Utente loggato (null se non loggato) */
+  userId: string | null;
+  /** true quando l'app principale (Main) è montata: profilo pronto, onboarding completato */
+  active: boolean;
+  navigationRef: RootNavigationRef;
+  /** Cambia a ogni onReady di NavigationContainer (il container si rimonta dopo lo splash) */
+  navigationReadyKey: number;
+  /** Sezioni visibili (Dashboard / Explore) per scegliere la destinazione */
+  permissions: FeatureAccess;
+}
+
+/**
+ * Registrazione del token dopo il login + apertura della schermata al tocco di una notifica.
+ * Le notifiche toccate prima che l'app sia pronta (avvio da notifica, login in corso)
+ * restano in attesa e vengono aperte appena Main è montata.
+ */
+export function usePushNotifications({
+  userId,
+  active,
+  navigationRef,
+  navigationReadyKey,
+  permissions,
+}: UsePushNotificationsOptions): void {
+  const pendingRef = useRef<Notifications.NotificationResponse | null>(null);
+  const [pendingTick, setPendingTick] = useState(0);
+  const permissionsRef = useRef(permissions);
+  permissionsRef.current = permissions;
+
+  // Registrazione: una richiesta di permesso dopo il login, poi silenziosa a ogni ritorno in primo piano
+  useEffect(() => {
+    if (!active || !userId || !isPushSupported()) return;
+    const timer = setTimeout(() => {
+      registerPushToken(userId, { prompt: 'once' }).then((result) => {
+        if (result !== 'registered') log(`token non registrato: ${result}`);
+      });
+    }, PROMPT_DELAY_MS);
+    const sub = AppState.addEventListener('change', (state) => {
+      // Es. permesso attivato dalle Impostazioni di iOS o rete tornata: nessuna richiesta a schermo.
+      // Solo se il token non è ancora registrato in questo avvio e il server non ha detto not_enabled
+      if (state !== 'active') return;
+      if (serverEnabled === false || registeredKey?.startsWith(`${userId}|`)) return;
+      registerPushToken(userId, { prompt: 'never' });
+    });
+    return () => {
+      clearTimeout(timer);
+      sub.remove();
+    };
+  }, [active, userId]);
+
+  // Tocchi sulle notifiche (anche quello che ha avviato l'app)
+  useEffect(() => {
+    if (!config.notifications.enabled || Platform.OS === 'web') return;
+    const enqueue = (response: Notifications.NotificationResponse | null) => {
+      if (!response || !isTapResponse(response)) return;
+      if (handledResponses.has(responseId(response))) return;
+      pendingRef.current = response;
+      setPendingTick((n) => n + 1);
+    };
+    let sub: { remove: () => void } | null = null;
+    try {
+      sub = Notifications.addNotificationResponseReceivedListener(enqueue);
+    } catch (err) {
+      log('listener notifiche non disponibile', err);
+    }
+    Notifications.getLastNotificationResponseAsync()
+      .then(enqueue)
+      .catch(() => {});
+    return () => sub?.remove();
+  }, []);
+
+  // Apertura della destinazione appena l'app principale è pronta
+  useEffect(() => {
+    const response = pendingRef.current;
+    if (!response || !active || !navigationRef.isReady()) return;
+    // Piccolo ritardo: Main appena montata (es. subito dopo il login) deve registrare i tab
+    const timer = setTimeout(() => {
+      if (pendingRef.current !== response || !navigationRef.isReady()) return;
+      pendingRef.current = null;
+      const id = responseId(response);
+      if (handledResponses.has(id)) return;
+      handledResponses.add(id);
+      Notifications.clearLastNotificationResponseAsync().catch(() => {});
+      const data = response.notification.request.content.data as Record<string, unknown> | undefined;
+      const target = resolvePushTarget(data);
+      openPushTarget(target, navigationRef, permissionsRef.current).catch((err) =>
+        log('apertura notifica non riuscita', err)
+      );
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [pendingTick, active, navigationReadyKey, navigationRef]);
+}

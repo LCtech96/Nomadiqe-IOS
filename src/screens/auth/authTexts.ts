@@ -65,6 +65,15 @@ const it = {
   'auth.waitlist.roleJollyDesc': 'Offri servizi professionali a host e creator',
   'auth.waitlist.legalTerms': 'Termini di servizio',
   'auth.waitlist.legalPrivacy': 'Informativa privacy',
+
+  // Accettazione di Termini, Privacy e Regole della community (App Store 1.2).
+  // [terms], [privacy] e [rules] diventano link alle pagine legali del sito.
+  'auth.terms.accept': 'Ho letto e accetto i [terms], l\'[privacy] e le [rules].',
+  'auth.terms.communityRules': 'Regole della community',
+  'auth.terms.zeroTolerance':
+    'Su Nomadiqe vale la tolleranza zero verso contenuti offensivi, discriminatori o abusivi e verso chi li pubblica: i contenuti segnalati vengono rimossi e gli account responsabili possono essere esclusi in modo permanente.',
+  'auth.terms.required': 'Per continuare accetta Termini di servizio, Informativa privacy e Regole della community.',
+  'auth.terms.a11y': 'Accetto Termini di servizio, Informativa privacy e Regole della community',
   'auth.waitlist.doneTitle': 'Richiesta inviata',
   'auth.waitlist.doneMessage':
     'Grazie! Abbiamo ricevuto la tua richiesta di accesso a Nomadiqe. Ti scriveremo a {{email}} nelle prossime 2-4 settimane (controlla anche lo spam).',
@@ -167,6 +176,13 @@ const en: Record<AuthTextKey, string> = {
   'auth.waitlist.roleJollyDesc': 'Offer professional services to hosts and creators',
   'auth.waitlist.legalTerms': 'Terms of Service',
   'auth.waitlist.legalPrivacy': 'Privacy Policy',
+
+  'auth.terms.accept': 'I have read and accept the [terms], the [privacy] and the [rules].',
+  'auth.terms.communityRules': 'Community Rules',
+  'auth.terms.zeroTolerance':
+    'Nomadiqe has zero tolerance for offensive, discriminatory or abusive content and for users who post it: reported content is removed and the responsible accounts may be permanently banned.',
+  'auth.terms.required': 'To continue, accept the Terms of Service, Privacy Policy and Community Rules.',
+  'auth.terms.a11y': 'I accept the Terms of Service, Privacy Policy and Community Rules',
   'auth.waitlist.doneTitle': 'Request sent',
   'auth.waitlist.doneMessage':
     'Thank you! We received your request to access Nomadiqe. We will write to {{email}} within the next 2-4 weeks (check spam too).',

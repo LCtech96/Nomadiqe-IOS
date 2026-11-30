@@ -1,0 +1,316 @@
+/**
+ * Explore Service - mappa Esplora e scheda struttura (lettura).
+ *
+ * Fonti (backend di produzione del sito):
+ * - Elenco strutture: GET /api/properties/explore (pubblica, client admin lato server)
+ *   → { properties: righe `properties` attive, todayPrices: { [propertyId]: € di oggi } }
+ *   (app/api/properties/explore/route.ts del sito).
+ * - Scheda: select su `properties` (RLS: strutture attive oppure proprie) con normalizeProperty.
+ * - Prezzi/disponibilità per data: GET /api/properties/daily-pricing?propertyId=&from=&to=
+ *   → { items: [{ date, status: 'available' | 'closed', price_cents }] } (pubblica).
+ *   Se la route non risponde (503 not_enabled, 404 non ancora pubblicata, rete) si usa il
+ *   prezzo base: la scheda non si rompe mai.
+ *
+ * Foto: come la pagina struttura del sito, quelle non ancora approvate dall'admin
+ * (media_approval_status 'pending' / 'rejected') si mostrano solo al proprietario.
+ * Gli URL Vercel Blob legacy passano dal proxy del sito (/api/media/legacy), come resolveMediaUrl.
+ */
+
+import { supabase } from './supabase';
+import { apiGet, isApiError } from './api';
+import { config } from '../constants/config';
+import { normalizeProperty, propertyDisplayName, type ProductionProperty } from './properties.service';
+
+// ── Utilità ────────────────────────────────────────────────────────────────
+
+function toNumberOrNull(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = typeof value === 'number' ? value : parseFloat(String(value));
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Corregge il "Â·" (punto centrale salvato con encoding sbagliato), come normalizePropertyDisplayName del sito. */
+export function normalizeDisplayName(name: string | null | undefined): string {
+  return (name ?? '').replace(/Â·/g, '·').trim();
+}
+
+function isVercelBlobUrl(url: string): boolean {
+  return url.toLowerCase().includes('vercel-storage.com');
+}
+
+/**
+ * URL media da mostrare nell'app (porting di lib/media-url.ts → resolveMediaUrl):
+ * Vercel Blob legacy → proxy del sito; path relativi → dominio del sito; altrimenti invariato.
+ */
+export function resolveMediaUrl(url: string | null | undefined): string {
+  if (!url || typeof url !== 'string') return '';
+  const base = config.website.baseUrl;
+  if (isVercelBlobUrl(url)) {
+    let clean = url;
+    try {
+      const parsed = new URL(url);
+      parsed.searchParams.delete('t');
+      parsed.searchParams.delete('v');
+      clean = parsed.toString();
+    } catch {
+      // URL non parsabile: si passa così com'è
+    }
+    return `${base}/api/media/legacy?url=${encodeURIComponent(clean)}`;
+  }
+  if (url.startsWith('/') && !url.startsWith('//')) return `${base}${url}`;
+  return url;
+}
+
+/** Le foto della struttura sono visibili a chi guarda? (approvate, senza stato, oppure proprietario) */
+export function canSeePropertyMedia(
+  row: { media_approval_status?: string | null; owner_id?: string | null },
+  viewerId?: string | null
+): boolean {
+  const status = row.media_approval_status;
+  if (!status || status === 'approved') return true;
+  return !!viewerId && !!row.owner_id && row.owner_id === viewerId;
+}
+
+function visibleImages(
+  row: { images?: unknown; media_approval_status?: string | null; owner_id?: string | null },
+  viewerId?: string | null
+): string[] {
+  if (!canSeePropertyMedia(row, viewerId)) return [];
+  const list = Array.isArray(row.images) ? (row.images as unknown[]) : [];
+  return list
+    .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+    .map(resolveMediaUrl)
+    .filter(Boolean);
+}
+
+/** Prezzo in euro in formato italiano: €69, €72,50 */
+export function formatEuro(value: number | null | undefined): string {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '€0';
+  if (Number.isInteger(n)) return `€${n}`;
+  return `€${n.toFixed(2).replace('.', ',')}`;
+}
+
+/** Data locale in formato YYYY-MM-DD (come "oggi" della route explore del sito). */
+export function toLocalIsoDate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** Prossimi `count` giorni a partire da oggi (date locali YYYY-MM-DD). */
+export function nextDays(count: number, from: Date = new Date()): string[] {
+  const out: string[] = [];
+  const cursor = new Date(from.getFullYear(), from.getMonth(), from.getDate());
+  for (let i = 0; i < count; i++) {
+    out.push(toLocalIsoDate(cursor));
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return out;
+}
+
+const PROPERTY_TYPE_LABELS: Record<string, string> = {
+  apartment: 'Appartamento',
+  house: 'Casa',
+  villa: 'Villa',
+  'b&b': 'B&B',
+  hotel: 'Hotel',
+  other: 'Altro',
+};
+
+/** Etichetta italiana del tipo (enum property_type del sito); null se sconosciuto. */
+export function propertyTypeLabel(type?: string | null): string | null {
+  if (!type) return null;
+  return PROPERTY_TYPE_LABELS[type] ?? null;
+}
+
+/** Struttura intera o camere con spazi in comune (lib/property-kind.ts → resolveStructureKind). */
+export function structureKindLabel(p: { structure_kind?: string | null; property_type?: string | null }): string {
+  const kind =
+    p.structure_kind === 'entire' || p.structure_kind === 'rooms_shared'
+      ? p.structure_kind
+      : p.property_type === 'b&b' || p.property_type === 'hotel'
+        ? 'rooms_shared'
+        : 'entire';
+  return kind === 'entire' ? 'Struttura intera' : 'Camere con spazi in comune';
+}
+
+// ── Tipi ───────────────────────────────────────────────────────────────────
+
+/** Struttura come serve alla mappa / lista di Esplora. */
+export interface ExploreProperty {
+  id: string;
+  name: string;
+  city: string;
+  country: string;
+  latitude: number | null;
+  longitude: number | null;
+  /** Prezzo base per notte (€) */
+  pricePerNight: number;
+  /** Prezzo di oggi dal calendario dell'host (€), se impostato */
+  todayPrice: number | null;
+  /** Foto visibili a chi guarda (già risolte) */
+  images: string[];
+  maxGuests: number | null;
+  rating: number | null;
+  reviewCount: number;
+  propertyType: string | null;
+  kindLabel: string;
+  ownerId: string | null;
+}
+
+/** Scheda struttura: riga normalizzata + campi calcolati per la UI. */
+export type PropertyDetail = ProductionProperty & {
+  rating?: number | null;
+  review_count?: number | null;
+  /** Nome pulito da mostrare */
+  displayName: string;
+  /** Foto visibili a chi guarda (già risolte) */
+  visibleImages: string[];
+  /** true se ci sono foto nascoste perché in attesa di approvazione */
+  mediaPending: boolean;
+  /** Totale letti (somma di rooms[].beds), se noto */
+  bedsCount: number | null;
+};
+
+export interface DailyPricingDay {
+  date: string;
+  status: 'available' | 'closed';
+  /** Prezzo override in centesimi (null = prezzo base) */
+  priceCents: number | null;
+}
+
+export interface DailyPricingResult {
+  /** Righe per data (solo le date con un'impostazione dell'host) */
+  byDate: Record<string, DailyPricingDay>;
+  /** false se la route non è disponibile (503/404/rete): si usa solo il prezzo base */
+  available: boolean;
+}
+
+interface ExploreApiResponse {
+  properties?: Record<string, unknown>[];
+  todayPrices?: Record<string, number>;
+}
+
+interface DailyPricingApiResponse {
+  items?: Array<{ date?: unknown; status?: unknown; price_cents?: unknown }>;
+}
+
+// ── Servizio ───────────────────────────────────────────────────────────────
+
+export class ExploreService {
+  /**
+   * Strutture attive per Esplora (GET /api/properties/explore).
+   * `viewerId` serve solo a mostrare al proprietario le proprie foto non ancora approvate.
+   */
+  static async getExploreProperties(viewerId?: string | null, signal?: AbortSignal): Promise<ExploreProperty[]> {
+    const res = await apiGet<ExploreApiResponse>('/api/properties/explore', undefined, { auth: false, signal });
+    const rows = Array.isArray(res?.properties) ? res.properties : [];
+    const todayPrices = res?.todayPrices && typeof res.todayPrices === 'object' ? res.todayPrices : {};
+
+    return rows
+      .filter((r) => typeof r?.id === 'string')
+      .map((r) => {
+        const id = r.id as string;
+        const lat = toNumberOrNull(r.latitude);
+        const lng = toNumberOrNull(r.longitude);
+        const validCoords =
+          lat !== null && lng !== null && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && !(lat === 0 && lng === 0);
+        const today = toNumberOrNull(todayPrices[id]);
+        const row = r as { media_approval_status?: string | null; owner_id?: string | null; images?: unknown };
+        return {
+          id,
+          name: normalizeDisplayName(propertyDisplayName(r as { name?: string | null; title?: string | null })),
+          city: String(r.city ?? '').trim(),
+          country: String(r.country ?? '').trim(),
+          latitude: validCoords ? lat : null,
+          longitude: validCoords ? lng : null,
+          pricePerNight: toNumberOrNull(r.price_per_night) ?? 0,
+          todayPrice: today !== null && today > 0 ? today : null,
+          images: visibleImages(row, viewerId),
+          maxGuests: toNumberOrNull(r.max_guests),
+          rating: toNumberOrNull(r.rating),
+          reviewCount: toNumberOrNull(r.review_count) ?? 0,
+          propertyType: typeof r.property_type === 'string' ? r.property_type : null,
+          kindLabel: structureKindLabel(r as { structure_kind?: string | null; property_type?: string | null }),
+          ownerId: typeof r.owner_id === 'string' ? r.owner_id : null,
+        };
+      });
+  }
+
+  /**
+   * Scheda struttura. null se non esiste o non è visibile (disattivata e non propria).
+   * Lancia in caso di errore di rete/server (per mostrare "Riprova").
+   */
+  static async getPropertyDetail(propertyId: string, viewerId?: string | null): Promise<PropertyDetail | null> {
+    const { data, error } = await supabase.from('properties').select('*').eq('id', propertyId).maybeSingle();
+    if (error) {
+      // id non valido (non uuid) → come "non trovata"
+      if (error.code === '22P02' || error.code === 'PGRST116') return null;
+      throw error;
+    }
+    if (!data) return null;
+    const row = data as Record<string, unknown>;
+    const normalized = normalizeProperty(row);
+    const images = visibleImages(row as { images?: unknown; media_approval_status?: string | null; owner_id?: string | null }, viewerId);
+    const rawImages = Array.isArray(row.images) ? (row.images as unknown[]).filter(Boolean) : [];
+
+    const rooms = Array.isArray(normalized.rooms) ? normalized.rooms : [];
+    const bedsFromRooms = rooms.reduce((sum, room) => sum + (toNumberOrNull(room?.beds) ?? 0), 0);
+    const bedsColumn = toNumberOrNull((row as { beds?: unknown }).beds);
+
+    return {
+      ...normalized,
+      rating: toNumberOrNull(row.rating),
+      review_count: toNumberOrNull(row.review_count),
+      displayName: normalizeDisplayName(propertyDisplayName(normalized)),
+      visibleImages: images,
+      mediaPending: images.length === 0 && rawImages.length > 0,
+      bedsCount: bedsFromRooms > 0 ? bedsFromRooms : bedsColumn && bedsColumn > 0 ? bedsColumn : null,
+    };
+  }
+
+  /**
+   * Prezzi e chiusure per data (GET /api/properties/daily-pricing). Non lancia mai:
+   * se la route non è disponibile restituisce { available: false } e si usa il prezzo base.
+   */
+  static async getDailyPricing(
+    propertyId: string,
+    from: string,
+    to: string,
+    signal?: AbortSignal
+  ): Promise<DailyPricingResult> {
+    try {
+      const res = await apiGet<DailyPricingApiResponse>(
+        '/api/properties/daily-pricing',
+        { propertyId, from, to },
+        { auth: false, signal }
+      );
+      const byDate: Record<string, DailyPricingDay> = {};
+      for (const item of Array.isArray(res?.items) ? res.items : []) {
+        if (typeof item?.date !== 'string') continue;
+        const date = item.date.slice(0, 10);
+        const cents = toNumberOrNull(item.price_cents);
+        byDate[date] = {
+          date,
+          status: item.status === 'closed' ? 'closed' : 'available',
+          // Come computeStayTotal del sito: override solo se > 0
+          priceCents: cents !== null && cents > 0 ? Math.round(cents) : null,
+        };
+      }
+      return { byDate, available: true };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (isApiError(err) && err.status !== 0 && err.status !== 503 && err.status !== 404) {
+        console.warn('[ExploreService] daily-pricing:', err.status, err.message);
+      }
+      return { byDate: {}, available: false };
+    }
+  }
+
+  /** Link pubblico della struttura sul sito (condivisione). */
+  static propertyShareUrl(propertyId: string): string {
+    return `${config.website.baseUrl}/properties/${encodeURIComponent(propertyId)}`;
+  }
+}

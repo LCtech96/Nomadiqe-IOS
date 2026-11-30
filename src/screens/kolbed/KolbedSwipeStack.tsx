@@ -2,6 +2,10 @@
  * KOL&BED Swipe stack – Tinder-style.
  * Swipe right (→) = request collaboration; swipe left (←) = skip.
  * Uses React Native Animated + PanResponder. Only claims horizontal drags so vertical scroll inside the card works.
+ *
+ * Limite giornaliero (come il sito): ogni swipe, a destra o a sinistra, anche con i pulsanti
+ * della card, passa prima da `onBeforeSwipe` (KOLBEDScreen → POST /api/kol-bed/swipe).
+ * Se restituisce false la card torna al centro e lo swipe non avviene.
  */
 
 import React, { useEffect, useRef } from 'react';
@@ -35,6 +39,11 @@ export interface KolbedSwipeStackProps {
   /** Swipe a destra o pulsante: richiesta collaborazione (apre modale dettagli) */
   onRequestCollaboration: (profile: UserProfile) => void;
   onPressViewCatalog?: (jollyId: string) => void;
+  /**
+   * Chiamata prima di ogni swipe: false = swipe non consentito (es. limite giornaliero),
+   * la card torna al centro. Errori = swipe consentito.
+   */
+  onBeforeSwipe?: (profile: UserProfile, direction: 'left' | 'right') => Promise<boolean> | boolean;
 }
 
 export function KolbedSwipeStack({
@@ -42,6 +51,7 @@ export function KolbedSwipeStack({
   onSwipeLeft,
   onRequestCollaboration,
   onPressViewCatalog,
+  onBeforeSwipe,
 }: KolbedSwipeStackProps) {
   const { isDark } = useTheme();
   const { t } = useI18n();
@@ -50,10 +60,12 @@ export function KolbedSwipeStack({
 
   const onSwipeLeftRef = useRef(onSwipeLeft);
   const onRequestCollabRef = useRef(onRequestCollaboration);
+  const onBeforeSwipeRef = useRef(onBeforeSwipe);
   const currentProfileRef = useRef<UserProfile | null>(null);
   const swipeInProgressRef = useRef(false);
   onSwipeLeftRef.current = onSwipeLeft;
   onRequestCollabRef.current = onRequestCollaboration;
+  onBeforeSwipeRef.current = onBeforeSwipe;
   currentProfileRef.current = profiles[0] ?? null;
 
   // Reset posizione card a ogni nuovo profilo in cima, per swipe consecutivi senza blocchi
@@ -86,9 +98,34 @@ export function KolbedSwipeStack({
     });
   };
 
-  const runSwipeAnimation = (direction: 'left' | 'right') => {
+  const springBack = () => {
+    Animated.spring(translateX, {
+      toValue: 0,
+      useNativeDriver: true,
+      friction: 8,
+      tension: 80,
+    }).start();
+  };
+
+  const runSwipeAnimation = async (direction: 'left' | 'right') => {
     if (swipeInProgressRef.current) return;
     swipeInProgressRef.current = true;
+    const profile = currentProfileRef.current;
+    const beforeSwipe = onBeforeSwipeRef.current;
+    if (beforeSwipe && profile) {
+      let allowed = true;
+      try {
+        allowed = await beforeSwipe(profile, direction);
+      } catch {
+        allowed = true;
+      }
+      // Durante l'attesa la card in cima può essere cambiata (filtri, ricarica): si annulla
+      if (!allowed || currentProfileRef.current?.id !== profile.id) {
+        swipeInProgressRef.current = false;
+        springBack();
+        return;
+      }
+    }
     if (direction === 'right') {
       triggerCollaborationRequest();
       return;
@@ -111,7 +148,7 @@ export function KolbedSwipeStack({
   const handleCollaborationPress = () => {
     if (swipeInProgressRef.current) return;
     translateX.setValue(0);
-    triggerCollaborationRequest();
+    runSwipeAnimation('right');
   };
 
   const panResponder = useRef(
@@ -147,12 +184,7 @@ export function KolbedSwipeStack({
         } else if (goLeft) {
           runSwipeAnimation('left');
         } else {
-          Animated.spring(translateX, {
-            toValue: 0,
-            useNativeDriver: true,
-            friction: 8,
-            tension: 80,
-          }).start();
+          springBack();
         }
       },
     })

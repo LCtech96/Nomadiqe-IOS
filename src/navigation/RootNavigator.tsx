@@ -12,10 +12,13 @@
  *   4. link_only_path valorizzato → schermata "accesso limitato al link" con apertura sul sito
  *   5. ruolo assente o onboarding non completato → Onboarding (traveler e jolly approvato esclusi)
  *   6. altrimenti → Main; tab iniziale Home se consentita dai toggle admin, altrimenti Profilo
+ *
+ * Notifiche push (services/push.service.ts → usePushNotifications): con Main montata si registra
+ * il token Expo e il tocco su una notifica apre la schermata collegata tramite navigationRef.
  */
 
 import React, { useState, useEffect } from 'react';
-import { NavigationContainer } from '@react-navigation/native';
+import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { View, Text, Image, StyleSheet, TouchableOpacity, Alert } from 'react-native';
 import { Linking } from 'react-native';
@@ -27,6 +30,7 @@ import { config } from '../constants/config';
 import { getInitialMainTab, getLinkOnlyPath, needsOnboarding } from '../constants/permissions';
 import { theme } from '../theme';
 import { supabase } from '../services/supabase';
+import { usePushNotifications } from '../services/push.service';
 
 // Import navigators
 import { AuthStack } from './AuthStack';
@@ -37,6 +41,9 @@ import { MainTabs } from './MainTabs';
 import CreatePostScreen from '../screens/home/CreatePostScreen';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
+
+/** Ref del NavigationContainer: serve alle notifiche push per aprire la schermata collegata */
+const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
 const scheme = config.app.shareScheme || 'nomadiqe';
 
@@ -210,6 +217,24 @@ export function RootNavigator() {
   const waitingProfile = !!user && !profile && (profileStatus === 'idle' || profileStatus === 'loading');
   const isLoading = Boolean(loading) || waitingProfile;
 
+  // Notifiche push: registrazione del token dopo il login e apertura della schermata al tocco.
+  // Attive solo con l'app principale montata (profilo pronto, niente onboarding / accesso solo link)
+  const [navigationReadyKey, setNavigationReadyKey] = useState(0);
+  const pushActive =
+    !!user &&
+    !!profile &&
+    profileStatus === 'ready' &&
+    !isLoading &&
+    !getLinkOnlyPath(profile) &&
+    !needsOnboarding(profile);
+  usePushNotifications({
+    userId: user?.id ?? null,
+    active: pushActive,
+    navigationRef,
+    navigationReadyKey,
+    permissions,
+  });
+
   if (isLoading) {
     return (
       <View style={loadingStyles.container}>
@@ -241,7 +266,7 @@ export function RootNavigator() {
   const showGuestFlow = !user && initialGuestPropertyId;
 
   return (
-    <NavigationContainer>
+    <NavigationContainer ref={navigationRef} onReady={() => setNavigationReadyKey((k) => k + 1)}>
       <Stack.Navigator screenOptions={screenOptions}>
         {!user ? (
           showGuestFlow ? (

@@ -23,8 +23,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
-import { PropertiesService } from '../../services/properties.service';
-import type { Property } from '../../types/property';
+import { PropertiesService, type ProductionProperty } from '../../services/properties.service';
+import { canSeePropertyMedia, resolveMediaUrl } from '../../services/explore.service';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const IMAGE_HEIGHT = 280;
@@ -44,7 +44,7 @@ export default function PropertyGuestViewScreen({ route, navigation }: Props) {
   const { propertyId, requireSignUpOnBack } = route.params;
   const { user } = useAuth();
   const { isDark } = useTheme();
-  const [property, setProperty] = useState<Property | null>(null);
+  const [property, setProperty] = useState<ProductionProperty | null>(null);
   const [loading, setLoading] = useState(true);
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
@@ -99,7 +99,9 @@ export default function PropertyGuestViewScreen({ route, navigation }: Props) {
     );
   }
 
-  const images = property.images ?? [];
+  // Foto non ancora approvate dall'admin: solo al proprietario (come la pagina struttura del sito)
+  const mediaVisible = canSeePropertyMedia(property, user?.id);
+  const images = mediaVisible ? (property.images ?? []).map(resolveMediaUrl).filter(Boolean) : [];
   const hasImages = images.length > 0;
 
   return (
@@ -133,7 +135,9 @@ export default function PropertyGuestViewScreen({ route, navigation }: Props) {
         ) : (
           <View style={[styles.galleryPlaceholder, { backgroundColor: isDark ? '#2c2c2e' : '#f2f2f7' }]}>
             <Ionicons name="images-outline" size={64} color={secondary} />
-            <Text style={[styles.placeholderText, { color: secondary }]}>Nessuna foto</Text>
+            <Text style={[styles.placeholderText, { color: secondary }]}>
+              {!mediaVisible && (property.images ?? []).length > 0 ? 'Foto in attesa di approvazione' : 'Nessuna foto'}
+            </Text>
           </View>
         )}
 

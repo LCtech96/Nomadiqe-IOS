@@ -13,14 +13,10 @@
       "backgroundColor": "#4F46E5"
     },
     "ios": {
-      "supportsTablet": true,
+      "supportsTablet": false,
       "bundleIdentifier": "com.nomadiqe.app",
       "infoPlist": {
-        "NSCameraUsageDescription": "Nomadiqe needs access to your camera to upload photos and videos",
-        "NSPhotoLibraryUsageDescription": "Nomadiqe needs access to your photo library to upload photos and videos",
-        "NSLocationWhenInUseUsageDescription": "Nomadiqe needs your location to show nearby properties",
         "UIBackgroundModes": [
-          "remote-notification",
           "remote-notification"
         ],
         "ITSAppUsesNonExemptEncryption": false
@@ -50,13 +46,14 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "Nomadiqe needs access to your photos to let you share them."
+          "photosPermission": "Nomadiqe uses your photo library so you can choose the photos you upload: profile picture, property photos and posts.",
+          "cameraPermission": false,
+          "microphonePermission": false
         }
       ],
       [
         "expo-notifications",
         {
-          "icon": "./assets/notification-icon.png",
           "color": "#4F46E5"
         }
       ],

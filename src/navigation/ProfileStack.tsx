@@ -17,6 +17,12 @@
  *  - Notifications → /api/notifications/inbox del sito (notifications senza grant per l'app)
  *  - HostStructure / HostStructureView / EditStructure / NewPropertyOnboarding → lettura di properties +
  *    scritture via /api/properties/* (forma ridotta: video, calendario e iCal → "Gestisci dal sito")
+ *
+ * Fase 2:
+ *  - MyBookings / HostBookings / BookingDetail → bookings (RLS) + /api/messages (richieste) +
+ *    /api/bookings/accept|reject (services/bookings.service.ts)
+ *  - JollyDashboard → /api/service-requests/mine e /api/jolly/inbox in sola lettura
+ *  - BlockedUsers → /api/moderation/blocked (utenti bloccati)
  */
 
 import React from 'react';
@@ -39,6 +45,13 @@ import EditProfileScreen from '../screens/profile/EditProfileScreen';
 import HostCollaborationRequestDetailScreen from '../screens/profile/HostCollaborationRequestDetailScreen';
 import ViewUserProfileScreen from '../screens/profile/ViewUserProfileScreen';
 import PostDetailScreen from '../screens/home/PostDetailScreen';
+import BlockedUsersScreen from '../screens/profile/BlockedUsersScreen';
+
+// Fase 2: prenotazioni (viaggiatore / host) e dashboard jolly in sola lettura
+import MyBookingsScreen from '../screens/bookings/MyBookingsScreen';
+import HostBookingsScreen from '../screens/bookings/HostBookingsScreen';
+import BookingDetailScreen from '../screens/bookings/BookingDetailScreen';
+import JollyDashboardScreen from '../screens/jolly/JollyDashboardScreen';
 
 const Stack = createNativeStackNavigator<ProfileStackParamList>();
 
@@ -69,6 +82,11 @@ export function ProfileStack() {
         component={PostDetailScreen}
         options={{ gestureEnabled: true, fullScreenGestureEnabled: true }}
       />
+      <Stack.Screen name="MyBookings" component={MyBookingsScreen} />
+      <Stack.Screen name="HostBookings" component={HostBookingsScreen} />
+      <Stack.Screen name="BookingDetail" component={BookingDetailScreen} />
+      <Stack.Screen name="JollyDashboard" component={JollyDashboardScreen} />
+      <Stack.Screen name="BlockedUsers" component={BlockedUsersScreen} />
     </Stack.Navigator>
   );
 }
