@@ -3,28 +3,34 @@
  * Prenotazioni di strutture (viaggiatore e host) + dati in sola lettura della dashboard jolly.
  *
  * Fase 2 (backend di produzione, stesse API del sito con il Bearer Supabase, vedi services/api.ts):
- * - Prezzi/disponibilità per data: GET /api/properties/daily-pricing (pubblica).
- *   Se la route non è ancora pubblicata si legge `property_daily_pricing` (SELECT pubblica)
- *   con la stessa logica di lib/property-pricing.ts del sito (computeStayTotal):
+ * - Prezzi/disponibilità per data: helper unico PropertiesService.getDailyPricing
+ *   (GET /api/properties/daily-pricing con ripiego sulla tabella pubblica property_daily_pricing).
+ *   Preventivo con la stessa logica di lib/property-pricing.ts del sito (computeStayTotal):
  *   una notte per ogni giorno tra check-in (incluso) e check-out (escluso);
  *   price_cents > 0 → prezzo di quella notte, altrimenti prezzo base della struttura.
- *   status 'closed' / 'kolbed' → notte non prenotabile (come l'export iCal del sito).
- * - Tipo di prenotazione: profilo dell'host `booking_type` ('request' → richiesta, altrimenti immediata),
- *   come app/properties/[id]/page.tsx del sito.
- * - Richiesta: POST /api/messages { receiverId, content, bookingRequestData } + POST /api/booking/notify-request.
- * - Immediata: POST /api/booking/guest-checkout → { url } (Stripe Checkout, aperto nel browser di sistema).
- *   Il webhook salva il pagamento in pending_guest_bookings; POST /api/booking/link-guest lo collega
- *   all'account (stessa email verificata usata nel checkout).
+ *   status 'closed' / 'kolbed' → notte non prenotabile per gli ospiti (isClosedForGuests).
+ * - Prenotazione da utente registrato: SEMPRE richiesta all'host, come app/properties/[id]/page.tsx
+ *   del sito per chi ha la sessione (anche se l'host ha booking_type 'immediate'):
+ *   POST /api/messages { receiverId, content, bookingRequestData, bookingReferralSlug }
+ *   + POST /api/booking/notify-request { messageId } (email a host/ospite/admin, best effort).
+ *   L'app NON usa /api/booking/guest-checkout: è il checkout degli ospiti senza account (link
+ *   dell'host sul sito) e creerebbe prenotazioni collegate solo per email.
+ * - POST /api/booking/link-guest: collega all'account eventuali prenotazioni pagate come ospite
+ *   sul sito con la stessa email verificata (solo su "aggiorna" in Le mie prenotazioni).
  * - Host: GET /api/messages?view=booking-requests + POST /api/bookings/accept | /api/bookings/reject.
  * - Elenchi: select su `bookings` (RLS: viaggiatore o proprietario della struttura).
  *   Colonne verificate in produzione: id, property_id, traveler_id, check_in, check_out, guests,
  *   total_price, status, commission_percentage, creator_id, booking_request_message_id.
+ *   Foto della struttura: resolveMediaUrl e media_approval_status come Esplora
+ *   (visiblePropertyImages: non approvate → solo al proprietario).
  * - Jolly: GET /api/jolly/inbox e GET /api/service-requests/mine (sola lettura).
  */
 
 import { supabase } from './supabase';
 import { apiGet, apiPost, isApiError } from './api';
 import { config } from '../constants/config';
+import { isClosedForGuests, visiblePropertyImages } from './explore.service';
+import type { PropertyDailyPricingDay } from './properties.service';
 
 // ──────────────────────────────────────────────────────────────────────────
 // Tipi
@@ -33,20 +39,22 @@ import { config } from '../constants/config';
 /** Stati di `bookings.status` (enum booking_status). */
 export type BookingStatus = 'pending' | 'confirmed' | 'cancelled' | 'completed';
 
-/** Tipo di prenotazione dell'host (profiles.booking_type). */
+/**
+ * Tipo di prenotazione dell'host (profiles.booking_type). Per gli utenti registrati non cambia
+ * il flusso (sempre richiesta, come il sito): conta solo per il checkout ospite del sito.
+ */
 export type HostBookingType = 'immediate' | 'request';
 
-export interface DailyPriceItem {
-  date: string;
-  status: string;
-  price_cents: number | null;
-}
+/** Una data del calendario prezzi (PropertiesService.getDailyPricing). */
+export type DailyPriceItem = PropertyDailyPricingDay;
 
 /** Struttura essenziale collegata a una prenotazione (null se non leggibile, es. disattivata). */
 export interface BookingProperty {
   id: string;
   name: string;
+  /** Foto visibili a chi guarda, già risolte (vuoto se in attesa di approvazione e non proprietario) */
   images: string[];
+  media_approval_status: string | null;
   city: string | null;
   country: string | null;
   owner_id: string | null;
@@ -101,7 +109,7 @@ export interface BookingRequestMessage {
   receiver?: { id?: string; full_name?: string | null; username?: string | null; avatar_url?: string | null } | null;
 }
 
-/** Host della struttura: campi che decidono come si prenota. */
+/** Host della struttura: visibilità (profilo nascosto → struttura solo informativa) e tipo di prenotazione. */
 export interface BookingHost extends BookingPerson {
   booking_type: HostBookingType;
   profile_hidden: boolean;
@@ -182,24 +190,18 @@ export interface ServiceRequest {
 // Costanti e helper date (YYYY-MM-DD, calcoli in UTC come lib/property-pricing.ts)
 // ──────────────────────────────────────────────────────────────────────────
 
-/** Versione dei termini inviata dal sito al checkout (terms_version). */
-export const BOOKING_TERMS_VERSION = '1.0';
-
-/** Pagine legali del sito mostrate prima di prenotare. */
+/** Pagine legali del sito mostrate prima di inviare la richiesta. */
 export const BOOKING_LEGAL_URLS = {
   terms: `${config.website.baseUrl}/legal/terms`,
   cancellation: `${config.website.baseUrl}/legal/cancellation`,
 } as const;
-
-/** Notti non prenotabili (stati del calendario host). */
-const BLOCKED_STATUSES = new Set(['closed', 'kolbed']);
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const BOOKING_COLUMNS =
   'id, property_id, traveler_id, check_in, check_out, guests, total_price, status, booking_request_message_id';
 
-const PROPERTY_JOIN = 'property:properties(id, name, title, images, city, country, owner_id)';
+const PROPERTY_JOIN = 'property:properties(id, name, title, images, media_approval_status, city, country, owner_id)';
 
 const PERSON_COLUMNS = 'id, full_name, username, avatar_url';
 
@@ -248,6 +250,18 @@ export function formatDateIt(iso: string | null | undefined): string {
   return `${d} ${MONTHS_SHORT[m - 1] ?? ''} ${y}`;
 }
 
+/**
+ * "12/1/2027" da una data YYYY-MM-DD: stesso formato di toLocaleDateString('it-IT') usato dal sito
+ * nel testo della richiesta di prenotazione (qui senza conversioni di fuso).
+ */
+export function formatDateNumericIt(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const s = String(iso).slice(0, 10);
+  if (!DATE_RE.test(s)) return String(iso);
+  const [y, m, d] = s.split('-').map((n) => parseInt(n, 10));
+  return `${d}/${m}/${y}`;
+}
+
 /** Importo in euro con due decimali ("€ 120,00"). */
 export function formatEuro(amount: number | null | undefined): string {
   const n = Number(amount);
@@ -259,9 +273,9 @@ export function formatEuro(amount: number | null | undefined): string {
   }
 }
 
-/** true se la notte è chiusa dall'host (non prenotabile). */
+/** true se la notte non è prenotabile dagli ospiti ('closed' o 'kolbed', vedi isClosedForGuests). */
 export function isBlockedStatus(status: string | null | undefined): boolean {
-  return BLOCKED_STATUSES.has(String(status ?? '').toLowerCase());
+  return isClosedForGuests(status);
 }
 
 /**
@@ -297,20 +311,24 @@ function single<T>(value: T | T[] | null | undefined): T | null {
   return value ?? null;
 }
 
-function toBookingProperty(raw: unknown): BookingProperty | null {
+/** `viewerId`: chi guarda (il proprietario vede anche le foto non ancora approvate). */
+function toBookingProperty(raw: unknown, viewerId?: string | null): BookingProperty | null {
   const p = single(raw as Record<string, unknown> | Record<string, unknown>[] | null);
   if (!p || typeof p !== 'object' || !p.id) return null;
+  const mediaStatus = typeof p.media_approval_status === 'string' ? p.media_approval_status : null;
+  const ownerId = typeof p.owner_id === 'string' ? p.owner_id : null;
   return {
     id: String(p.id),
     name: String(p.name || p.title || '').trim() || 'Struttura',
-    images: Array.isArray(p.images) ? (p.images as unknown[]).filter((u): u is string => typeof u === 'string') : [],
+    images: visiblePropertyImages({ images: p.images, media_approval_status: mediaStatus, owner_id: ownerId }, viewerId),
+    media_approval_status: mediaStatus,
     city: (p.city as string | null) ?? null,
     country: (p.country as string | null) ?? null,
-    owner_id: (p.owner_id as string | null) ?? null,
+    owner_id: ownerId,
   };
 }
 
-function toBooking(row: Record<string, unknown>): Booking {
+function toBooking(row: Record<string, unknown>, viewerId?: string | null): Booking {
   return {
     id: String(row.id),
     property_id: String(row.property_id ?? ''),
@@ -321,7 +339,7 @@ function toBooking(row: Record<string, unknown>): Booking {
     total_price: toNumber(row.total_price, 0),
     status: String(row.status ?? 'pending'),
     booking_request_message_id: (row.booking_request_message_id as string | null) ?? null,
-    property: toBookingProperty(row.property),
+    property: toBookingProperty(row.property, viewerId),
   };
 }
 
@@ -402,48 +420,6 @@ export class BookingsService {
     return `${config.website.baseUrl}/properties/${encodeURIComponent(propertyId)}`;
   }
 
-  /**
-   * Prezzi e chiusure per data (from/to inclusi).
-   * API del sito; se non disponibile (route non ancora pubblicata, rete) lettura diretta
-   * della tabella pubblica property_daily_pricing. Lancia solo se falliscono entrambe.
-   */
-  static async getDailyPricing(propertyId: string, from: string, to: string): Promise<DailyPriceItem[]> {
-    try {
-      const res = await apiGet<{ items?: DailyPriceItem[] }>(
-        '/api/properties/daily-pricing',
-        { propertyId, from, to },
-        { auth: false }
-      );
-      if (Array.isArray(res?.items)) {
-        return res.items
-          .filter((i) => i && typeof i.date === 'string')
-          .map((i) => ({
-            date: i.date.slice(0, 10),
-            status: String(i.status ?? 'available'),
-            price_cents: typeof i.price_cents === 'number' ? i.price_cents : null,
-          }));
-      }
-    } catch (err) {
-      console.warn('[bookings] daily-pricing API non disponibile, uso la tabella:', (err as Error)?.message);
-    }
-
-    const { data, error } = await supabase
-      .from('property_daily_pricing')
-      .select('date, status, price_cents')
-      .eq('property_id', propertyId)
-      .gte('date', from)
-      .lte('date', to)
-      .order('date');
-    if (error) throw error;
-    return ((data || []) as Array<{ date: string; status: string | null; price_cents: number | string | null }>).map(
-      (r) => ({
-        date: String(r.date).slice(0, 10),
-        status: String(r.status ?? 'available'),
-        price_cents: r.price_cents == null ? null : toNumber(r.price_cents, 0),
-      })
-    );
-  }
-
   /** Host della struttura (colonne pubbliche): tipo di prenotazione e visibilità. */
   static async getBookingHost(ownerId: string): Promise<BookingHost | null> {
     const { data, error } = await supabase
@@ -465,13 +441,18 @@ export class BookingsService {
   }
 
   /**
-   * Richiesta di prenotazione all'host (flusso 'request' del sito): messaggio con
-   * booking_request_data + email a host/ospite/admin (best effort). Restituisce l'id del messaggio.
+   * Richiesta di prenotazione all'host: flusso del sito per gli utenti registrati
+   * (app/properties/[id]/page.tsx → handleBooking), qualunque sia il booking_type dell'host.
+   * Messaggio con booking_request_data (POST /api/messages) + email a host/ospite/admin
+   * (POST /api/booking/notify-request, best effort). Restituisce l'id del messaggio.
+   * `propertyName` = properties.name (salvato in booking_request_data come sul sito);
+   * `displayName` = nome mostrato, usato nel testo del messaggio.
    */
   static async sendBookingRequest(params: {
     ownerId: string;
     propertyId: string;
     propertyName: string;
+    displayName?: string;
     checkIn: string;
     checkOut: string;
     guests: number;
@@ -487,11 +468,11 @@ export class BookingsService {
       total_price: Math.round(params.totalPrice * 100) / 100,
       nights,
     };
-    // Stesso testo del sito (app/properties/[id]/page.tsx)
-    const content = `Nuova richiesta di prenotazione per "${params.propertyName}"
+    // Stesso testo del sito (app/properties/[id]/page.tsx), date come toLocaleDateString('it-IT')
+    const content = `Nuova richiesta di prenotazione per "${params.displayName || params.propertyName}"
 
-Check-in: ${formatDateIt(params.checkIn)}
-Check-out: ${formatDateIt(params.checkOut)}
+Check-in: ${formatDateNumericIt(params.checkIn)}
+Check-out: ${formatDateNumericIt(params.checkOut)}
 Notti: ${nights}
 Ospiti: ${params.guests}
 Totale: €${bookingRequestData.total_price.toFixed(2)}
@@ -516,30 +497,8 @@ Clicca su "Accetta" o "Rifiuta" per rispondere alla richiesta.`;
   }
 
   /**
-   * Prenotazione immediata: crea la sessione Stripe Checkout (prezzi calcolati dal server)
-   * e restituisce l'URL da aprire nel browser di sistema.
-   */
-  static async createCheckout(params: {
-    propertyId: string;
-    checkIn: string;
-    checkOut: string;
-    guests: number;
-  }): Promise<string> {
-    const res = await apiPost<{ url?: string }>('/api/booking/guest-checkout', {
-      property_id: params.propertyId,
-      check_in: params.checkIn,
-      check_out: params.checkOut,
-      guests: params.guests,
-      terms_accepted: true,
-      terms_version: BOOKING_TERMS_VERSION,
-    });
-    const url = res?.url;
-    if (!url || !/^https:\/\//i.test(url)) throw new Error('Link di pagamento non disponibile. Riprova.');
-    return url;
-  }
-
-  /**
-   * Collega all'account le prenotazioni pagate con il checkout (stessa email verificata).
+   * Collega all'account le prenotazioni pagate come ospite sul sito (checkout dal link dell'host,
+   * pending_guest_bookings) con la stessa email verificata dell'account.
    * Restituisce quante ne ha collegate; mai in errore (0 se non riesce).
    */
   static linkGuestBookings(): Promise<number> {
@@ -568,7 +527,7 @@ Clicca su "Accetta" o "Rifiuta" per rispondere alla richiesta.`;
       .order('check_in', { ascending: false })
       .limit(200);
     if (error) throw error;
-    return sortBookings(((data || []) as Record<string, unknown>[]).map(toBooking));
+    return sortBookings(((data || []) as Record<string, unknown>[]).map((row) => toBooking(row, userId)));
   }
 
   /**
@@ -614,7 +573,7 @@ Clicca su "Accetta" o "Rifiuta" per rispondere alla richiesta.`;
       .order('check_in', { ascending: false })
       .limit(300);
     if (error) throw error;
-    const bookings = ((data || []) as Record<string, unknown>[]).map(toBooking);
+    const bookings = ((data || []) as Record<string, unknown>[]).map((row) => toBooking(row, hostId));
     const people = await getPeople(bookings.map((b) => b.traveler_id || ''));
     bookings.forEach((b) => {
       b.traveler = b.traveler_id ? people[b.traveler_id] ?? null : null;
@@ -664,8 +623,11 @@ Clicca su "Accetta" o "Rifiuta" per rispondere alla richiesta.`;
     await apiPost('/api/bookings/reject', body);
   }
 
-  /** Dettaglio prenotazione (RLS: viaggiatore o host), con l'ospite. null se non trovata/non visibile. */
-  static async getBooking(bookingId: string): Promise<Booking | null> {
+  /**
+   * Dettaglio prenotazione (RLS: viaggiatore o host), con l'ospite. null se non trovata/non visibile.
+   * `viewerId`: utente che guarda (il proprietario vede anche le foto non ancora approvate).
+   */
+  static async getBooking(bookingId: string, viewerId?: string | null): Promise<Booking | null> {
     const { data, error } = await supabase
       .from('bookings')
       .select(`${BOOKING_COLUMNS}, ${PROPERTY_JOIN}`)
@@ -673,7 +635,7 @@ Clicca su "Accetta" o "Rifiuta" per rispondere alla richiesta.`;
       .maybeSingle();
     if (error) throw error;
     if (!data) return null;
-    const booking = toBooking(data as Record<string, unknown>);
+    const booking = toBooking(data as Record<string, unknown>, viewerId);
     if (booking.traveler_id) {
       const people = await getPeople([booking.traveler_id]);
       booking.traveler = people[booking.traveler_id] ?? null;

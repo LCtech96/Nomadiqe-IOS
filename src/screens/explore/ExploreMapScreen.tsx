@@ -496,11 +496,12 @@ export default function ExploreMapScreen({ navigation }: ExploreScreenProps<'Exp
                   />
                 }
                 ListHeaderComponent={
+                  // SDK 58: ListHeaderComponent non accetta più null (undefined = nessun header)
                   filtered.length > 0 ? (
                     <Text style={[styles.countText, { color: colors.secondary }]}>
                       {filtered.length} {filtered.length === 1 ? 'struttura trovata' : 'strutture trovate'}
                     </Text>
-                  ) : null
+                  ) : undefined
                 }
                 ListEmptyComponent={
                   <View style={styles.emptyBox}>

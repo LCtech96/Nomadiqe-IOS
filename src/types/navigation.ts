@@ -37,12 +37,14 @@ export type OnboardingStackParamList = {
 };
 
 // Main Tabs
+// HomeTab / ExploreTab / ProfileTab contengono uno stack: si può aprire direttamente una sua
+// schermata, es. navigate('ProfileTab', { screen: 'MyBookings', initial: false }).
 export type MainTabParamList = {
-  HomeTab: undefined;
-  ExploreTab: undefined;
+  HomeTab: NavigatorScreenParams<HomeStackParamList> | undefined;
+  ExploreTab: NavigatorScreenParams<ExploreStackParamList> | undefined;
   Create: undefined;
   KOLBEDTab: undefined;
-  ProfileTab: undefined;
+  ProfileTab: NavigatorScreenParams<ProfileStackParamList> | undefined;
 };
 
 // Home Stack

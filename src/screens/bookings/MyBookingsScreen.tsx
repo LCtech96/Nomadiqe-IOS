@@ -3,8 +3,10 @@
  * - "Richieste inviate": richieste di prenotazione inviate agli host (messaggi con booking_request_data,
  *   da /api/messages) con lo stato; quelle già diventate prenotazione non si ripetono.
  * - "Prenotazioni": righe di `bookings` con traveler_id = utente (RLS), prossime prima.
- * Trascinando verso il basso si collegano anche i pagamenti fatti con il checkout
- * (POST /api/booking/link-guest) prima di ricaricare.
+ *   Foto della struttura già risolte dal servizio (resolveMediaUrl + media_approval_status).
+ * Dall'app si prenota solo con una richiesta all'host (come il sito per gli utenti registrati).
+ * Trascinando verso il basso si collegano anche eventuali prenotazioni pagate come ospite sul
+ * sito con la stessa email verificata (POST /api/booking/link-guest) prima di ricaricare.
  */
 
 import React, { useCallback, useRef, useState } from 'react';
@@ -209,7 +211,7 @@ export default function MyBookingsScreen({ navigation }: ProfileScreenProps<'MyB
           <EmptyState
             icon="calendar-outline"
             text="Non hai ancora prenotazioni"
-            hint="Trova una struttura da Esplora e prenota il tuo soggiorno. Se hai appena pagato, trascina verso il basso per aggiornare."
+            hint="Trova una struttura da Esplora e invia una richiesta di prenotazione all'host: la sua risposta arriverà nei messaggi."
           />
         ) : null}
       </ScrollView>

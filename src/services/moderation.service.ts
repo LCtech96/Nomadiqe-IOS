@@ -4,6 +4,8 @@
  *
  * Contratto con le API del sito (Bearer Supabase, services/api.ts):
  *   POST /api/moderation/report  { targetType, targetId, reason, details? } → { ok: true }
+ *        targetType: 'post' | 'comment' | 'user' | 'message' | 'property'
+ *        reason:     'spam' | 'inappropriate' | 'harassment' | 'fake' | 'other'
  *   POST /api/moderation/block   { userId, block }                          → { ok: true }
  *   GET  /api/moderation/blocked                                            → { items: [{ userId, username, full_name, avatar_url }] }
  * Finché le migration non sono applicate in produzione le route rispondono
@@ -11,8 +13,10 @@
  * "Funzione in attivazione" e non va mai in crash.
  *
  * Blocco: l'effetto è IMMEDIATO e lato client. Gli id bloccati stanno in uno store locale
- * (persistito in AsyncStorage per utente) e le schermate filtrano post, commenti e messaggi
- * di quegli utenti (useBlockedUsers). Il server filtrerà anche lui una volta attivo.
+ * (persistito in AsyncStorage per utente) e le schermate filtrano post, commenti, messaggi e
+ * conversazioni di quegli utenti (useBlockedUsers / withoutBlocked). Finché il server non
+ * applica il blocco l'utente bloccato può ancora scriverti: i testi dell'app dicono solo che
+ * viene nascosto dal tuo feed e dalle tue chat.
  * Se il server non è ancora attivo il blocco resta locale ("in attesa") e viene inviato
  * al server appena GET /api/moderation/blocked risponde.
  */
@@ -23,7 +27,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { apiGet, apiPost, isApiError } from './api';
 import { supabase } from './supabase';
 
-export type ReportTargetType = 'post' | 'comment' | 'user' | 'message';
+export type ReportTargetType = 'post' | 'comment' | 'user' | 'message' | 'property';
 export type ReportReason = 'spam' | 'inappropriate' | 'harassment' | 'fake' | 'other';
 
 /** Motivi di segnalazione (ordine mostrato nel ReportSheet). */

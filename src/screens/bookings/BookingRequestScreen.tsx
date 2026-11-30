@@ -1,16 +1,21 @@
 /**
  * Booking Request Screen
- * Prenotazione di una struttura: date dal calendario (notti chiuse dall'host bloccate),
- * ospiti (≤ max_guests), preventivo dai prezzi per data, accettazione dei termini.
+ * Richiesta di prenotazione di una struttura: date dal calendario (notti chiuse dall'host o
+ * riservate KOL&BED bloccate), ospiti (≤ max_guests), preventivo dai prezzi per data,
+ * accettazione dei termini.
  *
- * Come il sito (app/properties/[id]/page.tsx):
- * - host con booking_type 'request' → "Richiedi prenotazione": messaggio con booking_request_data
- *   (POST /api/messages) + email (POST /api/booking/notify-request). L'host accetta/rifiuta.
- * - altrimenti → "Paga e prenota": POST /api/booking/guest-checkout (terms_accepted, terms_version)
- *   e pagamento su Stripe Checkout nel browser di sistema (soggiorno fisico: consentito da App Store 3.1.1).
- *   Chiuso il browser si collega la prenotazione all'account (POST /api/booking/link-guest).
- * - struttura propria, host nascosto o struttura non attiva → prenotazione non disponibile.
- * Il totale effettivo lo ricalcola sempre il server.
+ * Come il sito per gli utenti con la sessione (app/properties/[id]/page.tsx → handleBooking):
+ * - SEMPRE richiesta all'host, anche se il suo booking_type è 'immediate': messaggio con
+ *   booking_request_data (POST /api/messages) + email (POST /api/booking/notify-request).
+ *   L'host accetta o rifiuta; se accetta, l'ospite riceve nei messaggi (e via email) il link per
+ *   pagare o le istruzioni di pagamento. Nessun addebito al momento della richiesta.
+ * - Niente /api/booking/guest-checkout: è il checkout degli ospiti senza account (link dell'host
+ *   sul sito) e creerebbe una prenotazione collegata solo per email.
+ * - struttura propria, host nascosto (struttura solo informativa) o struttura non attiva →
+ *   prenotazione non disponibile.
+ * - Calendario prezzi: PropertiesService.getDailyPricing (helper unico, API + ripiego tabella).
+ * - Foto: come la scheda struttura (resolveMediaUrl, non approvate solo al proprietario).
+ * Il totale effettivo lo ricalcola sempre il server quando l'host accetta.
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
@@ -27,11 +32,13 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as WebBrowser from 'expo-web-browser';
+import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 
 import { Button } from '../../components/ui';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
-import { PropertiesService, propertyDisplayName, type ProductionProperty } from '../../services/properties.service';
+import { PropertiesService } from '../../services/properties.service';
+import { ExploreService, type PropertyDetail } from '../../services/explore.service';
 import {
   BookingsService,
   BOOKING_LEGAL_URLS,
@@ -44,22 +51,20 @@ import {
   type BookingHost,
   type DailyPriceItem,
 } from '../../services/bookings.service';
-import { isApiError } from '../../services/api';
-import type { ExploreScreenProps } from '../../types/navigation';
+import type { ExploreScreenProps, MainTabParamList } from '../../types/navigation';
 import { BookingCalendar, calendarMaxDate } from './BookingCalendar';
 import { Notice, ScreenHeader, bookingStyles, useBookingPalette } from './bookingUi';
-
-type SubmitPhase = 'idle' | 'sending' | 'checkout' | 'linking';
 
 export default function BookingRequestScreen({ navigation, route }: ExploreScreenProps<'BookingRequest'>) {
   const { propertyId } = route.params;
   const { user } = useAuth();
   const p = useBookingPalette();
+  const viewerId = user?.id ?? null;
 
   const minDate = useMemo(() => todayIso(), []);
   const maxDate = useMemo(() => calendarMaxDate(minDate), [minDate]);
 
-  const [property, setProperty] = useState<ProductionProperty | null>(null);
+  const [property, setProperty] = useState<PropertyDetail | null>(null);
   const [host, setHost] = useState<BookingHost | null>(null);
   const [pricingByDate, setPricingByDate] = useState<Record<string, DailyPriceItem>>({});
   const [pricingAvailable, setPricingAvailable] = useState(true);
@@ -71,13 +76,13 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
   const [guests, setGuests] = useState(1);
   const [termsAccepted, setTermsAccepted] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
-  const [phase, setPhase] = useState<SubmitPhase>('idle');
+  const [sending, setSending] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const prop = await PropertiesService.getProperty(propertyId);
+      const prop = await ExploreService.getPropertyDetail(propertyId, viewerId);
       if (!prop) {
         setLoadError('Struttura non trovata o non più disponibile.');
         return;
@@ -85,7 +90,7 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
       setProperty(prop);
       const [hostRes, pricingRes] = await Promise.allSettled([
         prop.owner_id ? BookingsService.getBookingHost(prop.owner_id) : Promise.resolve(null),
-        BookingsService.getDailyPricing(propertyId, minDate, maxDate),
+        PropertiesService.getDailyPricing(propertyId, minDate, maxDate),
       ]);
       if (hostRes.status === 'fulfilled') setHost(hostRes.value);
       else console.warn('[booking] host non caricato:', (hostRes.reason as Error)?.message);
@@ -105,7 +110,7 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
     } finally {
       setLoading(false);
     }
-  }, [propertyId, minDate, maxDate]);
+  }, [propertyId, viewerId, minDate, maxDate]);
 
   useEffect(() => {
     load();
@@ -123,30 +128,44 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
     [checkIn, checkOut, basePrice, pricingByDate]
   );
   const totalEur = quote ? quote.totalCents / 100 : 0;
-  const bookingType = host?.booking_type ?? 'immediate';
-  const propertyName = propertyDisplayName(property) || 'Struttura';
+  const displayName = property?.displayName || 'Struttura';
+  const hostName = host?.full_name || host?.username || 'Host';
 
   /** Motivo per cui la struttura non è prenotabile dall'utente (null = prenotabile). */
   const unavailableReason = useMemo(() => {
     if (!property) return null;
-    if (!user?.id) return 'Accedi per prenotare questa struttura.';
-    if (property.owner_id && property.owner_id === user.id) return 'Non puoi prenotare la tua struttura.';
+    if (!viewerId) return 'Accedi per prenotare questa struttura.';
+    if (property.owner_id && property.owner_id === viewerId) {
+      return 'Non puoi prenotare la tua stessa struttura. Puoi prenotare strutture di altri host.';
+    }
     if (!property.owner_id) return 'Impossibile trovare il proprietario della struttura.';
     if (property.is_active === false) return 'La struttura al momento non accetta prenotazioni.';
-    if (host?.profile_hidden) return 'Questa struttura è solo informativa: la prenotazione non è disponibile.';
+    if (host?.profile_hidden) return 'Struttura informativa. Prenotazione non disponibile.';
     if (basePrice <= 0 && !Object.values(pricingByDate).some((d) => (d.price_cents ?? 0) > 0)) {
       return 'Prezzo non disponibile: contatta l\'host per prenotare.';
     }
     return null;
-  }, [property, user?.id, host?.profile_hidden, basePrice, pricingByDate]);
+  }, [property, viewerId, host?.profile_hidden, basePrice, pricingByDate]);
 
-  const busy = phase !== 'idle';
   // Date e termini si verificano al tocco (handleSubmit) per mostrare il motivo all'utente
-  const canSubmit = !unavailableReason && !busy;
+  const canSubmit = !unavailableReason && !sending;
+
+  /** Navigatore delle tab (lo stack Esplora è dentro la tab ExploreTab). */
+  const tabs = () => navigation.getParent<BottomTabNavigationProp<MainTabParamList> | undefined>();
 
   const goToMyBookings = () => {
     navigation.goBack();
-    navigation.getParent()?.navigate('ProfileTab', { screen: 'MyBookings', initial: false });
+    tabs()?.navigate('ProfileTab', { screen: 'MyBookings', initial: false });
+  };
+
+  /** Come il sito (che dopo la richiesta apre /messages): chat con l'host nella tab Profilo. */
+  const goToHostChat = (ownerId: string) => {
+    navigation.goBack();
+    tabs()?.navigate('ProfileTab', {
+      screen: 'Conversation',
+      params: { recipientId: ownerId, recipientName: hostName },
+      initial: false,
+    });
   };
 
   const openLegal = (url: string) => {
@@ -157,12 +176,15 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
 
   const sendRequest = async () => {
     if (!property?.owner_id || !checkIn || !checkOut) return;
-    setPhase('sending');
+    const ownerId = property.owner_id;
+    setSending(true);
     try {
       await BookingsService.sendBookingRequest({
-        ownerId: property.owner_id,
+        ownerId,
         propertyId: property.id,
-        propertyName,
+        // booking_request_data.property_name = properties.name, come il sito
+        propertyName: (property.name ?? '').trim() || displayName,
+        displayName,
         checkIn,
         checkOut,
         guests,
@@ -170,68 +192,17 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
       });
       Alert.alert(
         'Richiesta inviata',
-        'L\'host riceverà la tua richiesta e ti risponderà nei messaggi. Se la accetta, riceverai il link per completare il pagamento.',
+        'La tua richiesta di prenotazione è stata inviata all\'host. Riceverai una risposta nei messaggi.',
         [
+          { text: 'Apri la chat con l\'host', onPress: () => goToHostChat(ownerId) },
           { text: 'Le mie prenotazioni', onPress: goToMyBookings },
-          { text: 'OK', onPress: () => navigation.goBack() },
+          { text: 'OK', style: 'cancel', onPress: () => navigation.goBack() },
         ]
       );
     } catch (err) {
       Alert.alert('Errore', bookingErrorMessage(err, 'Impossibile inviare la richiesta di prenotazione.'));
     } finally {
-      setPhase('idle');
-    }
-  };
-
-  const payAndBook = async () => {
-    if (!property || !checkIn || !checkOut) return;
-    setPhase('checkout');
-    let url: string;
-    try {
-      url = await BookingsService.createCheckout({ propertyId: property.id, checkIn, checkOut, guests });
-    } catch (err) {
-      setPhase('idle');
-      const message = bookingErrorMessage(err, 'Impossibile avviare il pagamento.');
-      // Host senza pagamenti attivi (400): come sul sito per gli utenti registrati, si può inviare una richiesta
-      if (isApiError(err) && err.status === 400 && property.owner_id) {
-        Alert.alert('Pagamento non disponibile', `${message}\n\nPuoi inviare invece una richiesta di prenotazione all'host.`, [
-          { text: 'Annulla', style: 'cancel' },
-          { text: 'Invia richiesta', onPress: () => void sendRequest() },
-        ]);
-      } else {
-        Alert.alert('Errore', message);
-      }
-      return;
-    }
-
-    try {
-      await WebBrowser.openBrowserAsync(url, {
-        dismissButtonStyle: 'close',
-        presentationStyle: WebBrowser.WebBrowserPresentationStyle.FULL_SCREEN,
-      });
-    } catch {
-      setPhase('idle');
-      Alert.alert('Errore', 'Impossibile aprire la pagina di pagamento. Riprova.');
-      return;
-    }
-
-    // Browser chiuso: collega il pagamento all'account e mostra le prenotazioni
-    setPhase('linking');
-    const linked = await BookingsService.linkGuestBookings();
-    setPhase('idle');
-    if (linked > 0) {
-      Alert.alert('Prenotazione confermata', 'Il pagamento è andato a buon fine. Trovi la prenotazione in "Le mie prenotazioni".', [
-        { text: 'Vedi prenotazione', onPress: goToMyBookings },
-      ]);
-    } else {
-      Alert.alert(
-        'Pagamento completato?',
-        'Se hai pagato, riceverai una email di conferma e la prenotazione comparirà in "Le mie prenotazioni" (se nel pagamento hai usato l\'email del tuo account). Puoi aggiornare la lista trascinandola verso il basso.',
-        [
-          { text: 'Chiudi', style: 'cancel' },
-          { text: 'Le mie prenotazioni', onPress: goToMyBookings },
-        ]
-      );
+      setSending(false);
     }
   };
 
@@ -248,8 +219,7 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
       setHint('Devi accettare Termini e condizioni e Politica di cancellazione per procedere.');
       return;
     }
-    if (bookingType === 'request') void sendRequest();
-    else void payAndBook();
+    void sendRequest();
   };
 
   if (loading) {
@@ -263,7 +233,7 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
   if (loadError || !property) {
     return (
       <SafeAreaView style={[bookingStyles.container, { backgroundColor: p.bg }]} edges={['top']}>
-        <ScreenHeader title="Prenota" onBack={() => navigation.goBack()} />
+        <ScreenHeader title="Richiesta di prenotazione" onBack={() => navigation.goBack()} />
         <View style={bookingStyles.centered}>
           <Ionicons name="alert-circle-outline" size={44} color={p.secondary} />
           <Text style={[bookingStyles.errorText, { color: p.text }]}>{loadError || 'Struttura non trovata.'}</Text>
@@ -275,21 +245,12 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
     );
   }
 
-  const cover = (property.images ?? [])[0];
+  const cover = property.visibleImages[0];
   const avgPerNight = quote && nights > 0 ? totalEur / nights : basePrice;
-  const ctaLabel = bookingType === 'request' ? 'Richiedi prenotazione' : 'Paga e prenota';
-  const phaseLabel =
-    phase === 'sending'
-      ? 'Invio della richiesta…'
-      : phase === 'checkout'
-      ? 'Apertura del pagamento…'
-      : phase === 'linking'
-      ? 'Verifica della prenotazione…'
-      : null;
 
   return (
     <SafeAreaView style={[bookingStyles.container, { backgroundColor: p.bg }]} edges={['top']}>
-      <ScreenHeader title="Prenota" onBack={() => navigation.goBack()} />
+      <ScreenHeader title="Richiesta di prenotazione" onBack={() => navigation.goBack()} />
       <ScrollView contentContainerStyle={bookingStyles.scroll} keyboardShouldPersistTaps="handled">
         {/* Struttura */}
         <View style={[bookingStyles.card, bookingStyles.cardRow, { backgroundColor: p.card }]}>
@@ -297,12 +258,12 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
             <Image source={{ uri: cover }} style={bookingStyles.thumb} />
           ) : (
             <View style={[bookingStyles.thumb, bookingStyles.thumbPlaceholder]}>
-              <Ionicons name="home-outline" size={24} color={p.secondary} />
+              <Ionicons name={property.mediaPending ? 'time-outline' : 'home-outline'} size={24} color={p.secondary} />
             </View>
           )}
           <View style={bookingStyles.cardBody}>
             <Text style={[bookingStyles.cardTitle, { color: p.text }]} numberOfLines={2}>
-              {propertyName}
+              {displayName}
             </Text>
             {property.city ? (
               <Text style={[bookingStyles.cardSubtitle, { color: p.secondary }]} numberOfLines={1}>
@@ -420,6 +381,12 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
           </View>
         ) : null}
 
+        {/* Come funziona */}
+        <Notice icon="chatbubbles-outline" tone="info">
+          La richiesta arriva a {hostName} nei messaggi. Se la accetta, riceverai nei messaggi (e via email) il link
+          per pagare o le istruzioni di pagamento.
+        </Notice>
+
         {/* Termini */}
         <TouchableOpacity
           style={styles.termsRow}
@@ -455,14 +422,12 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
           </Notice>
         ) : null}
 
-        <Button onPress={handleSubmit} disabled={!canSubmit} loading={busy} size="lg" style={styles.cta}>
-          {ctaLabel}
+        <Button onPress={handleSubmit} disabled={!canSubmit} loading={sending} size="lg" style={styles.cta}>
+          Invia richiesta di prenotazione
         </Button>
-        {phaseLabel ? <Text style={[styles.ctaNote, { color: p.secondary }]}>{phaseLabel}</Text> : null}
+        {sending ? <Text style={[styles.ctaNote, { color: p.secondary }]}>Invio della richiesta…</Text> : null}
         <Text style={[styles.ctaNote, { color: p.secondary }]}>
-          {bookingType === 'request'
-            ? 'Nessun addebito ora: l\'host deve prima accettare la richiesta. Il totale finale viene confermato dal server.'
-            : 'Il pagamento avviene in modo sicuro su Stripe, nel browser. Il totale finale viene calcolato dal server.'}
+          Nessun addebito ora: l'host deve prima accettare la richiesta. Il totale finale viene confermato dal server.
         </Text>
       </ScrollView>
     </SafeAreaView>

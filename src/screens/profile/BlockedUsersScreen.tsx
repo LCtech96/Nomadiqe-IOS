@@ -132,7 +132,7 @@ export default function BlockedUsersScreen({ navigation }: ProfileScreenProps<'B
                 </View>
               ) : null}
               <Text style={[styles.hint, { color: secondary }]}>
-                Gli utenti bloccati non possono scriverti e non vedi i loro post, commenti e messaggi.
+                Gli utenti bloccati vengono nascosti dal tuo feed, dai commenti e dalle tue chat.
               </Text>
             </>
           }

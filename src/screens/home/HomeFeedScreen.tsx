@@ -5,9 +5,13 @@
  * Fase 1: i post arrivano da GET /api/feed/posts del sito (stesso feed della Home web:
  * post approvati di Jolly/Creator e offerte host, filtrati per target_audience in base al
  * ruolo dell'utente). Lo stato "mi piace" arriva già dall'API (niente query per post).
+ *
+ * Ogni post è una PostCard (components/custom): menu ⋯ come in PostDetail ("Segnala post",
+ * "Blocca utente") e cestino sui propri post. I post degli utenti bloccati sono nascosti
+ * subito (useBlockedUsers + withoutBlocked), anche prima del filtro lato server.
  */
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -16,18 +20,17 @@ import {
   RefreshControl,
   TouchableOpacity,
   ActivityIndicator,
-  Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 
-import { Card, Avatar, Badge } from '../../components/ui';
+import { PostCard } from '../../components/custom/PostCard';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
 import { PostsService } from '../../services/posts.service';
-import { formatRelativeTime } from '../../utils/formatters';
+import { useBlockedUsers, withoutBlocked } from '../../services/moderation.service';
+import { openUserProfile } from '../profile/ViewUserProfileScreen';
 import type { HomeScreenProps } from '../../types/navigation';
 import type { Post } from '../../types';
 
@@ -40,6 +43,12 @@ export default function HomeFeedScreen({ navigation }: HomeScreenProps<'HomeFeed
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const { blockedIds } = useBlockedUsers(user?.id);
+  // Post di utenti bloccati nascosti subito (il server li filtrerà una volta attivo)
+  const visiblePosts = useMemo(
+    () => withoutBlocked(posts, blockedIds, (p) => p.author_id),
+    [posts, blockedIds]
+  );
 
   const loadPosts = useCallback(async () => {
     abortRef.current?.abort();
@@ -110,16 +119,16 @@ export default function HomeFeedScreen({ navigation }: HomeScreenProps<'HomeFeed
 
       {/* Feed */}
       <FlatList
-        data={posts}
+        data={visiblePosts}
         keyExtractor={(item) => item.id}
         renderItem={({ item }) => (
-          <PostItem
+          <PostCard
             post={item}
             userId={user?.id ?? null}
-            isOwnPost={user?.id === item.author_id}
-            onDeleted={() => setPosts((prev) => prev.filter((p) => p.id !== item.id))}
-            onPressPost={() => navigation.navigate('PostDetail', { postId: item.id })}
+            onPress={() => navigation.navigate('PostDetail', { postId: item.id })}
             onPressComments={() => navigation.navigate('PostDetail', { postId: item.id })}
+            onPressAuthor={(authorId) => openUserProfile(navigation, authorId)}
+            onDeleted={(postId) => setPosts((prev) => prev.filter((p) => p.id !== postId))}
           />
         )}
         ListEmptyComponent={
@@ -145,193 +154,6 @@ export default function HomeFeedScreen({ navigation }: HomeScreenProps<'HomeFeed
         showsVerticalScrollIndicator={false}
       />
     </SafeAreaView>
-  );
-}
-
-function PostItem({
-  post,
-  userId,
-  isOwnPost,
-  onDeleted,
-  onPressPost,
-  onPressComments,
-}: {
-  post: Post;
-  userId: string | null;
-  isOwnPost: boolean;
-  onDeleted: () => void;
-  onPressPost: () => void;
-  onPressComments: () => void;
-}) {
-  const { isDark } = useTheme();
-  // Stato "mi piace" iniziale già fornito da /api/feed/posts
-  const [liked, setLiked] = useState(Boolean(post.is_liked));
-  const [likesCount, setLikesCount] = useState(post.like_count);
-  const [liking, setLiking] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-
-  useEffect(() => {
-    setLiked(Boolean(post.is_liked));
-    setLikesCount(post.like_count);
-  }, [post.is_liked, post.like_count]);
-
-  const handleDelete = () => {
-    if (!userId) return;
-    Alert.alert(
-      'Elimina post',
-      'Vuoi eliminare questo post? L\'azione non si può annullare.',
-      [
-        { text: 'Annulla', style: 'cancel' },
-        {
-          text: 'Elimina',
-          style: 'destructive',
-          onPress: async () => {
-            setDeleting(true);
-            try {
-              await PostsService.deletePost(post.id, userId);
-              onDeleted();
-            } catch (e) {
-              Alert.alert('Errore', 'Impossibile eliminare il post.');
-            } finally {
-              setDeleting(false);
-            }
-          },
-        },
-      ]
-    );
-  };
-
-  const textColor = isDark
-    ? theme.colors.dark.label
-    : theme.colors.light.label;
-
-  const secondaryColor = isDark
-    ? theme.colors.dark.secondaryLabel
-    : theme.colors.light.secondaryLabel;
-
-  const handleLike = async () => {
-    if (!userId || liking) return;
-    const prevLiked = liked;
-    const prevCount = likesCount;
-    const nextLiked = !prevLiked;
-    setLiking(true);
-    setLiked(nextLiked);
-    setLikesCount(nextLiked ? prevCount + 1 : Math.max(0, prevCount - 1));
-    try {
-      if (nextLiked) {
-        await PostsService.likePost(post.id, userId);
-      } else {
-        await PostsService.unlikePost(post.id, userId);
-      }
-    } catch {
-      setLiked(prevLiked);
-      setLikesCount(prevCount);
-    } finally {
-      setLiking(false);
-    }
-  };
-
-  const imageUrl = post.images[0] ?? null;
-
-  return (
-    <TouchableOpacity activeOpacity={0.92} onPress={onPressPost} style={styles.postCardWrap}>
-    <Card style={styles.postCard}>
-      {/* Author Header */}
-      <View style={styles.postHeader}>
-        <Avatar uri={post.author?.avatar_url} size={40} />
-        <View style={styles.authorInfo}>
-          <View style={styles.authorNameRow}>
-            <Text style={[styles.authorName, { color: textColor }]}>
-              {post.author?.full_name || post.author?.username || 'Utente'}
-            </Text>
-            {post.author?.role && (
-              <Badge variant="outline" style={styles.roleBadge}>
-                {post.author.role}
-              </Badge>
-            )}
-          </View>
-          <Text style={[styles.timestamp, { color: secondaryColor }]}>
-            {formatRelativeTime(post.created_at)}
-          </Text>
-        </View>
-        {isOwnPost && (
-          <TouchableOpacity
-            onPress={handleDelete}
-            disabled={deleting}
-            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-            style={styles.deleteButton}
-          >
-            {deleting ? (
-              <ActivityIndicator size="small" color={secondaryColor} />
-            ) : (
-              <Ionicons
-                name="trash-outline"
-                size={22}
-                color={secondaryColor}
-              />
-            )}
-          </TouchableOpacity>
-        )}
-      </View>
-
-      {/* Content */}
-      {post.content ? (
-        <Text style={[styles.content, { color: textColor }]}>{post.content}</Text>
-      ) : null}
-
-      {/* Media: prima immagine (le altre e il video nel dettaglio) */}
-      {imageUrl ? (
-        <View>
-          <Image
-            source={{ uri: imageUrl }}
-            style={styles.mediaImage}
-            contentFit="cover"
-            placeholder={{ blurhash: 'L6PZfSi_.AyE_3t7t7R**0o#DgR4' }}
-          />
-          {post.images.length > 1 && (
-            <View style={styles.mediaCountBadge}>
-              <Ionicons name="images-outline" size={14} color="#fff" />
-              <Text style={styles.mediaCountText}>{post.images.length}</Text>
-            </View>
-          )}
-        </View>
-      ) : post.video_url ? (
-        <View style={[styles.mediaImage, styles.videoPlaceholder]}>
-          <Ionicons name="play-circle-outline" size={48} color={secondaryColor} />
-          <Text style={[styles.videoPlaceholderText, { color: secondaryColor }]}>Video</Text>
-        </View>
-      ) : null}
-
-      {/* Actions */}
-      <View style={styles.actions}>
-        <TouchableOpacity
-          style={styles.actionButton}
-          onPress={handleLike}
-          disabled={!userId || liking}
-        >
-          <Ionicons
-            name={liked ? 'heart' : 'heart-outline'}
-            size={24}
-            color={liked ? theme.colors.error : secondaryColor}
-          />
-          <Text style={[styles.actionText, { color: secondaryColor }]}>
-            {likesCount}
-          </Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity style={styles.actionButton} onPress={onPressComments}>
-          <Ionicons
-            name="chatbubble-outline"
-            size={22}
-            color={secondaryColor}
-          />
-          <Text style={[styles.actionText, { color: secondaryColor }]}>
-            {post.comments_count}
-          </Text>
-        </TouchableOpacity>
-      </View>
-    </Card>
-    </TouchableOpacity>
   );
 }
 
@@ -369,90 +191,5 @@ const styles = StyleSheet.create({
   emptyText: {
     ...theme.typography.body,
     textAlign: 'center',
-  },
-  postCardWrap: {
-    borderRadius: theme.borderRadius.lg,
-  },
-  postCard: {
-    padding: theme.spacing.cardPadding,
-  },
-  postHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: theme.spacing.md,
-  },
-  authorInfo: {
-    flex: 1,
-    marginLeft: theme.spacing.md,
-  },
-  deleteButton: {
-    padding: theme.spacing.xs,
-  },
-  authorNameRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: theme.spacing.xs,
-  },
-  authorName: {
-    ...theme.typography.headline,
-    fontWeight: '600',
-  },
-  roleBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  timestamp: {
-    ...theme.typography.caption1,
-    marginTop: 2,
-  },
-  content: {
-    ...theme.typography.body,
-    marginBottom: theme.spacing.md,
-  },
-  mediaImage: {
-    width: '100%',
-    aspectRatio: 4 / 3,
-    borderRadius: theme.borderRadius.md,
-    marginBottom: theme.spacing.md,
-  },
-  mediaCountBadge: {
-    position: 'absolute',
-    top: theme.spacing.sm,
-    right: theme.spacing.sm,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 12,
-    backgroundColor: 'rgba(0,0,0,0.55)',
-  },
-  mediaCountText: {
-    ...theme.typography.caption1,
-    color: '#fff',
-    fontWeight: '600',
-  },
-  videoPlaceholder: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: 'rgba(128,128,128,0.15)',
-  },
-  videoPlaceholderText: {
-    ...theme.typography.subheadline,
-    marginTop: 4,
-  },
-  actions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: theme.spacing.lg,
-  },
-  actionButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: theme.spacing.xs,
-  },
-  actionText: {
-    ...theme.typography.subheadline,
-    fontWeight: '600',
   },
 });

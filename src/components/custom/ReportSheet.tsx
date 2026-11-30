@@ -5,9 +5,13 @@
  * "Segnalazione inviata, la verificheremo entro 24 ore" e si chiude da solo.
  * Se il server non è ancora attivo (503 not_enabled) mostra "Funzione in attivazione".
  *
+ * Contenuti segnalabili: post, commenti, utenti, messaggi e strutture (pagina della struttura).
+ *
  * Helper condivisi per i menu "⋯" di post, commenti, profili e conversazioni:
  *  - openActionMenu: action sheet nativo su iOS (Alert con pulsanti altrove)
- *  - toggleBlockUser: conferma + blocco/sblocco con effetto locale immediato
+ *  - toggleBlockUser: conferma + blocco/sblocco con effetto locale immediato. Finché il server
+ *    non applica il blocco i testi non promettono che l'utente non potrà scriverti: dicono
+ *    solo che verrà nascosto dal tuo feed e dalle tue chat.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -48,7 +52,7 @@ const TOAST_DURATION_MS = 2200;
 export interface ReportTarget {
   type: ReportTargetType;
   id: string;
-  /** Nome dell'utente (o autore del contenuto) mostrato nel sottotitolo */
+  /** Nome dell'utente, dell'autore del contenuto o della struttura mostrato nel sottotitolo */
   name?: string | null;
 }
 
@@ -57,6 +61,7 @@ const TITLES: Record<ReportTargetType, string> = {
   comment: 'Segnala commento',
   user: 'Segnala utente',
   message: 'Segnala messaggio',
+  property: 'Segnala struttura',
 };
 
 const QUESTIONS: Record<ReportTargetType, string> = {
@@ -64,7 +69,21 @@ const QUESTIONS: Record<ReportTargetType, string> = {
   comment: 'Perché vuoi segnalare questo commento?',
   user: 'Perché vuoi segnalare questo utente?',
   message: 'Perché vuoi segnalare questo messaggio?',
+  property: 'Perché vuoi segnalare questa struttura?',
 };
+
+/** Etichetta del motivo "fake" adattata al contenuto segnalato (non è sempre un profilo). */
+const FAKE_REASON_LABELS: Record<ReportTargetType, string> = {
+  post: 'Contenuto falso o ingannevole',
+  comment: 'Contenuto falso o ingannevole',
+  user: 'Profilo falso',
+  message: 'Contenuto falso o ingannevole',
+  property: 'Annuncio falso o ingannevole',
+};
+
+function reasonLabelFor(reason: ReportReason, fallback: string, targetType: ReportTargetType): string {
+  return reason === 'fake' ? FAKE_REASON_LABELS[targetType] : fallback;
+}
 
 export interface ReportSheetProps {
   visible: boolean;
@@ -198,7 +217,9 @@ export function ReportSheet({ visible, onClose, target, onReported }: ReportShee
                       size={20}
                       color={selected ? theme.colors.primary.blue : secondary}
                     />
-                    <Text style={[styles.reasonLabel, { color: textColor }]}>{r.label}</Text>
+                    <Text style={[styles.reasonLabel, { color: textColor }]}>
+                      {reasonLabelFor(r.value, r.label, target.type)}
+                    </Text>
                     <Ionicons
                       name={selected ? 'radio-button-on' : 'radio-button-off'}
                       size={20}
@@ -300,7 +321,9 @@ export function openActionMenu(options: ActionMenuOption[], title?: string): voi
 
 /**
  * Blocca (con conferma) o sblocca un utente. L'effetto locale è immediato: le schermate che
- * usano useBlockedUsers nascondono subito post, commenti e messaggi dell'utente.
+ * usano useBlockedUsers nascondono subito post, commenti, messaggi e conversazioni dell'utente.
+ * Il blocco non impedisce ancora all'utente di scriverti (lo farà il server una volta attivo),
+ * quindi la conferma parla solo di contenuti nascosti dal feed e dalle chat.
  * onChanged riceve il nuovo stato (true = bloccato) solo se l'operazione è riuscita.
  */
 export function toggleBlockUser(params: {
@@ -336,7 +359,7 @@ export function toggleBlockUser(params: {
   }
   Alert.alert(
     `Bloccare ${name}?`,
-    'Non vedrai più i suoi post, commenti e messaggi e non potrà scriverti. Puoi sbloccarlo in qualsiasi momento dal suo profilo.',
+    'Verrà nascosto dal tuo feed e dalle tue chat: non vedrai più i suoi post, commenti e messaggi. Puoi sbloccarlo in qualsiasi momento dal suo profilo o da "Utenti bloccati" nelle impostazioni.',
     [
       { text: 'Annulla', style: 'cancel' },
       { text: 'Blocca', style: 'destructive', onPress: () => void run() },

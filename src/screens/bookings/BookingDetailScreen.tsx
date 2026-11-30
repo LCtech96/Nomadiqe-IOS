@@ -40,7 +40,7 @@ export default function BookingDetailScreen({ navigation, route }: ProfileScreen
     setLoading(true);
     setError(null);
     try {
-      const b = await BookingsService.getBooking(bookingId);
+      const b = await BookingsService.getBooking(bookingId, user?.id ?? null);
       if (!b) {
         setError('Prenotazione non trovata.');
         return;

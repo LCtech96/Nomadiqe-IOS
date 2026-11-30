@@ -1,14 +1,19 @@
 /**
  * Property Detail Screen (stack Esplora)
  * Scheda struttura: galleria foto, dati principali, servizi, prezzi e disponibilità dei
- * prossimi 60 giorni, posizione, host, condivisione e pulsante "Prenota".
+ * prossimi 60 giorni, posizione, host, condivisione, segnalazione e pulsante "Prenota".
  *
  * - Struttura: select su `properties` (RLS: attive o proprie) via ExploreService.
- * - Calendario: GET /api/properties/daily-pricing; se non disponibile (503/404/rete) si mostra
- *   il prezzo base per ogni notte con un avviso, senza errori.
+ * - Calendario: PropertiesService.getDailyPricing (API del sito con ripiego sulla tabella
+ *   pubblica, via ExploreService.getDailyPricing). Date 'closed' e 'kolbed' = chiuse per gli
+ *   ospiti (isClosedForGuests); il proprietario vede le date KOL&BED come tali. Se nessuna fonte
+ *   risponde si mostra il prezzo base per ogni notte con un avviso, senza errori.
  * - Host: profilo leggibile (PROFILE_PUBLIC_COLUMNS, esclusi i profili nascosti) → UserProfile.
  * - Foto non ancora approvate dall'admin: visibili solo al proprietario (come il sito).
- * - "Prenota" porta a BookingRequest; nascosto al proprietario (non può prenotare la propria struttura).
+ * - Menu ⋯ → "Segnala struttura" (ReportSheet → POST /api/moderation/report, targetType 'property';
+ *   503 not_enabled → "Funzione in attivazione"). Non mostrato al proprietario.
+ * - "Prenota" porta a BookingRequest (richiesta all'host, come il sito per gli utenti registrati);
+ *   nascosto al proprietario (non può prenotare la propria struttura).
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -34,12 +39,14 @@ import { Image } from 'expo-image';
 import MapView, { Marker } from 'react-native-maps';
 
 import { Avatar, Card } from '../../components/ui';
+import { ReportSheet, openActionMenu, type ReportTarget } from '../../components/custom/ReportSheet';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
 import {
   ExploreService,
   formatEuro,
+  isClosedForGuests,
   nextDays,
   propertyTypeLabel,
   structureKindLabel,
@@ -87,6 +94,7 @@ export default function PropertyDetailScreen({ navigation, route }: ExploreScree
   const [galleryIndex, setGalleryIndex] = useState(0);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [descriptionExpanded, setDescriptionExpanded] = useState(false);
+  const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
 
   const viewerId = user?.id ?? null;
   const days = useMemo(() => nextDays(CALENDAR_DAYS), []);
@@ -200,6 +208,20 @@ export default function PropertyDetailScreen({ navigation, route }: ExploreScree
     Linking.openURL(url).catch(() => {});
   };
 
+  const openMoreMenu = () => {
+    if (!property || isOwner) return;
+    openActionMenu(
+      [
+        {
+          label: 'Segnala struttura',
+          destructive: true,
+          onPress: () => setReportTarget({ type: 'property', id: property.id, name }),
+        },
+      ],
+      name
+    );
+  };
+
   const onGalleryScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
     const idx = Math.round(e.nativeEvent.contentOffset.x / Math.max(1, screenWidth));
     if (idx !== galleryIndex) setGalleryIndex(idx);
@@ -214,15 +236,22 @@ export default function PropertyDetailScreen({ navigation, route }: ExploreScree
       <Text style={[styles.headerTitle, { color: colors.text }]} numberOfLines={1}>
         {state === 'ready' ? name : 'Struttura'}
       </Text>
-      <TouchableOpacity
-        onPress={handleShare}
-        hitSlop={8}
-        disabled={state !== 'ready'}
-        style={{ opacity: state === 'ready' ? 1 : 0.3 }}
-        accessibilityLabel="Condividi struttura"
-      >
-        <Ionicons name="share-outline" size={24} color={colors.text} />
-      </TouchableOpacity>
+      <View style={styles.headerActions}>
+        <TouchableOpacity
+          onPress={handleShare}
+          hitSlop={8}
+          disabled={state !== 'ready'}
+          style={{ opacity: state === 'ready' ? 1 : 0.3 }}
+          accessibilityLabel="Condividi struttura"
+        >
+          <Ionicons name="share-outline" size={24} color={colors.text} />
+        </TouchableOpacity>
+        {state === 'ready' && property && !isOwner ? (
+          <TouchableOpacity onPress={openMoreMenu} hitSlop={8} accessibilityLabel="Altre azioni sulla struttura">
+            <Ionicons name="ellipsis-horizontal" size={24} color={colors.text} />
+          </TouchableOpacity>
+        ) : null}
+      </View>
     </View>
   );
 
@@ -398,7 +427,9 @@ export default function PropertyDetailScreen({ navigation, route }: ExploreScree
                 {days.map((iso, i) => {
                   const info = describeDay(iso);
                   const entry = pricing?.byDate[iso];
-                  const closed = entry?.status === 'closed';
+                  // 'closed' e 'kolbed': non prenotabili dagli ospiti
+                  const closed = isClosedForGuests(entry?.status);
+                  const closedLabel = isOwner && entry?.status === 'kolbed' ? 'KOL&BED' : 'Chiuso';
                   const price = entry?.priceCents != null ? entry.priceCents / 100 : basePrice;
                   const isOverride = entry?.priceCents != null;
                   return (
@@ -409,7 +440,7 @@ export default function PropertyDetailScreen({ navigation, route }: ExploreScree
                         { backgroundColor: closed ? colors.fill : colors.groupedBg },
                         i === 0 && { borderColor: theme.colors.primary.blue, borderWidth: 1 },
                       ]}
-                      accessibilityLabel={`${info.weekday} ${info.day} ${info.month}: ${closed ? 'chiuso' : formatEuro(price)}`}
+                      accessibilityLabel={`${info.weekday} ${info.day} ${info.month}: ${closed ? closedLabel.toLowerCase() : formatEuro(price)}`}
                     >
                       <Text style={[styles.dayMonth, { color: colors.secondary }]}>
                         {info.isFirstOfMonth || i === 0 ? info.month : ' '}
@@ -419,7 +450,9 @@ export default function PropertyDetailScreen({ navigation, route }: ExploreScree
                       </Text>
                       <Text style={[styles.dayNumber, { color: closed ? colors.secondary : colors.text }]}>{info.day}</Text>
                       {closed ? (
-                        <Text style={[styles.dayClosed, { color: theme.colors.error }]}>Chiuso</Text>
+                        <Text style={[styles.dayClosed, { color: theme.colors.error }]} numberOfLines={1}>
+                          {closedLabel}
+                        </Text>
                       ) : (
                         <Text
                           style={[
@@ -437,8 +470,10 @@ export default function PropertyDetailScreen({ navigation, route }: ExploreScree
               </ScrollView>
               <Text style={[styles.calendarNote, { color: colors.secondary }]}>
                 {pricing?.available
-                  ? 'Prezzi per notte impostati dall\'host. Le date chiuse non sono prenotabili; la disponibilità finale è confermata nella richiesta.'
-                  : 'Calendario dell\'host non disponibile al momento: è indicato il prezzo base. La disponibilità è confermata nella richiesta.'}
+                  ? isOwner
+                    ? 'Prezzi per notte del tuo calendario. Le date chiuse e quelle riservate a KOL&BED non sono prenotabili dagli ospiti.'
+                    : 'Prezzi per notte impostati dall\'host. Le date chiuse non sono prenotabili; la disponibilità finale la conferma l\'host quando accetta la richiesta.'
+                  : 'Calendario dell\'host non disponibile al momento: è indicato il prezzo base. La disponibilità la conferma l\'host quando accetta la richiesta.'}
               </Text>
             </>
           )}
@@ -594,6 +629,8 @@ export default function PropertyDetailScreen({ navigation, route }: ExploreScree
           </TouchableOpacity>
         </View>
       </Modal>
+
+      <ReportSheet visible={!!reportTarget} target={reportTarget} onClose={() => setReportTarget(null)} />
     </SafeAreaView>
   );
 }
@@ -621,6 +658,11 @@ const styles = StyleSheet.create({
     flex: 1,
     marginHorizontal: 12,
     textAlign: 'center',
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: theme.spacing.md,
   },
   stateTitle: {
     ...theme.typography.title3,

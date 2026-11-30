@@ -6,10 +6,11 @@
  *   → { properties: righe `properties` attive, todayPrices: { [propertyId]: € di oggi } }
  *   (app/api/properties/explore/route.ts del sito).
  * - Scheda: select su `properties` (RLS: strutture attive oppure proprie) con normalizeProperty.
- * - Prezzi/disponibilità per data: GET /api/properties/daily-pricing?propertyId=&from=&to=
- *   → { items: [{ date, status: 'available' | 'closed', price_cents }] } (pubblica).
- *   Se la route non risponde (503 not_enabled, 404 non ancora pubblicata, rete) si usa il
- *   prezzo base: la scheda non si rompe mai.
+ * - Prezzi/disponibilità per data: helper unico PropertiesService.getDailyPricing
+ *   (GET /api/properties/daily-pricing con ripiego sulla tabella pubblica property_daily_pricing).
+ *   Stati: 'available' | 'closed' | 'kolbed'; per gli ospiti 'closed' e 'kolbed' sono entrambi
+ *   non prenotabili (isClosedForGuests). Se nessuna delle due fonti risponde si usa il prezzo
+ *   base: la scheda non si rompe mai.
  *
  * Foto: come la pagina struttura del sito, quelle non ancora approvate dall'admin
  * (media_approval_status 'pending' / 'rejected') si mostrano solo al proprietario.
@@ -17,9 +18,15 @@
  */
 
 import { supabase } from './supabase';
-import { apiGet, isApiError } from './api';
+import { apiGet } from './api';
 import { config } from '../constants/config';
-import { normalizeProperty, propertyDisplayName, type ProductionProperty } from './properties.service';
+import {
+  PropertiesService,
+  normalizeProperty,
+  propertyDisplayName,
+  type ProductionProperty,
+  type PropertyDailyPricingStatus,
+} from './properties.service';
 
 // ── Utilità ────────────────────────────────────────────────────────────────
 
@@ -61,6 +68,15 @@ export function resolveMediaUrl(url: string | null | undefined): string {
   return url;
 }
 
+/**
+ * true se la data NON è prenotabile da un ospite: chiusa dall'host ('closed') oppure riservata
+ * al programma KOL&BED ('kolbed', come l'export iCal del sito che le segna "Non disponibile").
+ */
+export function isClosedForGuests(status: string | null | undefined): boolean {
+  const s = String(status ?? '').trim().toLowerCase();
+  return s === 'closed' || s === 'kolbed';
+}
+
 /** Le foto della struttura sono visibili a chi guarda? (approvate, senza stato, oppure proprietario) */
 export function canSeePropertyMedia(
   row: { media_approval_status?: string | null; owner_id?: string | null },
@@ -71,7 +87,12 @@ export function canSeePropertyMedia(
   return !!viewerId && !!row.owner_id && row.owner_id === viewerId;
 }
 
-function visibleImages(
+/**
+ * Foto della struttura da mostrare a chi guarda: [] se non ancora approvate (e non è il
+ * proprietario), altrimenti gli URL validi passati da resolveMediaUrl.
+ * Usata da Esplora, scheda struttura e prenotazioni.
+ */
+export function visiblePropertyImages(
   row: { images?: unknown; media_approval_status?: string | null; owner_id?: string | null },
   viewerId?: string | null
 ): string[] {
@@ -176,7 +197,8 @@ export type PropertyDetail = ProductionProperty & {
 
 export interface DailyPricingDay {
   date: string;
-  status: 'available' | 'closed';
+  /** 'closed' e 'kolbed' non sono prenotabili dagli ospiti (isClosedForGuests) */
+  status: PropertyDailyPricingStatus;
   /** Prezzo override in centesimi (null = prezzo base) */
   priceCents: number | null;
 }
@@ -184,17 +206,13 @@ export interface DailyPricingDay {
 export interface DailyPricingResult {
   /** Righe per data (solo le date con un'impostazione dell'host) */
   byDate: Record<string, DailyPricingDay>;
-  /** false se la route non è disponibile (503/404/rete): si usa solo il prezzo base */
+  /** false se né l'API né la tabella rispondono: si usa solo il prezzo base */
   available: boolean;
 }
 
 interface ExploreApiResponse {
   properties?: Record<string, unknown>[];
   todayPrices?: Record<string, number>;
-}
-
-interface DailyPricingApiResponse {
-  items?: Array<{ date?: unknown; status?: unknown; price_cents?: unknown }>;
 }
 
 // ── Servizio ───────────────────────────────────────────────────────────────
@@ -228,7 +246,7 @@ export class ExploreService {
           longitude: validCoords ? lng : null,
           pricePerNight: toNumberOrNull(r.price_per_night) ?? 0,
           todayPrice: today !== null && today > 0 ? today : null,
-          images: visibleImages(row, viewerId),
+          images: visiblePropertyImages(row, viewerId),
           maxGuests: toNumberOrNull(r.max_guests),
           rating: toNumberOrNull(r.rating),
           reviewCount: toNumberOrNull(r.review_count) ?? 0,
@@ -253,7 +271,7 @@ export class ExploreService {
     if (!data) return null;
     const row = data as Record<string, unknown>;
     const normalized = normalizeProperty(row);
-    const images = visibleImages(row as { images?: unknown; media_approval_status?: string | null; owner_id?: string | null }, viewerId);
+    const images = visiblePropertyImages(row as { images?: unknown; media_approval_status?: string | null; owner_id?: string | null }, viewerId);
     const rawImages = Array.isArray(row.images) ? (row.images as unknown[]).filter(Boolean) : [];
 
     const rooms = Array.isArray(normalized.rooms) ? normalized.rooms : [];
@@ -272,8 +290,9 @@ export class ExploreService {
   }
 
   /**
-   * Prezzi e chiusure per data (GET /api/properties/daily-pricing). Non lancia mai:
-   * se la route non è disponibile restituisce { available: false } e si usa il prezzo base.
+   * Prezzi e chiusure per data, in mappa per data (PropertiesService.getDailyPricing: API del sito
+   * con ripiego sulla tabella pubblica). Non lancia mai, tranne AbortError se `signal` viene
+   * annullato: se nessuna fonte risponde restituisce { available: false } e si usa il prezzo base.
    */
   static async getDailyPricing(
     propertyId: string,
@@ -282,29 +301,15 @@ export class ExploreService {
     signal?: AbortSignal
   ): Promise<DailyPricingResult> {
     try {
-      const res = await apiGet<DailyPricingApiResponse>(
-        '/api/properties/daily-pricing',
-        { propertyId, from, to },
-        { auth: false, signal }
-      );
+      const days = await PropertiesService.getDailyPricing(propertyId, from, to, { signal });
       const byDate: Record<string, DailyPricingDay> = {};
-      for (const item of Array.isArray(res?.items) ? res.items : []) {
-        if (typeof item?.date !== 'string') continue;
-        const date = item.date.slice(0, 10);
-        const cents = toNumberOrNull(item.price_cents);
-        byDate[date] = {
-          date,
-          status: item.status === 'closed' ? 'closed' : 'available',
-          // Come computeStayTotal del sito: override solo se > 0
-          priceCents: cents !== null && cents > 0 ? Math.round(cents) : null,
-        };
+      for (const d of days) {
+        byDate[d.date] = { date: d.date, status: d.status, priceCents: d.price_cents };
       }
       return { byDate, available: true };
     } catch (err) {
       if (signal?.aborted) throw err;
-      if (isApiError(err) && err.status !== 0 && err.status !== 503 && err.status !== 404) {
-        console.warn('[ExploreService] daily-pricing:', err.status, err.message);
-      }
+      console.warn('[ExploreService] calendario prezzi non disponibile:', (err as Error)?.message);
       return { byDate: {}, available: false };
     }
   }

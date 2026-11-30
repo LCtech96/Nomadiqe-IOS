@@ -9,10 +9,12 @@
  *
  * Fase 2 (App Store):
  *  - 5.1.1(v) "Elimina account": conferma in due passaggi nell'app (conseguenze → digita
- *    ELIMINA), RPC delete_user_account (services/account.service.ts) e uscita. Con un
+ *    ELIMINA), poi AccountService.deleteMyAccount (services/account.service.ts): cancella il
+ *    token push di questa installazione dal server, RPC delete_user_account e uscita. Con un
  *    abbonamento attivo o Stripe Connect collegato l'eliminazione si blocca con un
  *    messaggio e il link al sito / all'assistenza.
- *  - 1.2 "Utenti bloccati" (BlockedUsers) e link a Termini, Privacy e Regole della community.
+ *  - 1.2 "Utenti bloccati" (BlockedUsers) e link a Termini, Privacy e Regole della community
+ *    (stessi indirizzi della schermata di accettazione, LEGAL_URLS di account.service).
  *  - 3.1.1 nessun acquisto né link all'acquisto di piani a pagamento (Account Pro):
  *    qui l'abbonamento compare solo come motivo di blocco dell'eliminazione.
  */
@@ -43,6 +45,7 @@ import { config } from '../../constants/config';
 import {
   ACCOUNT_DELETE_CONFIRM_WORD,
   AccountService,
+  LEGAL_URLS,
   getAccountDeletionBlockers,
   type AccountDeletionBlocker,
 } from '../../services/account.service';
@@ -52,15 +55,6 @@ import type { ProfileScreenProps } from '../../types/navigation';
 const SUPPORT_EMAIL = 'support@nomadiqe.com';
 /** Pagina pubblica del sito con le domande frequenti. */
 const SUPPORT_FAQ_URL = `${config.website.baseUrl}/faq`;
-
-/** Pagine legali del sito (app/legal/* di Nomadiqe-nuovo). */
-const LEGAL_URLS = {
-  terms: `${config.website.baseUrl}/legal/terms`,
-  privacy: `${config.website.baseUrl}/legal/privacy`,
-  /** "Codice di Condotta Utenti": regole della community, tolleranza zero (sezione 15) */
-  communityRules: `${config.website.baseUrl}/legal/user-conduct`,
-  all: `${config.website.baseUrl}/legal`,
-} as const;
 
 /** Testi dell'assistenza (it/en: le chiavi i18n non coprono ancora questi casi) */
 const SUPPORT_TEXTS = {
@@ -253,7 +247,8 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
     setDeleting(true);
     setDeleteError(null);
     try {
-      // RPC + uscita (signOut locale): RootNavigator torna alla schermata di accesso
+      // Token push cancellato dal server, RPC e uscita (signOut locale):
+      // RootNavigator torna alla schermata di accesso
       await AccountService.deleteMyAccount();
     } catch {
       setDeleting(false);

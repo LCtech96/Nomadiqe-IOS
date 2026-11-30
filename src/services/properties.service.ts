@@ -585,16 +585,25 @@ export class PropertiesService {
 
   /**
    * Prezzi e stato per data del calendario host (from/to inclusi, YYYY-MM-DD).
+   * Helper UNICO dell'app per il calendario prezzi (scheda struttura, prenotazione, calendario host).
    * GET /api/properties/daily-pricing (pubblica); se la route non è disponibile (non ancora
    * pubblicata, 503, rete) si legge la tabella pubblica property_daily_pricing.
-   * Lancia solo se falliscono entrambe.
+   * Lo stato 'kolbed' resta tale: per gli ospiti vale come chiuso (vedi isClosedForGuests in
+   * explore.service), l'host lo vede come data riservata KOL&BED.
+   * Lancia solo se falliscono entrambe (o se `options.signal` viene annullato: AbortError).
    */
-  static async getDailyPricing(propertyId: string, from: string, to: string): Promise<PropertyDailyPricingDay[]> {
+  static async getDailyPricing(
+    propertyId: string,
+    from: string,
+    to: string,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<PropertyDailyPricingDay[]> {
+    const { signal } = options;
     try {
       const res = await apiGet<{ items?: unknown }>(
         '/api/properties/daily-pricing',
         { propertyId, from, to },
-        { auth: false }
+        { auth: false, signal }
       );
       if (Array.isArray(res?.items)) {
         return (res.items as Array<Record<string, unknown>>)
@@ -603,19 +612,23 @@ export class PropertiesService {
           .sort((a, b) => a.date.localeCompare(b.date));
       }
     } catch (err) {
+      // Annullata dal chiamante (schermata smontata): nessun ripiego sulla tabella
+      if (signal?.aborted) throw err;
       if (isApiError(err) && err.status !== 0 && err.status !== 404 && err.status !== 503) {
         console.warn('[properties] daily-pricing API:', err.status, err.message);
       }
     }
 
     // Solo lettura (SELECT pubblica): le scritture passano SEMPRE dall'API
-    const { data, error } = await supabase
+    let query = supabase
       .from('property_daily_pricing')
       .select('date, status, price_cents')
       .eq('property_id', propertyId)
       .gte('date', from)
       .lte('date', to)
       .order('date');
+    if (signal) query = query.abortSignal(signal);
+    const { data, error } = await query;
     if (error) throw error;
     return ((data || []) as Array<Record<string, unknown>>)
       .map((row) => normalizeDailyPricingRow(row))

@@ -265,7 +265,7 @@ export default function NotificationsScreen({
         data={list}
         keyExtractor={(item) => item.id}
         contentContainerStyle={styles.list}
-        ListHeaderComponent={user?.id ? <PushToggleCard userId={user.id} isDark={isDark} /> : null}
+        ListHeaderComponent={user?.id ? <PushToggleCard userId={user.id} isDark={isDark} /> : undefined}
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.colors.primary.blue} />
         }
