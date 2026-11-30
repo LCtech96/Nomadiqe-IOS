@@ -73,6 +73,12 @@
     },
     "cli": {
       "appVersionSource": "local"
+    },
+    "runtimeVersion": {
+      "policy": "sdkVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/f8760479-d3b7-4660-a96d-b5a081ba294d"
     }
   }
 }
