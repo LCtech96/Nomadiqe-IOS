@@ -201,7 +201,7 @@ export function RootNavigator() {
 
   useEffect(() => {
     Linking.getInitialURL().then((url) => {
-      const id = parsePropertyIdFromUrl(url);
+      const id = parsePropertyIdFromUrl(url ?? null);
       if (id) setInitialGuestPropertyId(id);
     });
   }, []);

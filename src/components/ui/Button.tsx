@@ -18,6 +18,9 @@ import { cva, type VariantProps } from 'class-variance-authority';
 import { theme } from '../../theme';
 import { useTheme } from '../../contexts/ThemeContext';
 
+/** Da RN 0.88 gli stili sono readonly: qui li componiamo passo passo. */
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
 const buttonVariants = cva('', {
   variants: {
     variant: {
@@ -72,7 +75,7 @@ export function Button({
   };
 
   const getButtonStyle = (): ViewStyle => {
-    const baseStyle: ViewStyle = {
+    const baseStyle: Mutable<ViewStyle> = {
       borderRadius: theme.borderRadius.button,
       alignItems: 'center',
       justifyContent: 'center',
@@ -133,7 +136,7 @@ export function Button({
   };
 
   const getTextStyle = (): TextStyle => {
-    const baseStyle: TextStyle = {
+    const baseStyle: Mutable<TextStyle> = {
       ...theme.typography.headline,
       fontWeight: '600',
     };

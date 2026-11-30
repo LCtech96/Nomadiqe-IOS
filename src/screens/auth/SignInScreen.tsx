@@ -164,7 +164,7 @@ export default function SignInScreen({ navigation }: AuthScreenProps<'SignIn'>) 
             </TouchableOpacity>
 
             <Button
-              onPress={handleSubmit(onSubmit)}
+              onPress={() => { void handleSubmit(onSubmit)(); }}
               loading={loading}
               disabled={loading}
               size="lg"

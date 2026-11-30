@@ -8,6 +8,9 @@ import { View, ViewProps, StyleSheet, ViewStyle } from 'react-native';
 import { theme } from '../../theme';
 import { useTheme } from '../../contexts/ThemeContext';
 
+/** Da RN 0.88 gli stili sono readonly: qui li componiamo passo passo. */
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
 interface CardProps extends ViewProps {
   children: React.ReactNode;
   padding?: boolean;
@@ -27,7 +30,7 @@ export function Card({
   const hasPadding = Boolean(padding);
   const hasElevated = Boolean(elevated);
 
-  const cardStyle: ViewStyle = {
+  const cardStyle: Mutable<ViewStyle> = {
     backgroundColor: isDark
       ? theme.colors.dark.card
       : theme.colors.light.card,

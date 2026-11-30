@@ -243,7 +243,7 @@ export default function ProfileCompletionScreen({ navigation, route }: Onboardin
             )}
           />
           <Button
-            onPress={handleSubmit(onSubmit)}
+            onPress={() => { void handleSubmit(onSubmit)(); }}
             loading={loading}
             disabled={loading}
             size="lg"
