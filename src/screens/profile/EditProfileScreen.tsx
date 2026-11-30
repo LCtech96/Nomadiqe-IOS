@@ -224,7 +224,7 @@ export default function EditProfileScreen({
         />
 
         <Button
-          onPress={handleSubmit(onSubmit)}
+          onPress={() => { void handleSubmit(onSubmit)(); }}
           loading={saving}
           disabled={saving}
           size="lg"

@@ -8,6 +8,9 @@ import { View, Text, StyleSheet, ViewStyle, TextStyle } from 'react-native';
 import { theme } from '../../theme';
 import { useTheme } from '../../contexts/ThemeContext';
 
+/** Da RN 0.88 gli stili sono readonly: qui li componiamo passo passo. */
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
 type BadgeVariant = 'default' | 'primary' | 'success' | 'warning' | 'error' | 'outline';
 
 interface BadgeProps {
@@ -20,7 +23,7 @@ export function Badge({ children, variant = 'default', style }: BadgeProps) {
   const { isDark } = useTheme();
 
   const getBadgeStyle = (): ViewStyle => {
-    const baseStyle: ViewStyle = {
+    const baseStyle: Mutable<ViewStyle> = {
       borderRadius: theme.borderRadius.full,
       paddingHorizontal: theme.spacing.sm,
       paddingVertical: theme.spacing.xs,
@@ -57,7 +60,7 @@ export function Badge({ children, variant = 'default', style }: BadgeProps) {
   };
 
   const getTextStyle = (): TextStyle => {
-    const baseStyle: TextStyle = {
+    const baseStyle: Mutable<TextStyle> = {
       ...theme.typography.caption1,
       fontWeight: '600',
     };

@@ -19,7 +19,10 @@
         "UIBackgroundModes": [
           "remote-notification"
         ],
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSLocationWhenInUseUsageDescription": "Nomadiqe mostra le strutture sulla mappa. La tua posizione viene usata solo se lo consenti.",
+        "NSCameraUsageDescription": "Nomadiqe usa la fotocamera solo se scegli di scattare una foto da caricare.",
+        "NSPhotoLibraryUsageDescription": "Nomadiqe accede alle foto solo per caricare le immagini che scegli."
       }
     },
     "android": {
@@ -60,7 +63,8 @@
       "expo-localization",
       "expo-image",
       "expo-status-bar",
-      "expo-font"
+      "expo-font",
+      "expo-web-browser"
     ],
     "scheme": "nomadiqe",
     "extra": {
@@ -70,6 +74,12 @@
     },
     "cli": {
       "appVersionSource": "local"
+    },
+    "runtimeVersion": {
+      "policy": "sdkVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/f8760479-d3b7-4660-a96d-b5a081ba294d"
     }
   }
 }
