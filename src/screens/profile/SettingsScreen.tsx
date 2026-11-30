@@ -1,9 +1,13 @@
 /**
  * Settings Screen
- * Menu impostazioni: tema, Invita host / Invita creator (in base al ruolo)
+ * Menu impostazioni: assistenza (email + FAQ sul sito), tema.
+ *
+ * Fase 1 (backend di produzione): tolti i ticket di assistenza in-app (support_tickets*)
+ * e "Invita host / Invita creator" (invitations): tabelle che in produzione non esistono.
+ * L'assistenza è un contatto testuale aperto con Linking (mail / browser).
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React from 'react';
 import {
   View,
   Text,
@@ -11,35 +15,47 @@ import {
   ScrollView,
   TouchableOpacity,
   Alert,
-  ActivityIndicator,
+  Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import * as Clipboard from 'expo-clipboard';
-import { useFocusEffect } from '@react-navigation/native';
 
-import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { createInvite } from '../../services/invitations.service';
-import { SupportService } from '../../services/support.service';
+import { config } from '../../constants/config';
 import type { ProfileScreenProps } from '../../types/navigation';
-import type { InviteRole } from '../../services/invitations.service';
+
+/** Indirizzo di assistenza pubblicato sul sito (pagine legali di www.nomadiqe.com). */
+const SUPPORT_EMAIL = 'support@nomadiqe.com';
+/** Pagina pubblica del sito con le domande frequenti. */
+const SUPPORT_FAQ_URL = `${config.website.baseUrl}/faq`;
+
+/** Testi dell'assistenza (it/en: le chiavi i18n non coprono ancora questi casi) */
+const SUPPORT_TEXTS = {
+  it: {
+    hint: "Per problemi con account, prenotazioni o app scrivici: ti rispondiamo via email.",
+    emailLabel: 'Email',
+    faqLabel: 'Domande frequenti',
+    openError: 'Impossibile aprire il link. Scrivici a',
+  },
+  en: {
+    hint: 'For account, booking or app issues write to us: we will reply by email.',
+    emailLabel: 'Email',
+    faqLabel: 'FAQ',
+    openError: 'Unable to open the link. Write to us at',
+  },
+} as const;
+
+/** URL leggibile per il testo del link (senza protocollo). */
+function displayUrl(url: string): string {
+  return url.replace(/^https?:\/\//, '');
+}
 
 export default function SettingsScreen({ navigation }: ProfileScreenProps<'Settings'>) {
-  const { profile } = useAuth();
   const { isDark, setTheme } = useTheme();
-  const { t } = useI18n();
-  const [loadingInvite, setLoadingInvite] = useState<InviteRole | null>(null);
-  const [supportUnread, setSupportUnread] = useState(0);
-
-  useFocusEffect(
-    useCallback(() => {
-      if (!profile?.id) return;
-      SupportService.getUnreadSupportCount(profile.id).then(setSupportUnread);
-    }, [profile?.id])
-  );
+  const { t, locale } = useI18n();
+  const supportTexts = locale === 'it' ? SUPPORT_TEXTS.it : SUPPORT_TEXTS.en;
 
   const backgroundColor = isDark
     ? theme.colors.dark.background
@@ -49,21 +65,10 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
     ? theme.colors.dark.secondaryLabel
     : theme.colors.light.secondaryLabel;
 
-  const handleInvite = async (role: InviteRole) => {
-    if (!profile?.id) return;
-    try {
-      setLoadingInvite(role);
-      const link = await createInvite(profile.id, role);
-      await Clipboard.setStringAsync(link);
-      Alert.alert(
-        t('settings.linkCopied'),
-        t('settings.linkCopiedMessage')
-      );
-    } catch (e: any) {
-      Alert.alert(t('common.error'), e?.message || t('settings.errorGenerateLink'));
-    } finally {
-      setLoadingInvite(null);
-    }
+  const openSupportLink = (url: string) => {
+    Linking.openURL(url).catch(() => {
+      Alert.alert(t('common.error'), `${supportTexts.openError} ${SUPPORT_EMAIL}`);
+    });
   };
 
   return (
@@ -77,10 +82,8 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
       </View>
 
       <ScrollView style={styles.scroll} contentContainerStyle={styles.content}>
-        <TouchableOpacity
-          style={styles.row}
-          onPress={() => navigation.navigate('SupportConversation', {})}
-        >
+        {/* Assistenza: contatto testuale (email + FAQ del sito) al posto dei ticket in-app */}
+        <View style={styles.supportBlock}>
           <View style={styles.rowLeft}>
             <Ionicons
               name="help-circle-outline"
@@ -90,14 +93,29 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
             <Text style={[styles.rowText, { color: textColor }]}>
               {t('settings.requestSupport')}
             </Text>
-            {supportUnread > 0 && (
-              <View style={styles.badge}>
-                <Text style={styles.badgeText}>{supportUnread > 99 ? '99+' : supportUnread}</Text>
-              </View>
-            )}
           </View>
-          <Ionicons name="chevron-forward" size={20} color={secondaryColor} />
-        </TouchableOpacity>
+          <Text style={[styles.supportHint, { color: secondaryColor }]}>{supportTexts.hint}</Text>
+          <Text style={[styles.supportLine, { color: secondaryColor }]}>
+            {supportTexts.emailLabel}:{' '}
+            <Text
+              style={styles.supportLink}
+              onPress={() => openSupportLink(`mailto:${SUPPORT_EMAIL}`)}
+              accessibilityRole="link"
+            >
+              {SUPPORT_EMAIL}
+            </Text>
+          </Text>
+          <Text style={[styles.supportLine, { color: secondaryColor }]}>
+            {supportTexts.faqLabel}:{' '}
+            <Text
+              style={styles.supportLink}
+              onPress={() => openSupportLink(SUPPORT_FAQ_URL)}
+              accessibilityRole="link"
+            >
+              {displayUrl(SUPPORT_FAQ_URL)}
+            </Text>
+          </Text>
+        </View>
 
         <TouchableOpacity
           style={styles.row}
@@ -113,46 +131,6 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
           </Text>
           <Ionicons name="chevron-forward" size={20} color={secondaryColor} />
         </TouchableOpacity>
-
-        {profile?.role === 'host' && (
-          <TouchableOpacity
-            style={styles.row}
-            onPress={() => handleInvite('host')}
-            disabled={loadingInvite !== null}
-          >
-            <Ionicons
-              name="person-add-outline"
-              size={24}
-              color={theme.colors.primary.blue}
-            />
-            <Text style={[styles.rowText, { color: textColor }]}>{t('settings.inviteHost')}</Text>
-            {loadingInvite === 'host' ? (
-              <ActivityIndicator size="small" color={theme.colors.primary.blue} />
-            ) : (
-              <Ionicons name="copy-outline" size={20} color={secondaryColor} />
-            )}
-          </TouchableOpacity>
-        )}
-
-        {profile?.role === 'creator' && (
-          <TouchableOpacity
-            style={styles.row}
-            onPress={() => handleInvite('creator')}
-            disabled={loadingInvite !== null}
-          >
-            <Ionicons
-              name="person-add-outline"
-              size={24}
-              color={theme.colors.primary.blue}
-            />
-            <Text style={[styles.rowText, { color: textColor }]}>{t('settings.inviteCreator')}</Text>
-            {loadingInvite === 'creator' ? (
-              <ActivityIndicator size="small" color={theme.colors.primary.blue} />
-            ) : (
-              <Ionicons name="copy-outline" size={20} color={secondaryColor} />
-            )}
-          </TouchableOpacity>
-        )}
       </ScrollView>
     </SafeAreaView>
   );
@@ -179,14 +157,11 @@ const styles = StyleSheet.create({
   },
   rowLeft: { flexDirection: 'row', alignItems: 'center', flex: 1, gap: theme.spacing.md },
   rowText: { ...theme.typography.body, flex: 1, fontWeight: '500' },
-  badge: {
-    minWidth: 20,
-    height: 20,
-    borderRadius: 10,
-    backgroundColor: theme.colors.error,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 6,
+  supportBlock: {
+    paddingVertical: theme.spacing.lg,
+    gap: theme.spacing.sm,
   },
-  badgeText: { color: '#fff', fontSize: 12, fontWeight: '700' },
+  supportHint: { ...theme.typography.footnote },
+  supportLine: { ...theme.typography.subheadline },
+  supportLink: { color: theme.colors.primary.blue, fontWeight: '600' },
 });

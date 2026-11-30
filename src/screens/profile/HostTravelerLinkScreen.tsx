@@ -1,5 +1,8 @@
 /**
  * Host: genera link per viaggiatori (struttura, date, ospiti, note)
+ *
+ * DISATTIVATA in Fase 1 (non registrata in ProfileStack, sorgente conservato per il porting):
+ * traveler_booking_links non esiste in produzione.
  */
 
 import React, { useEffect, useState } from 'react';
@@ -26,9 +29,9 @@ import { theme } from '../../theme';
 import { PropertiesService } from '../../services/properties.service';
 import { createTravelerBookingLink } from '../../services/travelerLink.service';
 import type { Property } from '../../types/property';
-import type { ProfileScreenProps } from '../../types/navigation';
+import type { DisabledProfileScreenProps } from '../../types/navigation';
 
-export default function HostTravelerLinkScreen({ navigation }: ProfileScreenProps<'HostTravelerLink'>) {
+export default function HostTravelerLinkScreen({ navigation }: DisabledProfileScreenProps<'HostTravelerLink'>) {
   const { isDark } = useTheme();
   const { user, profile } = useAuth();
   const { t } = useI18n();

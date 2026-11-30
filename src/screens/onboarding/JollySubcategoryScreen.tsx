@@ -1,20 +1,22 @@
 /**
  * Jolly Subcategory Screen
  * Sottocategoria per ruolo Jolly: cleaner, property manager, assistenza, autista, fornitore
+ *
+ * FUORI DAL FLUSSO: in produzione non esiste la colonna jolly_subcategory (sul sito i servizi del
+ * jolly si creano con /api/jolly/create-service). La schermata resta registrata ma non salva nulla:
+ * il ruolo lo imposta RoleSelection con /api/onboarding/set-role.
  */
 
 import React, { useState } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, Alert } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 
 import { Button, Card } from '../../components/ui';
-import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { AuthService } from '../../services/auth.service';
 import type { OnboardingScreenProps } from '../../types/navigation';
 
 export type JollySubcategory =
@@ -41,28 +43,16 @@ const JOLLY_SUBCATEGORIES: { value: JollySubcategory; labelKey: string; icon: ke
 ];
 
 export default function JollySubcategoryScreen({ navigation }: OnboardingScreenProps<'JollySubcategory'>) {
-  const { user, refreshProfile } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();
   const [selected, setSelected] = useState<JollySubcategory | null>(null);
-  const [loading, setLoading] = useState(false);
+  const loading = false;
 
-  const handleContinue = async () => {
-    if (!selected || !user) return;
-    try {
-      setLoading(true);
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-      await AuthService.updateProfile(user.id, {
-        role: 'jolly',
-        jolly_subcategory: selected,
-      });
-      await refreshProfile();
-      navigation.navigate('ProfileCompletion', { role: 'jolly' });
-    } catch (e: any) {
-      Alert.alert(t('common.error'), e?.message || t('onboarding.saveError'));
-    } finally {
-      setLoading(false);
-    }
+  const handleContinue = () => {
+    if (!selected) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    // Solo UI: nessuna colonna in produzione per la sottocategoria
+    navigation.navigate('ProfileCompletion', { role: 'jolly' });
   };
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;

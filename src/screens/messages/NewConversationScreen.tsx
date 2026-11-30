@@ -1,6 +1,9 @@
 /**
  * New Conversation Screen
  * Scegli un utente per avviare una conversazione
+ *
+ * Fase 1: profili letti con le sole colonne pubbliche (ProfilesService → PROFILE_PUBLIC_COLUMNS);
+ * l'invio del primo messaggio avviene in ConversationScreen tramite /api/messages.
  */
 
 import React, { useState, useEffect } from 'react';

@@ -1,6 +1,11 @@
 /**
  * Main Tabs Navigation
  * Bottom tab bar con Home, Explore, Create, KOL&BED, Profile
+ *
+ * Gating (stesse regole del sito, vedi constants/permissions.ts → AuthContext.permissions):
+ *   home → HomeTab · explore → ExploreTab · createPost → Create (FAB +) · kolBed → KOLBEDTab.
+ * Profilo è sempre presente (è anche il tab di ripiego di getInitialMainTab), quindi ogni
+ * ruolo ha almeno un tab: es. traveler → Home, Explore, Profilo; jolly in attesa → solo Profilo.
  */
 
 import React from 'react';
@@ -10,6 +15,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { MainTabParamList } from '../types/navigation';
 import { theme } from '../theme';
 import { useTheme } from '../contexts/ThemeContext';
+import { useAuth } from '../contexts/AuthContext';
 import * as Haptics from 'expo-haptics';
 
 // Import stacks
@@ -27,6 +33,7 @@ const Tab = createBottomTabNavigator<MainTabParamList>();
 
 export function MainTabs() {
   const { isDark } = useTheme();
+  const { permissions } = useAuth();
 
   return (
     <Tab.Navigator
@@ -76,37 +83,46 @@ export function MainTabs() {
         },
       }}
     >
-      <Tab.Screen
-        name="HomeTab"
-        component={HomeStack}
-        options={{ tabBarLabel: 'Home' }}
-      />
-      <Tab.Screen
-        name="ExploreTab"
-        component={ExploreStack}
-        options={{ tabBarLabel: 'Explore' }}
-      />
-      <Tab.Screen
-        name="Create"
-        component={CreatePlaceholderScreen}
-        options={{
-          tabBarLabel: '',
-          tabBarIconStyle: { marginTop: -8 },
-        }}
-        listeners={({ navigation }) => ({
-          tabPress: (e) => {
-            e.preventDefault();
-            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-            (navigation.getParent() as { navigate: (name: string) => void } | undefined)
-              ?.navigate('CreatePost');
-          },
-        })}
-      />
-      <Tab.Screen
-        name="KOLBEDTab"
-        component={KOLBEDScreen}
-        options={{ tabBarLabel: 'KOL&BED' }}
-      />
+      {permissions.home && (
+        <Tab.Screen
+          name="HomeTab"
+          component={HomeStack}
+          options={{ tabBarLabel: 'Home' }}
+        />
+      )}
+      {permissions.explore && (
+        <Tab.Screen
+          name="ExploreTab"
+          component={ExploreStack}
+          options={{ tabBarLabel: 'Explore' }}
+        />
+      )}
+      {permissions.createPost && (
+        <Tab.Screen
+          name="Create"
+          component={CreatePlaceholderScreen}
+          options={{
+            tabBarLabel: '',
+            tabBarIconStyle: { marginTop: -8 },
+          }}
+          listeners={({ navigation }) => ({
+            tabPress: (e) => {
+              e.preventDefault();
+              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+              (navigation.getParent() as { navigate: (name: string) => void } | undefined)
+                ?.navigate('CreatePost');
+            },
+          })}
+        />
+      )}
+      {permissions.kolBed && (
+        <Tab.Screen
+          name="KOLBEDTab"
+          component={KOLBEDScreen}
+          options={{ tabBarLabel: 'KOL&BED' }}
+        />
+      )}
+      {/* Sempre presente: tab di ripiego per ogni ruolo */}
       <Tab.Screen
         name="ProfileTab"
         component={ProfileStack}

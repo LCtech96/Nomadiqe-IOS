@@ -1,9 +1,19 @@
 /**
  * New Property Onboarding Screen
- * Wizard 8 step per host: tipo struttura → info base → servizi → foto → impostazioni collaborazione → chi ospitare → prezzo → programma
+ * Wizard per aggiungere una struttura (host già registrato).
+ *
+ * Fase 1 (backend di produzione): passi attivi tipo struttura → info base (con indirizzo)
+ * → servizi → foto → prezzo. I dati restano in memoria (PropertyOnboardingContext) e la
+ * struttura viene creata UNA sola volta alla fine con POST /api/properties/create
+ * (PropertiesService.createProperty: solo ruolo host; il sito può richiedere l'accesso
+ * dashboard). Le foto vanno su Cloudinary tramite il sito (/api/upload/cloudinary) e con
+ * foto il server mette la struttura in approvazione admin.
+ * Fase 2: impostazioni collaborazione, chi ospitare, programma KOL&BED, supplemento weekend
+ * e posti letto non hanno colonne/campi in produzione: i passi 5, 6, 8 restano nel codice
+ * ma non sono raggiungibili (STEP_SEQUENCE).
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -19,24 +29,30 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 
-import { Button, Card } from '../../components/ui';
+import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { usePropertyOnboarding, PropertyOnboardingProvider } from '../../contexts/PropertyOnboardingContext';
 import { theme } from '../../theme';
 import { PropertiesService } from '../../services/properties.service';
+import { OnboardingService } from '../../services/onboarding.service';
 import {
   STRUCTURE_TYPES,
   AMENITIES_REQUESTED,
   AMENITIES_INTEREST,
   AMENITIES_SECURITY,
-  type StructureTypeKey,
+  amenitiesToDbValues,
+  structureTypeToApiPropertyType,
   type AmenityKey,
 } from '../../constants/propertyOnboarding';
 import type { ProfileScreenProps } from '../../types/navigation';
 
-const TOTAL_STEPS = 8;
+/**
+ * Passi raggiungibili, in ordine. Fase 2: 5 (modalità collaborazione), 6 (chi ospitare) e
+ * 8 (programma KOL&BED) non hanno campi in produzione e sono esclusi.
+ */
+const STEP_SEQUENCE = [1, 2, 3, 4, 7] as const;
 
 // Map structure type to icon name (Ionicons)
 const STRUCTURE_ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
@@ -79,37 +95,42 @@ function NewPropertyOnboardingScreenInner({
   const { user } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();
-  const { state, nextStep, prevStep, setStructureType, setPropertyTitle, setLocation, setBasicInfo, setWeekendSupplementPercent, toggleAmenity, setImages, setCoverIndex, setCollaborationMode, setWhoToHost, setBasePriceWeekday, setKolbedProgram, setPaidCollabBudget, setPropertyId, reset } = usePropertyOnboarding();
+  const { state, setStep, setStructureType, setPropertyTitle, setAddress, setLocation, setBasicInfo, toggleAmenity, setImages, setCoverIndex, setCollaborationMode, setWhoToHost, setBasePriceWeekday, setKolbedProgram, reset } = usePropertyOnboarding();
 
   const [loading, setLoading] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [paidMin, setPaidMin] = useState(state.paidCollabMin?.toString() ?? '');
   const [paidMax, setPaidMax] = useState(state.paidCollabMax?.toString() ?? '');
 
+  // Il sito salva il nome del paese ("Italia"), non il codice: default del contesto 'IT' → 'Italia'
+  useEffect(() => {
+    if (state.country === 'IT') setLocation(state.city, 'Italia');
+    // eseguito solo all'apertura del wizard
+  }, []);
+
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
   const secondary = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
   const cardBg = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)';
 
-  const handleStep1Next = async () => {
-    if (!state.structureType || !user?.id) return;
-    setLoading(true);
-    try {
-      const p = await PropertiesService.createProperty(user.id, 'La mia struttura', state.structureType);
-      setPropertyId(p.id);
-      nextStep();
-    } catch (e: any) {
-      Alert.alert(t('common.error'), e?.message ?? t('onboarding.saveError'));
-    } finally {
-      setLoading(false);
-    }
+  // Posizione del passo corrente nella sequenza attiva (passo fuori sequenza → primo)
+  const stepIndex = Math.max(0, (STEP_SEQUENCE as readonly number[]).indexOf(state.step));
+  const isLastStep = stepIndex === STEP_SEQUENCE.length - 1;
+
+  const goNext = () => {
+    const next = STEP_SEQUENCE[stepIndex + 1];
+    if (next) setStep(next);
+  };
+
+  const goBack = () => {
+    if (stepIndex === 0) navigation.goBack();
+    else setStep(STEP_SEQUENCE[stepIndex - 1]);
   };
 
   const maxPhotosStep4 = PropertiesService.maxPhotosPerProperty;
   const canAddPhotoStep4 = state.images.length < maxPhotosStep4;
 
   const handleStep4AddPhoto = async () => {
-    if (!state.propertyId || !user?.id) return;
     if (state.images.length >= maxPhotosStep4) return;
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (status !== 'granted') {
@@ -121,26 +142,32 @@ function NewPropertyOnboardingScreenInner({
       allowsMultipleSelection: true,
       allowsEditing: false,
       quality: 0.8,
-      base64: true,
     });
     if (result.canceled || !result.assets?.length) return;
     const slotsLeft = maxPhotosStep4 - state.images.length;
     const toUpload = result.assets.slice(0, slotsLeft);
     setUploadingPhoto(true);
     try {
+      // Upload su Cloudinary tramite il sito: gli URL vengono salvati alla creazione della struttura
       const newUrls: string[] = [];
+      let failed = 0;
+      let lastError = '';
       for (const asset of toUpload) {
-        const url = await PropertiesService.uploadPropertyImage(
-          state.propertyId!,
-          user.id,
-          asset.uri,
-          asset.base64 ?? null
-        );
-        newUrls.push(url);
+        try {
+          const url = await PropertiesService.uploadPropertyPhoto(asset.uri, {
+            width: asset.width,
+            height: asset.height,
+            mimeType: asset.mimeType,
+            fileName: asset.fileName,
+          });
+          newUrls.push(url);
+        } catch (e: unknown) {
+          failed += 1;
+          lastError = (e as Error)?.message ?? '';
+        }
       }
-      setImages([...state.images, ...newUrls]);
-    } catch (e: any) {
-      Alert.alert(t('common.error'), e?.message ?? t('common.photoError'));
+      if (newUrls.length > 0) setImages([...state.images, ...newUrls]);
+      if (failed > 0) Alert.alert(t('common.error'), lastError || t('common.photoError'));
     } finally {
       setUploadingPhoto(false);
     }
@@ -157,36 +184,54 @@ function NewPropertyOnboardingScreenInner({
     else if (state.coverIndex >= to && state.coverIndex < from) setCoverIndex(state.coverIndex + 1);
   };
 
+  /** Crea la struttura con POST /api/properties/create (una sola chiamata, alla fine del wizard). */
   const handleFinish = async () => {
-    if (!state.propertyId || !user?.id) return;
+    if (!user?.id || loading) return;
+    const name = state.propertyTitle.trim() || t('propertyOnboarding.myStructure');
+    const street = state.address.trim();
+    const city = state.city.trim();
+    const country = state.country.trim();
+    if (!street || !city || !country) {
+      Alert.alert(
+        t('common.error'),
+        t('propertyOnboarding.missingLocation', { defaultValue: 'Inserisci indirizzo, città e paese della struttura.' })
+      );
+      setStep(2);
+      return;
+    }
     setLoading(true);
     try {
-      const address = [state.city, state.country].filter(Boolean).join(', ') || 'Da compilare';
-      // Le foto sono in property_media (pending) e saranno visibili dopo approvazione admin
-      await PropertiesService.updateProperty(state.propertyId, {
-        title: state.propertyTitle?.trim() || 'La mia struttura',
-        address,
-        city: state.city?.trim() || 'Da compilare',
-        country: state.country?.trim() || 'IT',
+      // Coordinate per la mappa (best-effort, come l'onboarding host): indirizzo completo, poi città + paese
+      const coords =
+        (await OnboardingService.geocode([street, city, country].join(', '))) ??
+        (await OnboardingService.geocode(`${city}, ${country}`));
+
+      // Copertina come prima immagine
+      const images = [...state.images];
+      if (state.coverIndex > 0 && state.coverIndex < images.length) {
+        const [cover] = images.splice(state.coverIndex, 1);
+        images.unshift(cover);
+      }
+
+      const created = await PropertiesService.createProperty({
+        name,
+        property_type: structureTypeToApiPropertyType(state.structureType),
+        address: [street, city, country].join(', '),
+        city,
+        country,
+        latitude: coords?.latitude ?? null,
+        longitude: coords?.longitude ?? null,
+        price_per_night: state.basePriceWeekday,
+        max_guests: state.guests,
         bedrooms: state.bedrooms,
         bathrooms: state.bathrooms,
-        beds: state.beds,
-        max_guests: state.guests,
-        amenities: state.amenities,
-        base_price_per_night: state.basePriceWeekday,
-        weekend_supplement_percent: state.weekendSupplementPercent,
-        instant_book: state.collaborationMode === 'instant',
-        collaboration_booking_mode: state.collaborationMode,
-        first_guest_type: state.whoToHost,
-        kolbed_program: state.kolbedProgram,
-        paid_collab_min_budget: state.kolbedProgram === 'paid_collab' && paidMin ? parseFloat(paidMin) : null,
-        paid_collab_max_budget: state.kolbedProgram === 'paid_collab' && paidMax ? parseFloat(paidMax) : null,
-        status: 'draft',
+        amenities: amenitiesToDbValues(state.amenities),
+        images,
       });
       reset();
-      navigation.replace('HostStructure', { propertyId: state.propertyId });
-    } catch (e: any) {
-      Alert.alert(t('common.error'), e?.message ?? t('onboarding.saveError'));
+      navigation.replace('HostStructure', { propertyId: created.id });
+    } catch (e: unknown) {
+      Alert.alert(t('common.error'), (e as Error)?.message || t('onboarding.saveError'));
     } finally {
       setLoading(false);
     }
@@ -195,7 +240,13 @@ function NewPropertyOnboardingScreenInner({
   const canProceed = () => {
     switch (state.step) {
       case 1: return !!state.structureType;
-      case 2: return (state.propertyTitle?.trim()?.length ?? 0) >= 2 && (state.city?.trim()?.length ?? 0) >= 2;
+      case 2:
+        return (
+          (state.propertyTitle?.trim()?.length ?? 0) >= 2 &&
+          (state.address?.trim()?.length ?? 0) >= 2 &&
+          (state.city?.trim()?.length ?? 0) >= 2 &&
+          (state.country?.trim()?.length ?? 0) >= 2
+        );
       case 5: return !!state.collaborationMode;
       case 6: return !!state.whoToHost;
       case 7: return state.basePriceWeekday > 0;
@@ -245,6 +296,17 @@ function NewPropertyOnboardingScreenInner({
               onChangeText={setPropertyTitle}
               maxLength={80}
             />
+            <Text style={[styles.inputLabel, { color: textColor }]}>
+              {t('propertyOnboarding.step2Address', { defaultValue: 'Indirizzo (via e numero civico)' })}
+            </Text>
+            <TextInput
+              style={[styles.textInput, { backgroundColor: cardBg, color: textColor }]}
+              placeholder={t('propertyOnboarding.step2AddressPlaceholder', { defaultValue: 'Es. Via Roma 10' })}
+              placeholderTextColor={secondary}
+              value={state.address}
+              onChangeText={setAddress}
+              maxLength={200}
+            />
             <Text style={[styles.inputLabel, { color: textColor }]}>{t('propertyOnboarding.step2City')}</Text>
             <TextInput
               style={[styles.textInput, { backgroundColor: cardBg, color: textColor }]}
@@ -263,7 +325,7 @@ function NewPropertyOnboardingScreenInner({
             />
             <StepperRow label={t('propertyOnboarding.guests')} value={state.guests} onChange={(v) => setBasicInfo({ guests: v })} min={1} max={20} textColor={textColor} secondary={secondary} />
             <StepperRow label={t('propertyOnboarding.bedrooms')} value={state.bedrooms} onChange={(v) => setBasicInfo({ bedrooms: v })} min={0} max={20} textColor={textColor} secondary={secondary} />
-            <StepperRow label={t('propertyOnboarding.beds')} value={state.beds} onChange={(v) => setBasicInfo({ beds: v })} min={1} max={30} textColor={textColor} secondary={secondary} />
+            {/* Fase 2: posti letto (non accettati da /api/properties/create) */}
             <StepperRow label={t('propertyOnboarding.bathrooms')} value={state.bathrooms} onChange={(v) => setBasicInfo({ bathrooms: v })} min={1} max={20} textColor={textColor} secondary={secondary} />
           </View>
         );
@@ -385,7 +447,6 @@ function NewPropertyOnboardingScreenInner({
         );
 
       case 7:
-        const weekendOptions = [0, 10, 15, 20, 25, 30];
         return (
           <View style={styles.stepContent}>
             <Text style={[styles.stepTitle, { color: textColor }]}>{t('propertyOnboarding.step7Title')}</Text>
@@ -402,22 +463,7 @@ function NewPropertyOnboardingScreenInner({
               />
             </View>
             <Text style={[styles.guestPriceLine, { color: secondary }]}>{t('propertyOnboarding.step7GuestPrice')}: €{Math.round(state.basePriceWeekday * 1.14)}</Text>
-            <Text style={[styles.sectionLabel, { color: textColor }]}>{t('propertyOnboarding.step7WeekendSupplement')}</Text>
-            <View style={styles.weekendRow}>
-              {weekendOptions.map((pct) => (
-                <TouchableOpacity
-                  key={pct}
-                  style={[
-                    styles.weekendChip,
-                    { backgroundColor: state.weekendSupplementPercent === pct ? (isDark ? `${theme.colors.primary.blue}40` : `${theme.colors.primary.blue}20`) : cardBg },
-                    state.weekendSupplementPercent === pct && { borderColor: theme.colors.primary.blue, borderWidth: 2 },
-                  ]}
-                  onPress={() => setWeekendSupplementPercent(pct)}
-                >
-                  <Text style={[styles.weekendChipText, { color: state.weekendSupplementPercent === pct ? theme.colors.primary.blue : textColor }]}>{pct}%</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
+            {/* Fase 2: supplemento weekend (nessuna colonna in produzione) */}
             <Button variant="outline" onPress={() => {}} style={styles.showSimilarBtn}>{t('propertyOnboarding.step7ShowSimilar')}</Button>
             <Text style={[styles.link, { color: theme.colors.primary.blue }]}>{t('propertyOnboarding.step7LearnMorePrices')}</Text>
           </View>
@@ -459,10 +505,10 @@ function NewPropertyOnboardingScreenInner({
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: bg }]} edges={['top']}>
       <View style={styles.header}>
-        <TouchableOpacity onPress={() => state.step === 1 ? navigation.goBack() : prevStep()}>
+        <TouchableOpacity onPress={goBack}>
           <Ionicons name="arrow-back" size={24} color={textColor} />
         </TouchableOpacity>
-        <Text style={[styles.headerTitle, { color: secondary }]}>{state.step} / {TOTAL_STEPS}</Text>
+        <Text style={[styles.headerTitle, { color: secondary }]}>{stepIndex + 1} / {STEP_SEQUENCE.length}</Text>
         <View style={styles.headerRight} />
       </View>
       {state.step <= 4 ? (
@@ -475,9 +521,9 @@ function NewPropertyOnboardingScreenInner({
         </View>
       )}
       <View style={[styles.footer, { borderTopColor: isDark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.08)' }]}>
-        {state.step < TOTAL_STEPS ? (
+        {!isLastStep ? (
           <Button
-            onPress={state.step === 1 ? handleStep1Next : nextStep}
+            onPress={goNext}
             disabled={!canProceed() || loading}
             loading={loading}
             size="lg"
@@ -589,9 +635,6 @@ const styles = StyleSheet.create({
   inputLabel: { ...theme.typography.body, fontWeight: '600', marginTop: theme.spacing.md, marginBottom: 4 },
   textInput: { borderRadius: 10, paddingHorizontal: 14, paddingVertical: 12, ...theme.typography.body, marginBottom: theme.spacing.sm },
   sectionLabel: { ...theme.typography.headline, fontWeight: '600', marginTop: theme.spacing.xl, marginBottom: theme.spacing.sm },
-  weekendRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 16 },
-  weekendChip: { paddingVertical: 10, paddingHorizontal: 16, borderRadius: 10 },
-  weekendChipText: { ...theme.typography.subheadline, fontWeight: '600' },
   amenityGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   amenityChip: { paddingVertical: 12, paddingHorizontal: 16, borderRadius: 10 },
   amenityChipText: { ...theme.typography.subheadline },

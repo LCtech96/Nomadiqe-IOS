@@ -1,6 +1,10 @@
 /**
  * Property Onboarding Context
- * Stato del wizard per nuova struttura host (8 step)
+ * Stato del wizard per nuova struttura host (8 step).
+ * Usato anche dall'onboarding host (OnboardingStack): i dati restano in memoria e la struttura
+ * viene creata una sola volta con POST /api/properties/create (vedi HostBasePriceScreen).
+ * collaborationMode / whoToHost / kolbedProgram / paidCollab* non hanno colonne in produzione:
+ * per ora restano solo nello stato dell'app.
  */
 
 import React, { createContext, useContext, useState, useCallback } from 'react';
@@ -16,6 +20,8 @@ export interface PropertyOnboardingState {
   propertyId: string | null;
   structureType: StructureTypeKey | null;
   propertyTitle: string;
+  /** Via e numero civico (address è obbligatorio per /api/properties/create) */
+  address: string;
   city: string;
   country: string;
   guests: number;
@@ -39,6 +45,7 @@ const initialState: PropertyOnboardingState = {
   propertyId: null,
   structureType: null,
   propertyTitle: '',
+  address: '',
   city: '',
   country: 'IT',
   guests: 2,
@@ -65,6 +72,7 @@ type PropertyOnboardingContextType = {
   setStructureType: (type: StructureTypeKey | null) => void;
   setPropertyTitle: (title: string) => void;
   setLocation: (city: string, country: string) => void;
+  setAddress: (address: string) => void;
   setBasicInfo: (data: { guests?: number; bedrooms?: number; beds?: number; bathrooms?: number }) => void;
   setWeekendSupplementPercent: (percent: number) => void;
   toggleAmenity: (key: AmenityKey) => void;
@@ -106,6 +114,10 @@ export function PropertyOnboardingProvider({ children }: { children: React.React
 
   const setLocation = useCallback((city: string, country: string) => {
     setState((s) => ({ ...s, city, country }));
+  }, []);
+
+  const setAddress = useCallback((address: string) => {
+    setState((s) => ({ ...s, address }));
   }, []);
 
   const setWeekendSupplementPercent = useCallback((weekendSupplementPercent: number) => {
@@ -176,6 +188,7 @@ export function PropertyOnboardingProvider({ children }: { children: React.React
     setStructureType,
     setPropertyTitle,
     setLocation,
+    setAddress,
     setBasicInfo,
     setWeekendSupplementPercent,
     toggleAmenity,

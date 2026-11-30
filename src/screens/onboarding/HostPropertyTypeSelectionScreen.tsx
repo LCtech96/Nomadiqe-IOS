@@ -1,6 +1,8 @@
 /**
  * Host Property Type Selection Screen
- * Terza fase onboarding host: scelta del tipo di struttura da pubblicare (grid come in NewPropertyOnboarding step 1)
+ * Terza fase onboarding host: scelta del tipo di struttura da pubblicare (grid come in NewPropertyOnboarding step 1).
+ * Il tipo resta nel PropertyOnboardingContext: la struttura si crea alla fine (HostBasePriceScreen),
+ * con property_type convertito all'enum di produzione (structureTypeToApiPropertyType).
  */
 
 import React, { useState } from 'react';
@@ -13,19 +15,17 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { usePropertyOnboarding } from '../../contexts/PropertyOnboardingContext';
 import { theme } from '../../theme';
 import {
   STRUCTURE_TYPES,
   type StructureTypeKey,
 } from '../../constants/propertyOnboarding';
 import type { OnboardingScreenProps } from '../../types/navigation';
-
-const ONBOARDING_STRUCTURE_TYPE_KEY = '@nomadiqe/onboarding_selected_structure_type';
 
 const STRUCTURE_ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
   casa: 'home',
@@ -66,17 +66,16 @@ export default function HostPropertyTypeSelectionScreen({
 }: OnboardingScreenProps<'HostPropertyTypeSelection'>) {
   const { isDark } = useTheme();
   const { t } = useI18n();
-  const [selectedType, setSelectedType] = useState<StructureTypeKey | null>(null);
+  const { state, setStructureType } = usePropertyOnboarding();
+  const [selectedType, setSelectedType] = useState<StructureTypeKey | null>(state.structureType);
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
   const cardBg = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)';
 
-  const handleContinue = async () => {
+  const handleContinue = () => {
     if (!selectedType) return;
-    try {
-      await AsyncStorage.setItem(ONBOARDING_STRUCTURE_TYPE_KEY, selectedType);
-    } catch (_) {}
+    setStructureType(selectedType);
     navigation.navigate('HostPropertyBasicInfo');
   };
 

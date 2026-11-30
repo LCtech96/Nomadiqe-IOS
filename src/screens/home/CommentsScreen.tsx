@@ -1,6 +1,7 @@
 /**
  * Comments Screen
- * Lista commenti approvati + input per inviare nuovo commento (in attesa di approvazione admin)
+ * Lista commenti approvati (più quelli dell'utente in attesa) + input per inviare un nuovo
+ * commento (approved=false: visibile a tutti dopo l'approvazione admin, come sul sito).
  */
 
 import React, { useState, useEffect } from 'react';
@@ -24,7 +25,7 @@ import { Avatar } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
-import { PostsService } from '../../services/posts.service';
+import { PostsService, commentAuthorFromProfile } from '../../services/posts.service';
 import { formatRelativeTime } from '../../utils/formatters';
 import type { HomeScreenProps } from '../../types/navigation';
 import type { PostComment } from '../../types';
@@ -44,7 +45,7 @@ export default function CommentsScreen({
 
   const loadComments = async () => {
     try {
-      const data = await PostsService.getPostComments(postId);
+      const data = await PostsService.getPostComments(postId, user?.id ?? null);
       setComments(data);
     } catch (e) {
       console.error(e);
@@ -57,7 +58,7 @@ export default function CommentsScreen({
 
   useEffect(() => {
     loadComments();
-  }, [postId]);
+  }, [postId, user?.id]);
 
   const onRefresh = () => {
     setRefreshing(true);
@@ -70,12 +71,13 @@ export default function CommentsScreen({
     setSending(true);
     setInputText('');
     try {
-      await PostsService.createComment({
+      const created = await PostsService.createComment({
         post_id: postId,
         user_id: user.id,
         content: text,
       });
-      await loadComments();
+      // Mostrato subito all'autore come "in attesa di approvazione"
+      setComments((prev) => [...prev, { ...created, user: commentAuthorFromProfile(profile, user.id) }]);
       Alert.alert(
         'Commento inviato',
         'Il tuo commento è in attesa di approvazione da parte dell\'admin. Sarà visibile dopo la moderazione.'
@@ -137,19 +139,19 @@ export default function CommentsScreen({
           }
           renderItem={({ item }) => (
             <View style={styles.commentRow}>
-              <Avatar
-                uri={(item.user as { avatar_url?: string })?.avatar_url}
-                size={36}
-              />
+              <Avatar uri={item.user?.avatar_url} size={36} />
               <View style={styles.commentBody}>
                 <View style={styles.commentHeader}>
                   <Text style={[styles.commentAuthor, { color: textColor }]}>
-                    {(item.user as { full_name?: string })?.full_name || 'Utente'}
+                    {item.user?.full_name || item.user?.username || 'Utente'}
                   </Text>
                   <Text style={[styles.commentTime, { color: secondary }]}>
                     {formatRelativeTime(item.created_at)}
                   </Text>
                 </View>
+                {!item.approved && (
+                  <Text style={styles.commentPending}>In attesa di approvazione</Text>
+                )}
                 <Text style={[styles.commentContent, { color: textColor }]}>
                   {item.content}
                 </Text>
@@ -227,6 +229,7 @@ const styles = StyleSheet.create({
   commentHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 2 },
   commentAuthor: { ...theme.typography.headline, fontWeight: '600', marginRight: 8 },
   commentTime: { ...theme.typography.caption1 },
+  commentPending: { ...theme.typography.caption1, color: '#F5A623', fontWeight: '600', marginBottom: 2 },
   commentContent: { ...theme.typography.body },
   inputRow: {
     flexDirection: 'row',

@@ -15,7 +15,6 @@ import {
   Pressable,
   Dimensions,
   ScrollView,
-  Linking,
   ActivityIndicator,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -24,7 +23,7 @@ import { useI18n } from '../../contexts/I18nContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
 import { LANGUAGE_OPTIONS, type Language } from '../../constants/translations';
-import { JollyService, type JollyRestaurantInfo, type JollyRatingSummary } from '../../services/jolly.service';
+import { JollyService, type JollyRatingSummary } from '../../services/jolly.service';
 import type { UserProfile } from '../../types';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -66,7 +65,7 @@ export interface KolbedCreatorCardProps {
   onReject?: () => void;
   /** Callback per Richiedi collaborazione (swipe right); se presente mostra il pulsante */
   onAccept?: () => void;
-  /** Callback per "Vedi catalogo" (Jolly prodotti per la casa) */
+  /** Callback per "Vedi catalogo" (Jolly prodotti per la casa). In Fase 1 nessuno la passa: jolly_products non esiste in produzione. */
   onPressViewCatalog?: (jollyId: string) => void;
 }
 
@@ -78,11 +77,9 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
   const { isDark } = useTheme();
   const { t } = useI18n();
   const { user: currentUser, profile: currentProfile } = useAuth();
-  const [restaurantInfo, setRestaurantInfo] = useState<JollyRestaurantInfo | null>(null);
   const [ratingSummary, setRatingSummary] = useState<JollyRatingSummary | null>(null);
   const [canVote, setCanVote] = useState(false);
   const [ratingLoading, setRatingLoading] = useState(false);
-  const [productCount, setProductCount] = useState<number>(0);
 
   const isJolly = profile.role === 'jolly';
   const jollySub = (profile.jolly_subcategory ?? '') as string;
@@ -93,28 +90,19 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
 
   useEffect(() => {
     if (!isJolly || !profile.id) return;
-    if (isRestaurantJolly) {
-      JollyService.getRestaurantInfo(profile.id).then(setRestaurantInfo).catch(() => setRestaurantInfo(null));
-      return;
-    }
+    // Fase 1: jolly_restaurant_info e jolly_products non esistono in produzione → nessuna lettura
+    // per ristorante/prodotti (la card mostra la bio). Conteggi voti in sola lettura (jolly_host_ratings).
+    // Fase 2: voto dall'app. L'upsert del client fallisce in produzione (serve service_request_id di
+    // un servizio completato, vincolo unico diverso): canVote resta false.
     if (isRatingJolly && currentUser?.id) {
       setRatingLoading(true);
-      Promise.all([
-        JollyService.getJollyRating(profile.id, currentUser.id),
-        currentProfile?.role === 'host' ? JollyService.hasHostCollaboratedWithJolly(currentUser.id, profile.id) : Promise.resolve(false),
-      ])
-        .then(([rating, collaborated]) => {
-          setRatingSummary(rating);
-          setCanVote(!!collaborated);
-        })
-        .catch(() => { setRatingSummary(null); setCanVote(false); })
+      setCanVote(false);
+      JollyService.getJollyRating(profile.id, currentUser.id)
+        .then((rating) => setRatingSummary(rating))
+        .catch(() => setRatingSummary(null))
         .finally(() => setRatingLoading(false));
-      return;
     }
-    if (isHomeProductsJolly) {
-      JollyService.getProductCountByJolly(profile.id).then(setProductCount).catch(() => setProductCount(0));
-    }
-  }, [isJolly, isRestaurantJolly, isRatingJolly, isHomeProductsJolly, profile.id, currentUser?.id, currentProfile?.role]);
+  }, [isJolly, isRatingJolly, profile.id, currentUser?.id]);
 
   const handleVote = async (vote: 'up' | 'down') => {
     if (!currentUser?.id || !canVote || !ratingSummary) return;
@@ -123,10 +111,6 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
       const next = await JollyService.getJollyRating(profile.id, currentUser.id);
       setRatingSummary(next);
     } catch (_) {}
-  };
-
-  const openLink = (url: string | null) => {
-    if (url && url.startsWith('http')) Linking.openURL(url).catch(() => {});
   };
 
   const photos =
@@ -273,45 +257,10 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
             <>
               <Text style={[styles.analyticsHint, { color: secondaryColor }]}>{t('kolbed.scrollUpForAnalytics')}</Text>
               <Text style={[styles.analyticsSectionLabel, { color: textColor }]}>{t('kolbed.jollyRestaurant')}</Text>
-              {restaurantInfo?.menu_url && (
-                <TouchableOpacity onPress={() => openLink(restaurantInfo.menu_url)} style={styles.analyticsRow}>
-                  <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.jollyMenu')}</Text>
-                  <Ionicons name="open-outline" size={18} color={theme.colors.primary.blue} />
-                </TouchableOpacity>
-              )}
-              {restaurantInfo?.menu_text ? (
-                <View style={styles.analyticsRow}>
-                  <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.jollyMenu')}</Text>
-                  <Text style={[styles.analyticsValue, { color: textColor }]} numberOfLines={3}>{restaurantInfo.menu_text}</Text>
-                </View>
-              ) : null}
-              {restaurantInfo?.address ? (
-                <View style={styles.analyticsRow}>
-                  <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.jollyAddress')}</Text>
-                  <Text style={[styles.analyticsValue, { color: textColor }]} numberOfLines={2}>{restaurantInfo.address}</Text>
-                </View>
-              ) : null}
-              {restaurantInfo?.place_url && (
-                <TouchableOpacity onPress={() => openLink(restaurantInfo.place_url)} style={[styles.analyticsRow, styles.linkRow]}>
-                  <Text style={[styles.analyticsValue, { color: theme.colors.primary.blue }]}>{t('kolbed.jollyOpenMap')}</Text>
-                  <Ionicons name="map-outline" size={18} color={theme.colors.primary.blue} />
-                </TouchableOpacity>
-              )}
-              {restaurantInfo?.opening_hours && typeof restaurantInfo.opening_hours === 'object' && (
-                <View style={styles.analyticsRow}>
-                  <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.jollyOpeningHours')}</Text>
-                  <Text style={[styles.analyticsValue, { color: textColor }]}>
-                    {JSON.stringify(restaurantInfo.opening_hours).replace(/[{}"]/g, ' ')}
-                  </Text>
-                </View>
-              )}
-              {restaurantInfo?.opening_days && restaurantInfo.opening_days.length > 0 && (
-                <View style={styles.analyticsRow}>
-                  <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.jollyOpeningDays')}</Text>
-                  <Text style={[styles.analyticsValue, { color: textColor }]}>{restaurantInfo.opening_days.join(', ')}</Text>
-                </View>
-              )}
-              {!restaurantInfo && (
+              {/* Menu, indirizzo e orari (jolly_restaurant_info) tolti in Fase 1: tabella assente in produzione */}
+              {profile.bio ? (
+                <Text style={[styles.analyticsValue, { color: textColor }]}>{profile.bio}</Text>
+              ) : (
                 <Text style={[styles.analyticsHint, { color: secondaryColor }]}>{t('kolbed.jollyNoRestaurantInfo')}</Text>
               )}
             </>
@@ -363,9 +312,10 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
             <>
               <Text style={[styles.analyticsHint, { color: secondaryColor }]}>{t('kolbed.scrollUpForAnalytics')}</Text>
               <Text style={[styles.analyticsSectionLabel, { color: textColor }]}>{t('kolbed.jollyCatalog')}</Text>
-              <Text style={[styles.analyticsValue, { color: textColor }]}>
-                {t('kolbed.jollyProductsCount', { count: productCount })}
-              </Text>
+              {/* Conteggio prodotti tolto in Fase 1 (jolly_products assente): si mostra la bio */}
+              {profile.bio ? (
+                <Text style={[styles.analyticsValue, { color: textColor }]}>{profile.bio}</Text>
+              ) : null}
               {onPressViewCatalog && (
                 <TouchableOpacity
                   style={[styles.catalogButton]}
@@ -508,7 +458,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(60,60,60,0.98)',
   },
   coverImage: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     width: '100%',
     height: '100%',
   },

@@ -1,13 +1,16 @@
 /**
  * Auth Stack Navigation
- * Stack per autenticazione (Sign In, Sign Up, Password Reset)
+ * Stack per autenticazione, con gli stessi flussi del sito:
+ *  - SignIn: email + password (supabase.auth.signInWithPassword)
+ *  - SignUp: waitlist / register-approved (la password si crea sul sito dal link email)
+ *  - VerifyEmail: istruzioni per creare la password sul sito, poi accesso nell'app
+ *  - ForgotPassword: codice OTP a 6 cifre + nuova password (nessun deep link)
  */
 
 import React from 'react';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { AuthStackParamList } from '../types/navigation';
 
-// Import screens (to be created)
 import SignInScreen from '../screens/auth/SignInScreen';
 import SignUpScreen from '../screens/auth/SignUpScreen';
 import ForgotPasswordScreen from '../screens/auth/ForgotPasswordScreen';

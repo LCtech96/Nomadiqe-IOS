@@ -1,6 +1,8 @@
 /**
  * Jolly Onboarding Screen
  * Onboarding specifico per jolly: descrizione servizi visibile agli host in KOL&BED
+ * (bio → POST /api/profile/update, completamento → POST /api/onboarding/complete).
+ * Nota: il flusso attuale completa il jolly in ProfileCompletion; schermata raggiungibile solo esplicitamente.
  */
 
 import React, { useState } from 'react';
@@ -12,7 +14,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { AuthService } from '../../services/auth.service';
+import { OnboardingService } from '../../services/onboarding.service';
 import type { OnboardingScreenProps } from '../../types/navigation';
 
 const BIO_MAX = 30;
@@ -29,10 +31,11 @@ export default function JollyOnboardingScreen({ navigation }: OnboardingScreenPr
 
     try {
       setLoading(true);
-      await AuthService.updateProfile(user.id, {
+      await OnboardingService.updateProfileFields({
         bio: servicesDescription.trim().slice(0, BIO_MAX) || null,
-        onboarding_completed: true,
       });
+      // onboarding_completed lo scrive il server
+      await OnboardingService.completeOnboarding();
       await refreshProfile();
     } catch (error: unknown) {
       Alert.alert(t('common.error'), (error as Error)?.message || t('onboarding.saveError'));

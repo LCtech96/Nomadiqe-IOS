@@ -1,9 +1,13 @@
 /**
  * Home Feed Screen
- * Feed principale con post, like, commenti
+ * Feed principale con post, like, commenti.
+ *
+ * Fase 1: i post arrivano da GET /api/feed/posts del sito (stesso feed della Home web:
+ * post approvati di Jolly/Creator e offerte host, filtrati per target_audience in base al
+ * ruolo dell'utente). Lo stato "mi piace" arriva già dall'API (niente query per post).
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -18,55 +22,47 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
 
-import { Card, Avatar, Badge, Separator } from '../../components/ui';
+import { Card, Avatar, Badge } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
 import { PostsService } from '../../services/posts.service';
 import { formatRelativeTime } from '../../utils/formatters';
 import type { HomeScreenProps } from '../../types/navigation';
-import type { Post, PostMedia } from '../../types';
-
-/** Normalizza media da DB (può essere array o JSON string) e restituisce la prima immagine URL */
-function getFirstImageUrl(media: Post['media'] | string | null | undefined): string | null {
-  if (!media) return null;
-  let arr: PostMedia[] | null = null;
-  if (typeof media === 'string') {
-    try {
-      arr = JSON.parse(media) as PostMedia[];
-    } catch {
-      return null;
-    }
-  } else if (Array.isArray(media)) {
-    arr = media;
-  }
-  const first = arr?.[0];
-  return first && typeof first === 'object' && first.url ? first.url : null;
-}
+import type { Post } from '../../types';
 
 export default function HomeFeedScreen({ navigation }: HomeScreenProps<'HomeFeed'>) {
   const { isDark, setTheme } = useTheme();
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
+  const viewerRole = profile?.role ?? null;
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [page, setPage] = useState(0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const loadPosts = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const { posts: newPosts } = await PostsService.getFeedPosts(viewerRole, controller.signal);
+      if (controller.signal.aborted) return;
+      setPosts(newPosts);
+      setLoadError(null);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      console.error('Error loading posts:', error);
+      setLoadError('Impossibile caricare il feed. Trascina verso il basso per riprovare.');
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }, [viewerRole]);
 
   useEffect(() => {
     loadPosts();
-  }, []);
-
-  const loadPosts = async () => {
-    try {
-      const { posts: newPosts } = await PostsService.getFeedPosts(0, 20);
-      setPosts(newPosts);
-      setPage(0);
-    } catch (error) {
-      console.error('Error loading posts:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
+    return () => abortRef.current?.abort();
+  }, [loadPosts]);
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -85,6 +81,10 @@ export default function HomeFeedScreen({ navigation }: HomeScreenProps<'HomeFeed
   const textColor = isDark
     ? theme.colors.dark.label
     : theme.colors.light.label;
+
+  const secondaryColor = isDark
+    ? theme.colors.dark.secondaryLabel
+    : theme.colors.light.secondaryLabel;
 
   if (loading) {
     return (
@@ -122,6 +122,18 @@ export default function HomeFeedScreen({ navigation }: HomeScreenProps<'HomeFeed
             onPressComments={() => navigation.navigate('PostDetail', { postId: item.id })}
           />
         )}
+        ListEmptyComponent={
+          <View style={styles.empty}>
+            <Ionicons
+              name={loadError ? 'cloud-offline-outline' : 'newspaper-outline'}
+              size={40}
+              color={secondaryColor}
+            />
+            <Text style={[styles.emptyText, { color: secondaryColor }]}>
+              {loadError ?? 'Nessun post nel feed per ora.'}
+            </Text>
+          </View>
+        }
         contentContainerStyle={styles.listContent}
         refreshControl={
           <RefreshControl
@@ -152,30 +164,19 @@ function PostItem({
   onPressComments: () => void;
 }) {
   const { isDark } = useTheme();
-  const [liked, setLiked] = useState(false);
-  const [likesCount, setLikesCount] = useState(post.likes_count);
-  const [likedLoaded, setLikedLoaded] = useState(false);
+  // Stato "mi piace" iniziale già fornito da /api/feed/posts
+  const [liked, setLiked] = useState(Boolean(post.is_liked));
+  const [likesCount, setLikesCount] = useState(post.like_count);
+  const [liking, setLiking] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  // Carica se l'utente ha già messo like (cuore rosso e conteggio corretto)
   useEffect(() => {
-    if (!userId) {
-      setLikedLoaded(true);
-      return;
-    }
-    let cancelled = false;
-    PostsService.hasUserLikedPost(post.id, userId)
-      .then((isLiked) => {
-        if (!cancelled) {
-          setLiked(isLiked);
-          setLikedLoaded(true);
-        }
-      })
-      .catch(() => setLikedLoaded(true));
-    return () => { cancelled = true; };
-  }, [post.id, userId]);
+    setLiked(Boolean(post.is_liked));
+    setLikesCount(post.like_count);
+  }, [post.is_liked, post.like_count]);
 
   const handleDelete = () => {
+    if (!userId) return;
     Alert.alert(
       'Elimina post',
       'Vuoi eliminare questo post? L\'azione non si può annullare.',
@@ -187,7 +188,7 @@ function PostItem({
           onPress: async () => {
             setDeleting(true);
             try {
-              await PostsService.deletePost(post.id);
+              await PostsService.deletePost(post.id, userId);
               onDeleted();
             } catch (e) {
               Alert.alert('Errore', 'Impossibile eliminare il post.');
@@ -209,10 +210,13 @@ function PostItem({
     : theme.colors.light.secondaryLabel;
 
   const handleLike = async () => {
-    if (!userId) return;
-    const nextLiked = !liked;
+    if (!userId || liking) return;
+    const prevLiked = liked;
+    const prevCount = likesCount;
+    const nextLiked = !prevLiked;
+    setLiking(true);
     setLiked(nextLiked);
-    setLikesCount(nextLiked ? likesCount + 1 : likesCount - 1);
+    setLikesCount(nextLiked ? prevCount + 1 : Math.max(0, prevCount - 1));
     try {
       if (nextLiked) {
         await PostsService.likePost(post.id, userId);
@@ -220,25 +224,25 @@ function PostItem({
         await PostsService.unlikePost(post.id, userId);
       }
     } catch {
-      setLiked(liked);
-      setLikesCount(likesCount);
+      setLiked(prevLiked);
+      setLikesCount(prevCount);
+    } finally {
+      setLiking(false);
     }
   };
+
+  const imageUrl = post.images[0] ?? null;
 
   return (
     <TouchableOpacity activeOpacity={0.92} onPress={onPressPost} style={styles.postCardWrap}>
     <Card style={styles.postCard}>
       {/* Author Header */}
       <View style={styles.postHeader}>
-        <Avatar
-          uri={post.author?.avatar_url}
-          size={40}
-          verified={Boolean(post.author?.is_verified)}
-        />
+        <Avatar uri={post.author?.avatar_url} size={40} />
         <View style={styles.authorInfo}>
           <View style={styles.authorNameRow}>
             <Text style={[styles.authorName, { color: textColor }]}>
-              {post.author?.full_name || 'Unknown'}
+              {post.author?.full_name || post.author?.username || 'Utente'}
             </Text>
             {post.author?.role && (
               <Badge variant="outline" style={styles.roleBadge}>
@@ -271,26 +275,39 @@ function PostItem({
       </View>
 
       {/* Content */}
-      <Text style={[styles.content, { color: textColor }]}>{post.content}</Text>
+      {post.content ? (
+        <Text style={[styles.content, { color: textColor }]}>{post.content}</Text>
+      ) : null}
 
-      {/* Media */}
-      {(() => {
-        const imageUrl = getFirstImageUrl(post.media);
-        return imageUrl ? (
+      {/* Media: prima immagine (le altre e il video nel dettaglio) */}
+      {imageUrl ? (
+        <View>
           <Image
             source={{ uri: imageUrl }}
             style={styles.mediaImage}
             contentFit="cover"
             placeholder={{ blurhash: 'L6PZfSi_.AyE_3t7t7R**0o#DgR4' }}
           />
-        ) : null;
-      })()}
+          {post.images.length > 1 && (
+            <View style={styles.mediaCountBadge}>
+              <Ionicons name="images-outline" size={14} color="#fff" />
+              <Text style={styles.mediaCountText}>{post.images.length}</Text>
+            </View>
+          )}
+        </View>
+      ) : post.video_url ? (
+        <View style={[styles.mediaImage, styles.videoPlaceholder]}>
+          <Ionicons name="play-circle-outline" size={48} color={secondaryColor} />
+          <Text style={[styles.videoPlaceholderText, { color: secondaryColor }]}>Video</Text>
+        </View>
+      ) : null}
 
       {/* Actions */}
       <View style={styles.actions}>
         <TouchableOpacity
           style={styles.actionButton}
           onPress={handleLike}
+          disabled={!userId || liking}
         >
           <Ionicons
             name={liked ? 'heart' : 'heart-outline'}
@@ -311,14 +328,6 @@ function PostItem({
           <Text style={[styles.actionText, { color: secondaryColor }]}>
             {post.comments_count}
           </Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity style={styles.actionButton}>
-          <Ionicons
-            name="share-outline"
-            size={24}
-            color={secondaryColor}
-          />
         </TouchableOpacity>
       </View>
     </Card>
@@ -348,6 +357,18 @@ const styles = StyleSheet.create({
   listContent: {
     padding: theme.spacing.screenPadding,
     gap: theme.spacing.md,
+    flexGrow: 1,
+  },
+  empty: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: theme.spacing['2xl'],
+    gap: theme.spacing.sm,
+  },
+  emptyText: {
+    ...theme.typography.body,
+    textAlign: 'center',
   },
   postCardWrap: {
     borderRadius: theme.borderRadius.lg,
@@ -393,6 +414,32 @@ const styles = StyleSheet.create({
     aspectRatio: 4 / 3,
     borderRadius: theme.borderRadius.md,
     marginBottom: theme.spacing.md,
+  },
+  mediaCountBadge: {
+    position: 'absolute',
+    top: theme.spacing.sm,
+    right: theme.spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 12,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+  },
+  mediaCountText: {
+    ...theme.typography.caption1,
+    color: '#fff',
+    fontWeight: '600',
+  },
+  videoPlaceholder: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(128,128,128,0.15)',
+  },
+  videoPlaceholderText: {
+    ...theme.typography.subheadline,
+    marginTop: 4,
   },
   actions: {
     flexDirection: 'row',

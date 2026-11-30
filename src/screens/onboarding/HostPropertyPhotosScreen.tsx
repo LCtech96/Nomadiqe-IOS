@@ -1,9 +1,13 @@
 /**
  * Host Property Photos Screen
- * Sesta fase onboarding host: caricare foto struttura, scegliere copertina, ordinare (max 50)
+ * Sesta fase onboarding host: caricare foto struttura, scegliere copertina, ordinare.
+ * Le foto vanno subito su Cloudinary (POST /api/upload/cloudinary, cartella nomadiqe/properties,
+ * come il sito) e gli URL restano nel PropertyOnboardingContext: la struttura si crea alla fine
+ * (HostBasePriceScreen) con images = URL, copertina per prima. Con foto il server imposta
+ * media_approval_status = 'pending' (moderazione admin); property_media non esiste in produzione.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import {
   View,
   Text,
@@ -17,88 +21,35 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
-import { useAuth } from '../../contexts/AuthContext';
+import { usePropertyOnboarding } from '../../contexts/PropertyOnboardingContext';
 import { theme } from '../../theme';
-import { PropertiesService } from '../../services/properties.service';
+import { config } from '../../constants/config';
+import { OnboardingService, UPLOAD_FOLDERS } from '../../services/onboarding.service';
 import type { OnboardingScreenProps } from '../../types/navigation';
 
-const ONBOARDING_STRUCTURE_TYPE_KEY = '@nomadiqe/onboarding_selected_structure_type';
-const ONBOARDING_BASIC_INFO_KEY = '@nomadiqe/onboarding_basic_info';
-const ONBOARDING_AMENITIES_KEY = '@nomadiqe/onboarding_amenities';
-const MAX_PHOTOS = PropertiesService.maxPhotosPerProperty;
+const MAX_PHOTOS = config.propertyMedia.maxPhotosPerProperty;
 
 export default function HostPropertyPhotosScreen({
   navigation,
 }: OnboardingScreenProps<'HostPropertyPhotos'>) {
-  const { user } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();
+  const { state, setImages, setCoverIndex } = usePropertyOnboarding();
+  const images = state.images;
+  const coverIndex = Math.min(state.coverIndex, Math.max(0, images.length - 1));
 
-  const [propertyId, setPropertyId] = useState<string | null>(null);
-  const [images, setImages] = useState<string[]>([]);
-  const [coverIndex, setCoverIndex] = useState(0);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
-  const [initializing, setInitializing] = useState(true);
-  const [initError, setInitError] = useState<string | null>(null);
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
   const secondary = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      if (!user?.id) {
-        if (!cancelled) setInitError(t('common.error'));
-        return;
-      }
-      try {
-        const [structureTypeRaw, basicInfoRaw, amenitiesRaw] = await Promise.all([
-          AsyncStorage.getItem(ONBOARDING_STRUCTURE_TYPE_KEY),
-          AsyncStorage.getItem(ONBOARDING_BASIC_INFO_KEY),
-          AsyncStorage.getItem(ONBOARDING_AMENITIES_KEY),
-        ]);
-        const structureType = structureTypeRaw ?? null;
-        const basicInfo = basicInfoRaw ? JSON.parse(basicInfoRaw) : { guests: 2, bedrooms: 1, beds: 1, bathrooms: 1 };
-        const amenities = amenitiesRaw ? (JSON.parse(amenitiesRaw) as string[]) : [];
-
-        const property = await PropertiesService.createProperty(
-          user.id,
-          'La mia struttura',
-          structureType
-        );
-        if (cancelled) return;
-
-        await PropertiesService.updateProperty(property.id, {
-          max_guests: basicInfo.guests ?? 2,
-          bedrooms: basicInfo.bedrooms ?? 1,
-          beds: basicInfo.beds ?? 1,
-          bathrooms: basicInfo.bathrooms ?? 1,
-          amenities,
-        });
-        if (cancelled) return;
-
-        setPropertyId(property.id);
-        const pending = await PropertiesService.getPendingPropertyMedia(property.id);
-        const pendingUrls = (pending ?? []).filter((m) => m.type === 'image').map((m) => m.url);
-        setImages([...(property.images ?? []), ...pendingUrls]);
-        setCoverIndex(0);
-      } catch (e: any) {
-        if (!cancelled) setInitError(e?.message ?? t('common.error'));
-      } finally {
-        if (!cancelled) setInitializing(false);
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [user?.id, t]);
-
   const handleAddPhoto = async () => {
-    if (!propertyId || !user?.id || images.length >= MAX_PHOTOS) return;
+    if (uploadingPhoto || images.length >= MAX_PHOTOS) return;
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (status !== 'granted') {
       Alert.alert(t('common.photoPermissionTitle'), t('common.photoPermissionMessage'));
@@ -108,26 +59,32 @@ export default function HostPropertyPhotosScreen({
       mediaTypes: ['images'],
       allowsMultipleSelection: true,
       quality: 0.8,
-      base64: true,
     });
     if (result.canceled || !result.assets?.length) return;
     const slotsLeft = MAX_PHOTOS - images.length;
     const toUpload = result.assets.slice(0, slotsLeft);
     setUploadingPhoto(true);
+    const newUrls: string[] = [];
+    let failed = 0;
+    let lastError = '';
     try {
-      const newUrls: string[] = [];
+      // Upload uno alla volta: una foto non caricata non blocca le altre (come il sito)
       for (const asset of toUpload) {
-        const url = await PropertiesService.uploadPropertyImage(
-          propertyId,
-          user.id,
-          asset.uri,
-          asset.base64 ?? null
-        );
-        newUrls.push(url);
+        try {
+          const url = await OnboardingService.uploadImage(asset.uri, UPLOAD_FOLDERS.properties, {
+            mimeType: asset.mimeType,
+            fileName: asset.fileName,
+          });
+          newUrls.push(url);
+        } catch (e: unknown) {
+          failed += 1;
+          lastError = (e as Error)?.message ?? '';
+        }
       }
-      setImages((prev) => [...prev, ...newUrls]);
-    } catch (e: any) {
-      Alert.alert(t('common.error'), e?.message ?? t('common.photoError'));
+      if (newUrls.length > 0) setImages([...images, ...newUrls]);
+      if (failed > 0) {
+        Alert.alert(t('common.error'), lastError || t('common.photoError'));
+      }
     } finally {
       setUploadingPhoto(false);
     }
@@ -144,35 +101,10 @@ export default function HostPropertyPhotosScreen({
     else if (coverIndex >= to && coverIndex < from) setCoverIndex(coverIndex + 1);
   };
 
-  const handleContinue = async () => {
-    if (!propertyId) return;
-    // Le foto restano in property_media (pending) e saranno visibili dopo approvazione admin
-    navigation.navigate('HostCollaborationSettings', { propertyId });
+  const handleContinue = () => {
+    if (images.length === 0) return;
+    navigation.navigate('HostCollaborationSettings');
   };
-
-  if (initializing) {
-    return (
-      <SafeAreaView style={[styles.container, { backgroundColor: bg }]} edges={['top']}>
-        <View style={styles.centered}>
-          <ActivityIndicator size="large" color={theme.colors.primary.blue} />
-          <Text style={[styles.loadingText, { color: secondary }]}>{t('common.loading')}</Text>
-        </View>
-      </SafeAreaView>
-    );
-  }
-
-  if (initError) {
-    return (
-      <SafeAreaView style={[styles.container, { backgroundColor: bg }]} edges={['top']}>
-        <View style={styles.centered}>
-          <Text style={[styles.errorText, { color: textColor }]}>{initError}</Text>
-          <Button variant="outline" onPress={() => navigation.goBack()} style={styles.backBtn}>
-            {t('common.back')}
-          </Button>
-        </View>
-      </SafeAreaView>
-    );
-  }
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: bg }]} edges={['top']}>
@@ -299,10 +231,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: theme.spacing.screenPadding,
     paddingVertical: theme.spacing.md,
   },
-  centered: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: theme.spacing.xl },
-  loadingText: { marginTop: theme.spacing.md },
-  errorText: { ...theme.typography.body, textAlign: 'center', marginBottom: theme.spacing.lg },
-  backBtn: { marginTop: theme.spacing.md },
   scroll: { flex: 1 },
   scrollContent: {
     padding: theme.spacing.screenPadding,

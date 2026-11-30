@@ -1,29 +1,64 @@
 /**
  * Properties Service
- * Host: strutture, foto, disponibilità e prezzi per data
+ * Host: strutture, foto e disponibilità (lettura).
+ *
+ * Fase 1 (backend di produzione, colonne in supabase/staging/staging_schema.sql del sito):
+ * - Lettura: select diretta su `properties` (SELECT consentita: strutture attive + proprie).
+ *   Le righe vengono normalizzate (normalizeProperty) per i campi legacy dell'app:
+ *   title ← name, base_price_per_night ← price_per_night, type ← property_type, host_id ← owner_id.
+ *   In produzione NON esistono: host_id, offer_type, status, type, structure_type,
+ *   base_price_per_night, video_uploads, sconti, impostazioni KOL&BED, *_ical_import_url.
+ * - Scritture SOLO tramite API del sito (Bearer Supabase, services/api.ts):
+ *   creazione  → POST /api/properties/create (OnboardingService.createProperty)
+ *   modifica   → POST /api/properties/update (invia TUTTI i campi correnti: la route
+ *                azzera quelli non inviati, es. rooms, pet_allowed, cleaning_fee)
+ *   eliminazione → DELETE /api/properties/delete?id=
+ *   foto       → upload Cloudinary (OnboardingService.uploadImage) + `images` via /update
+ *                (il server rimette media_approval_status = 'pending' → moderazione admin)
+ *   link iCal  → PATCH /api/properties/[id]/calendar-sync
+ * - Fase 2: `property_media`, bucket "properties", RPC *_property_media e l'edge function
+ *   sync-property-calendar non esistono (o non sono verificate) in produzione;
+ *   `property_availability` è in sola lettura (colonne: date, available, price_override).
+ *   I metodi relativi restano per compatibilità ma non toccano il database.
  */
 
+import * as ImageManipulator from 'expo-image-manipulator';
 import { supabase } from './supabase';
+import { apiFetch, apiPost } from './api';
 import { config } from '../constants/config';
-import { ensureJpegUriForUpload } from '../utils/imageUpload';
+import {
+  OnboardingService,
+  UPLOAD_FOLDERS,
+  type CreatePropertyPayload,
+} from './onboarding.service';
 import type { Property } from '../types/property';
 
 export type AvailabilityStatus = 'available' | 'occupied' | 'closed' | 'collab_available';
 
 const MAX_PHOTOS = config.propertyMedia.maxPhotosPerProperty;
 const MAX_VIDEOS_PER_MONTH = config.propertyMedia.maxVideosPerMonthPerProperty;
+/** Lato lungo massimo delle foto caricate (limite corpo richiesta delle API del sito) */
+const PHOTO_MAX_SIDE = 2000;
 
+/** Messaggio per le funzioni non ancora disponibili nell'app (Fase 2) */
+const FASE2_MESSAGE = 'Funzione non ancora disponibile nell\'app: gestiscila dal sito Nomadiqe.';
+
+/**
+ * Riga di `property_availability` vista dall'app. In produzione la tabella ha solo
+ * `available` (boolean) e `price_override`: `status` è derivato (false → occupied).
+ */
 export interface PropertyAvailabilityRow {
   id: string;
   property_id: string;
   date: string;
   status: AvailabilityStatus;
+  available?: boolean | null;
   price_override: number | null;
-  created_at: string;
-  updated_at: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
-/** Media struttura in attesa di approvazione admin (foto e video) */
+/** Media struttura in attesa di approvazione admin (tabella assente in produzione: Fase 2) */
 export interface PropertyMediaRow {
   id: string;
   property_id: string;
@@ -36,177 +71,260 @@ export interface PropertyMediaRow {
   created_at: string;
 }
 
-const BUCKET_PROPERTIES = 'properties';
+/**
+ * Struttura con le colonne di produzione oltre ai campi legacy di `Property`
+ * (riempiti da normalizeProperty).
+ */
+export type ProductionProperty = Property & {
+  name?: string | null;
+  property_type?: string | null;
+  price_per_night?: number | null;
+  media_approval_status?: string | null;
+  location_data?: Record<string, unknown> | null;
+  nearest_airport_iata?: string | null;
+  pet_allowed?: boolean | null;
+  pet_price?: number | null;
+  cleaning_frequency_days?: number | null;
+  rooms?: Array<{ name: string; beds?: number; type?: string }> | null;
+  shared_zones?: string[] | null;
+  structure_kind?: string | null;
+  airbnb_ical_url?: string | null;
+  booking_ical_url?: string | null;
+};
+
+/** Campi modificabili dall'app con POST /api/properties/update (gli altri restano invariati). */
+export interface PropertyUpdateChanges {
+  name?: string;
+  description?: string | null;
+  address?: string;
+  city?: string;
+  country?: string;
+  price_per_night?: number;
+  max_guests?: number;
+  bedrooms?: number | null;
+  bathrooms?: number | null;
+  amenities?: string[];
+  is_active?: boolean;
+  images?: string[];
+}
+
+function toNumberOrNull(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = typeof value === 'number' ? value : parseFloat(String(value));
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Nome da mostrare: `name` (aggiornato dal sito) con fallback su `title`. */
+export function propertyDisplayName(p: { name?: string | null; title?: string | null } | null | undefined): string {
+  return (p?.name || p?.title || '').trim();
+}
+
+/** Riga `properties` di produzione → oggetto usato dalle schermate (campi legacy compresi). */
+export function normalizeProperty(row: Record<string, unknown>): ProductionProperty {
+  const r = row as Partial<ProductionProperty> & Record<string, unknown>;
+  const price = toNumberOrNull(r.price_per_night) ?? toNumberOrNull(r.base_price_per_night) ?? 0;
+  return {
+    ...(row as object),
+    title: propertyDisplayName(r),
+    host_id: (r.owner_id as string) ?? '',
+    type: (r.property_type ?? r.type ?? 'other') as Property['type'],
+    base_price_per_night: price,
+    price_per_night: toNumberOrNull(r.price_per_night),
+    images: Array.isArray(r.images) ? (r.images as string[]) : [],
+    amenities: Array.isArray(r.amenities) ? (r.amenities as string[]) : [],
+  } as ProductionProperty;
+}
+
+/** Riduce la foto (lato lungo ≤ PHOTO_MAX_SIDE) e la converte in JPEG; in errore usa l'originale. */
+async function preparePhoto(
+  uri: string,
+  size?: { width?: number | null; height?: number | null }
+): Promise<{ uri: string; mimeType?: string | null; fileName?: string | null }> {
+  try {
+    const width = size?.width ?? 0;
+    const height = size?.height ?? 0;
+    const actions: ImageManipulator.Action[] = [];
+    if (width > PHOTO_MAX_SIDE || height > PHOTO_MAX_SIDE) {
+      actions.push({ resize: width >= height ? { width: PHOTO_MAX_SIDE } : { height: PHOTO_MAX_SIDE } });
+    }
+    const result = await ImageManipulator.manipulateAsync(uri, actions, {
+      compress: 0.85,
+      format: ImageManipulator.SaveFormat.JPEG,
+    });
+    return { uri: result.uri, mimeType: 'image/jpeg', fileName: 'photo.jpg' };
+  } catch {
+    return { uri };
+  }
+}
 
 export class PropertiesService {
   /**
-   * Crea una struttura (draft) per l'host
+   * Crea una struttura con POST /api/properties/create (solo ruolo host; dopo l'onboarding
+   * il sito richiede anche l'accesso dashboard). Errori: ApiError con il messaggio del server.
    */
-  static async createProperty(
-    hostId: string,
-    title: string = 'La mia struttura',
-    structureType?: string | null
-  ) {
-    const { data, error } = await supabase
-      .from('properties')
-      .insert({
-        owner_id: hostId,
-        host_id: hostId,
-        title,
-        description: '',
-        type: 'other',
-        status: 'draft',
-        structure_type: structureType ?? null,
-        address: 'Da compilare',
-        city: 'Da compilare',
-        country: 'IT',
-        latitude: 0,
-        longitude: 0,
-        base_price_per_night: 0,
-        images: [],
-        is_active: false,
-      })
-      .select()
-      .single();
-    if (error) throw error;
-    return data as Property;
+  static async createProperty(payload: CreatePropertyPayload): Promise<ProductionProperty> {
+    const created = await OnboardingService.createProperty(payload);
+    return normalizeProperty(created as Record<string, unknown>);
   }
 
   /**
-   * Aggiorna campi della struttura (onboarding e altri)
+   * Aggiorna la struttura con POST /api/properties/update. La route sovrascrive anche i campi
+   * non inviati (rooms, pet_allowed, cleaning_fee, coordinate, ...): si rilegge la riga e si
+   * reinviano i valori correnti, applicando solo `changes`.
    */
-  static async updateProperty(
-    propertyId: string,
-    updates: Partial<{
-      title: string;
-      description: string;
-      type: string;
-      structure_type: string | null;
-      address: string;
-      city: string;
-      country: string;
-      bedrooms: number;
-      bathrooms: number;
-      beds: number;
-      max_guests: number;
-      amenities: string[];
-      images: string[];
-      video_uploads: { url: string; uploaded_at: string }[];
-      base_price_per_night: number;
-      cleaning_fee: number | null;
-      instant_book: boolean;
-      collaboration_booking_mode: 'approve_first_5' | 'instant' | null;
-      first_guest_type: 'any_creator' | 'verified_creator' | null;
-      weekend_supplement_percent: number | null;
-      kolbed_program: 'kolbed_100' | 'gigo_50' | 'paid_collab' | null;
-      paid_collab_min_budget: number | null;
-      paid_collab_max_budget: number | null;
-      status: string;
-      airbnb_ical_import_url: string | null;
-      booking_ical_import_url: string | null;
-      discount_5_nights_percent: number | null;
-      discount_14_nights_percent: number | null;
-      offer_type: 'basic' | 'basic_paid' | 'medium' | 'medium_fees' | 'luxury' | 'luxury_paid' | null;
-    }>
-  ) {
-    const { data, error } = await supabase
-      .from('properties')
-      .update({ ...updates, updated_at: new Date().toISOString() })
-      .eq('id', propertyId)
-      .select()
-      .single();
-    if (error) throw error;
-    return data as Property;
+  static async updateProperty(propertyId: string, changes: PropertyUpdateChanges): Promise<ProductionProperty> {
+    const { data, error } = await supabase.from('properties').select('*').eq('id', propertyId).single();
+    if (error || !data) throw error || new Error('Struttura non trovata');
+    const row = data as Record<string, unknown>;
+
+    if (changes.images && changes.images.length > MAX_PHOTOS) {
+      throw new Error(`Puoi caricare al massimo ${MAX_PHOTOS} foto per struttura.`);
+    }
+
+    const payload: Record<string, unknown> = {
+      propertyId,
+      name: changes.name ?? row.name ?? row.title ?? '',
+      description: changes.description !== undefined ? changes.description : (row.description ?? null),
+      property_type: row.property_type ?? 'other',
+      address: changes.address ?? row.address ?? '',
+      city: changes.city ?? row.city ?? '',
+      country: changes.country ?? row.country ?? '',
+      nearest_airport_iata: row.nearest_airport_iata ?? null,
+      latitude: row.latitude ?? null,
+      longitude: row.longitude ?? null,
+      price_per_night: changes.price_per_night ?? toNumberOrNull(row.price_per_night) ?? 0,
+      max_guests: changes.max_guests ?? (Number(row.max_guests) || 1),
+      bedrooms: changes.bedrooms !== undefined ? changes.bedrooms : (row.bedrooms ?? null),
+      bathrooms: changes.bathrooms !== undefined ? changes.bathrooms : (row.bathrooms ?? null),
+      amenities: changes.amenities ?? (Array.isArray(row.amenities) ? row.amenities : []),
+      is_active: changes.is_active ?? (row.is_active === false ? false : true),
+      video_url: row.video_url ?? null,
+      pet_allowed: row.pet_allowed ?? false,
+      pet_price: row.pet_price ?? null,
+      cleaning_fee: row.cleaning_fee ?? null,
+      cleaning_frequency_days: row.cleaning_frequency_days ?? null,
+      rooms: Array.isArray(row.rooms) ? row.rooms : [],
+      shared_zones: Array.isArray(row.shared_zones) ? row.shared_zones : [],
+    };
+    if (row.location_data && typeof row.location_data === 'object') payload.location_data = row.location_data;
+    if (row.structure_kind === 'entire' || row.structure_kind === 'rooms_shared') {
+      payload.structure_kind = row.structure_kind;
+    }
+    // La route rifiuta (400) se mancano nome, indirizzo, città, paese o ospiti: meglio un
+    // messaggio chiaro prima di caricare/riordinare le foto di una bozza incompleta.
+    const missing = (['name', 'address', 'city', 'country'] as const).filter(
+      (k) => !String(payload[k] ?? '').trim()
+    );
+    if (missing.length > 0 || !(Number(payload.max_guests) > 0)) {
+      throw new Error('Completa nome, indirizzo, città, paese e numero di ospiti in "Modifica struttura" prima di continuare.');
+    }
+    // images solo se cambiate: altrimenti il server non tocca né le foto né l'approvazione
+    if (changes.images !== undefined) payload.images = changes.images;
+
+    await apiPost('/api/properties/update', payload);
+    const updated = await this.getProperty(propertyId);
+    return updated ?? normalizeProperty({ ...row, ...changes });
   }
 
   /**
-   * Elimina la struttura (solo se l'utente è owner o host della struttura; RLS verifica).
+   * Elimina la struttura (DELETE /api/properties/delete: il server verifica il proprietario
+   * e rimuove prima prenotazioni, recensioni, disponibilità collegate).
    */
   static async deleteProperty(propertyId: string): Promise<void> {
-    const { error } = await supabase.from('properties').delete().eq('id', propertyId);
-    if (error) throw error;
+    await apiFetch('/api/properties/delete', { method: 'DELETE', query: { id: propertyId } });
   }
 
   /**
    * Singola struttura per id (per vista condivisione / dettaglio)
    */
-  static async getProperty(propertyId: string): Promise<Property | null> {
+  static async getProperty(propertyId: string): Promise<ProductionProperty | null> {
     const { data, error } = await supabase
       .from('properties')
       .select('*')
       .eq('id', propertyId)
       .single();
     if (error || !data) return null;
-    return data as Property;
+    return normalizeProperty(data as Record<string, unknown>);
   }
 
   /**
-   * Strutture dell'host (owner_id o host_id = userId)
+   * Strutture dell'host (owner_id = userId; host_id non esiste in produzione)
    */
-  static async getPropertiesByHost(hostId: string) {
+  static async getPropertiesByHost(hostId: string): Promise<ProductionProperty[]> {
     const { data, error } = await supabase
       .from('properties')
       .select('*')
-      .or(`owner_id.eq.${hostId},host_id.eq.${hostId}`)
+      .eq('owner_id', hostId)
       .order('created_at', { ascending: false });
 
     if (error) throw error;
-    return (data || []) as Property[];
+    return ((data || []) as Record<string, unknown>[]).map(normalizeProperty);
   }
 
   /**
    * Strutture attive dell'host (per calendario in richiesta collaborazione creator→host).
    */
-  static async getActivePropertiesForHost(hostId: string): Promise<Property[]> {
+  static async getActivePropertiesForHost(hostId: string): Promise<ProductionProperty[]> {
     const { data, error } = await supabase
       .from('properties')
       .select('*')
-      .or(`owner_id.eq.${hostId},host_id.eq.${hostId}`)
+      .eq('owner_id', hostId)
       .eq('is_active', true)
       .order('created_at', { ascending: false });
 
     if (error) throw error;
-    return (data || []) as Property[];
+    return ((data || []) as Record<string, unknown>[]).map(normalizeProperty);
   }
 
   /**
    * Strutture visibili ai content creator (KOL&BED e Esplora).
    * Solo proprietà attive con almeno un'immagine.
-   * Se offerTypes è fornito (creator approvato), filtra per offer_type in quella lista.
+   * Fase 2: il filtro per offer_type (tier creator) è ignorato perché la colonna non esiste
+   * in produzione (la query fallirebbe); il parametro resta per compatibilità.
    */
-  static async getPropertiesForCreators(offerTypes?: string[]): Promise<Property[]> {
-    let query = supabase
+  static async getPropertiesForCreators(_offerTypes?: string[]): Promise<ProductionProperty[]> {
+    const { data, error } = await supabase
       .from('properties')
       .select('*')
       .eq('is_active', true)
       .order('created_at', { ascending: false });
 
-    if (offerTypes != null && offerTypes.length > 0) {
-      query = query.in('offer_type', offerTypes);
-    }
-
-    const { data, error } = await query;
     if (error) throw error;
-    const list = (data || []) as Property[];
+    const list = ((data || []) as Record<string, unknown>[]).map(normalizeProperty);
     return list.filter((p) => Array.isArray(p.images) && p.images.length > 0);
   }
 
   /**
-   * Aggiorna le foto della struttura (array di URL pubblici). Max 50 foto.
+   * Carica una foto locale (URI di expo-image-picker) su Cloudinary tramite il sito.
+   * Non tocca la struttura: l'URL va poi salvato con setPropertyImages / createProperty.
    */
-  static async updatePropertyImages(propertyId: string, images: string[]) {
+  static async uploadPropertyPhoto(
+    uri: string,
+    file?: { width?: number | null; height?: number | null; mimeType?: string | null; fileName?: string | null }
+  ): Promise<string> {
+    const prepared = await preparePhoto(uri, file);
+    return OnboardingService.uploadImage(prepared.uri, UPLOAD_FOLDERS.properties, {
+      mimeType: prepared.mimeType ?? file?.mimeType,
+      fileName: prepared.fileName ?? file?.fileName,
+    });
+  }
+
+  /**
+   * Sostituisce le foto della struttura (array di URL, la prima è la copertina). Max 50.
+   * Con foto nuove il server rimette la struttura in attesa di approvazione admin.
+   */
+  static async setPropertyImages(propertyId: string, images: string[]): Promise<ProductionProperty> {
     if (images.length > MAX_PHOTOS) {
       throw new Error(`Puoi caricare al massimo ${MAX_PHOTOS} foto per struttura.`);
     }
-    const { data, error } = await supabase
-      .from('properties')
-      .update({ images, updated_at: new Date().toISOString() })
-      .eq('id', propertyId)
-      .select()
-      .single();
+    return this.updateProperty(propertyId, { images });
+  }
 
-    if (error) throw error;
-    return data as Property;
+  /**
+   * Aggiorna le foto della struttura (alias di setPropertyImages, per compatibilità).
+   */
+  static async updatePropertyImages(propertyId: string, images: string[]) {
+    return this.setPropertyImages(propertyId, images);
   }
 
   /**
@@ -225,6 +343,7 @@ export class PropertiesService {
 
   /**
    * Conta i video caricati per questa struttura nel mese corrente
+   * (video_uploads non esiste in produzione: di norma 0).
    */
   static getVideoUploadsCountThisMonth(property: Property): number {
     const entries = property.video_uploads ?? [];
@@ -238,194 +357,83 @@ export class PropertiesService {
   }
 
   /**
-   * Upload video per struttura (storage) → inserito in property_media in attesa di approvazione admin.
-   * Max 5 al mese (approvati + pending) per struttura.
+   * Fase 2: upload video struttura. Sul sito HOST_VIDEO_UPLOAD_ENABLED = false e il bucket
+   * "properties" / la tabella property_media non esistono: nessuna chiamata al database.
    */
   static async uploadPropertyVideo(
-    propertyId: string,
-    userId: string,
-    videoUri: string
+    _propertyId: string,
+    _userId: string,
+    _videoUri: string
   ): Promise<string> {
-    const now = new Date();
-    const y = now.getFullYear();
-    const m = now.getMonth();
-    const startMonth = new Date(y, m, 1).toISOString();
-    const endMonth = new Date(y, m + 1, 0, 23, 59, 59).toISOString();
-
-    const [property, pendingVideos] = await Promise.all([
-      supabase.from('properties').select('video_uploads').eq('id', propertyId).single(),
-      supabase
-        .from('property_media')
-        .select('id')
-        .eq('property_id', propertyId)
-        .eq('type', 'video')
-        .eq('status', 'pending')
-        .gte('uploaded_at', startMonth)
-        .lte('uploaded_at', endMonth),
-    ]);
-
-    const entries: { url: string; uploaded_at: string }[] =
-      (property.data?.video_uploads as { url: string; uploaded_at: string }[] | null) ?? [];
-    const approvedThisMonth = entries.filter((e) => {
-      const d = new Date(e.uploaded_at);
-      return d.getFullYear() === y && d.getMonth() === m;
-    }).length;
-    const pendingThisMonth = pendingVideos.data?.length ?? 0;
-    if (approvedThisMonth + pendingThisMonth >= MAX_VIDEOS_PER_MONTH) {
-      throw new Error(
-        `Hai già caricato ${MAX_VIDEOS_PER_MONTH} video questo mese per questa struttura. Potrai caricarne altri il mese prossimo.`
-      );
-    }
-
-    const ext = videoUri.split('.').pop()?.toLowerCase() || 'mp4';
-    const path = `${userId}/${propertyId}/videos/${Date.now()}.${ext}`;
-    const response = await fetch(videoUri);
-    const body = await response.blob();
-    const contentType = ext === 'mov' ? 'video/quicktime' : 'video/mp4';
-
-    const { data: uploadData, error: uploadError } = await supabase.storage
-      .from(BUCKET_PROPERTIES)
-      .upload(path, body, { contentType, upsert: false });
-
-    if (uploadError) throw uploadError;
-    const { data: urlData } = supabase.storage.from(BUCKET_PROPERTIES).getPublicUrl(uploadData.path);
-    const publicUrl = urlData?.publicUrl ?? '';
-
-    const { error: insertError } = await supabase.from('property_media').insert({
-      property_id: propertyId,
-      type: 'video',
-      url: publicUrl,
-      status: 'pending',
-      uploaded_at: now.toISOString(),
-    });
-    if (insertError) throw insertError;
-    return publicUrl;
+    throw new Error(FASE2_MESSAGE);
   }
 
   /**
-   * Upload immagine per struttura (storage) → inserita in property_media in attesa di approvazione admin.
-   * Max 50 foto (approvate + pending) per struttura.
+   * Carica una foto e la aggiunge in fondo alle foto della struttura (Cloudinary + /update).
+   * Restituisce l'URL caricato. `userId` e `base64` restano per compatibilità.
    */
   static async uploadPropertyImage(
     propertyId: string,
-    userId: string,
+    _userId: string,
     imageUri: string,
-    base64?: string | null
+    _base64?: string | null
   ): Promise<string> {
-    const [property, pending] = await Promise.all([
-      supabase.from('properties').select('images').eq('id', propertyId).single(),
-      supabase.from('property_media').select('id').eq('property_id', propertyId).eq('type', 'image').eq('status', 'pending'),
-    ]);
-    const approvedCount = (property.data?.images as string[] | null)?.length ?? 0;
-    const pendingCount = pending.data?.length ?? 0;
-    if (approvedCount + pendingCount >= MAX_PHOTOS) {
-      throw new Error(`Puoi caricare al massimo ${MAX_PHOTOS} foto per struttura. In attesa di approvazione: ${pendingCount}.`);
+    const current = await this.getProperty(propertyId);
+    if (!current) throw new Error('Struttura non trovata');
+    const images = current.images ?? [];
+    if (images.length >= MAX_PHOTOS) {
+      throw new Error(`Puoi caricare al massimo ${MAX_PHOTOS} foto per struttura.`);
     }
-    const path = `${userId}/${propertyId}/${Date.now()}.jpg`;
-    let body: Blob | ArrayBuffer;
-    if (base64) {
-      const binary = atob(base64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      body = bytes.buffer;
-    } else {
-      let uriToFetch = imageUri;
-      try {
-        uriToFetch = await ensureJpegUriForUpload(imageUri);
-      } catch {
-        // fallback: prova upload diretto (es. già JPEG)
-        uriToFetch = imageUri;
-      }
-      const response = await fetch(uriToFetch);
-      body = await response.blob();
-    }
-    const { data, error } = await supabase.storage
-      .from(BUCKET_PROPERTIES)
-      .upload(path, body, { contentType: 'image/jpeg', upsert: false });
-    if (error) throw error;
-    const { data: urlData } = supabase.storage.from(BUCKET_PROPERTIES).getPublicUrl(data.path);
-    const publicUrl = urlData?.publicUrl ?? '';
-    const { error: insertError } = await supabase.from('property_media').insert({
-      property_id: propertyId,
-      type: 'image',
-      url: publicUrl,
-      status: 'pending',
-      uploaded_at: new Date().toISOString(),
-    });
-    if (insertError) throw insertError;
-    return publicUrl;
+    const url = await this.uploadPropertyPhoto(imageUri);
+    await this.setPropertyImages(propertyId, [...images, url]);
+    return url;
   }
 
   /**
-   * Rimuove un'immagine approvata dalla struttura (la toglie da property.images).
+   * Rimuove una foto dalla struttura (la toglie da properties.images tramite /update).
    */
-  static async removePropertyImage(propertyId: string, imageUrl: string): Promise<void> {
-    const { data: prop, error: fetchErr } = await supabase
-      .from('properties')
-      .select('images')
-      .eq('id', propertyId)
-      .single();
-    if (fetchErr || !prop) throw fetchErr || new Error('Struttura non trovata');
-    const images = (prop.images as string[] | null) ?? [];
+  static async removePropertyImage(propertyId: string, imageUrl: string): Promise<ProductionProperty | null> {
+    const current = await this.getProperty(propertyId);
+    if (!current) throw new Error('Struttura non trovata');
+    const images = current.images ?? [];
     const next = images.filter((url) => url !== imageUrl);
-    if (next.length === images.length) return;
-    const { error: updateErr } = await supabase
-      .from('properties')
-      .update({ images: next, updated_at: new Date().toISOString() })
-      .eq('id', propertyId);
-    if (updateErr) throw updateErr;
+    if (next.length === images.length) return current;
+    return this.setPropertyImages(propertyId, next);
   }
 
   /**
-   * Imposta un'immagine come copertina (la sposta in prima posizione in property.images).
+   * Imposta un'immagine come copertina (la sposta in prima posizione in properties.images).
    */
-  static async setPropertyCoverImage(propertyId: string, imageUrl: string): Promise<void> {
-    const { data: prop, error: fetchErr } = await supabase
-      .from('properties')
-      .select('images')
-      .eq('id', propertyId)
-      .single();
-    if (fetchErr || !prop) throw fetchErr || new Error('Struttura non trovata');
-    const images = (prop.images as string[] | null) ?? [];
+  static async setPropertyCoverImage(propertyId: string, imageUrl: string): Promise<ProductionProperty | null> {
+    const current = await this.getProperty(propertyId);
+    if (!current) throw new Error('Struttura non trovata');
+    const images = current.images ?? [];
     const idx = images.indexOf(imageUrl);
-    if (idx <= 0) return;
+    if (idx <= 0) return current;
     const next = [imageUrl, ...images.filter((_, i) => i !== idx)];
-    const { error: updateErr } = await supabase
-      .from('properties')
-      .update({ images: next, updated_at: new Date().toISOString() })
-      .eq('id', propertyId);
-    if (updateErr) throw updateErr;
+    return this.setPropertyImages(propertyId, next);
   }
 
   /**
-   * Elimina un media in attesa (solo per l'host della struttura; RLS verifica ownership).
+   * Fase 2: property_media non esiste in produzione (nessuna chiamata al database).
    */
-  static async deletePendingPropertyMedia(mediaId: string): Promise<void> {
-    const { error } = await supabase.from('property_media').delete().eq('id', mediaId);
-    if (error) throw error;
+  static async deletePendingPropertyMedia(_mediaId: string): Promise<void> {
+    throw new Error(FASE2_MESSAGE);
   }
 
   /**
-   * Media in attesa di approvazione per una struttura (solo per l'host della struttura)
+   * Fase 2: property_media non esiste in produzione. Lo stato di moderazione delle foto è
+   * properties.media_approval_status ('pending' | 'approved' | ...).
    */
-  static async getPendingPropertyMedia(propertyId: string): Promise<PropertyMediaRow[]> {
-    const { data, error } = await supabase
-      .from('property_media')
-      .select('*')
-      .eq('property_id', propertyId)
-      .eq('status', 'pending')
-      .order('uploaded_at', { ascending: false });
-    if (error) throw error;
-    return (data ?? []) as PropertyMediaRow[];
+  static async getPendingPropertyMedia(_propertyId: string): Promise<PropertyMediaRow[]> {
+    return [];
   }
 
   /**
-   * Tutti i media in attesa (per admin)
+   * Fase 2: moderazione media dal pannello admin del sito (RPC assente in produzione).
    */
   static async getPendingPropertyMediaForAdmin(): Promise<PropertyMediaRow[]> {
-    const { data, error } = await supabase.rpc('get_pending_property_media');
-    if (error) throw error;
-    return (data ?? []) as PropertyMediaRow[];
+    return [];
   }
 
   /**
@@ -435,34 +443,32 @@ export class PropertiesService {
     if (propertyIds.length === 0) return {};
     const { data, error } = await supabase
       .from('properties')
-      .select('id, title')
+      .select('id, name, title')
       .in('id', propertyIds);
     if (error) throw error;
     const map: Record<string, string> = {};
-    (data ?? []).forEach((p: { id: string; title: string }) => {
-      map[p.id] = p.title ?? 'Struttura';
+    (data ?? []).forEach((p: { id: string; name: string | null; title: string | null }) => {
+      map[p.id] = propertyDisplayName(p) || 'Struttura';
     });
     return map;
   }
 
   /**
-   * Approva un media (RPC SECURITY DEFINER: aggiorna properties + property_media; RLS blocca update diretti dall'admin).
+   * Fase 2: RPC approve_property_media assente in produzione (si modera dal sito).
    */
-  static async approvePropertyMedia(mediaId: string, _reviewedBy?: string): Promise<void> {
-    const { error } = await supabase.rpc('approve_property_media', { p_media_id: mediaId });
-    if (error) throw error;
+  static async approvePropertyMedia(_mediaId: string, _reviewedBy?: string): Promise<void> {
+    throw new Error(FASE2_MESSAGE);
   }
 
   /**
-   * Rifiuta un media (RPC admin)
+   * Fase 2: RPC reject_property_media assente in produzione (si modera dal sito).
    */
-  static async rejectPropertyMedia(mediaId: string, _reviewedBy?: string): Promise<void> {
-    const { error } = await supabase.rpc('reject_property_media', { p_media_id: mediaId });
-    if (error) throw error;
+  static async rejectPropertyMedia(_mediaId: string, _reviewedBy?: string): Promise<void> {
+    throw new Error(FASE2_MESSAGE);
   }
 
   /**
-   * Disponibilità per un periodo
+   * Disponibilità per un periodo (sola lettura). `status` è derivato da `available`.
    */
   static async getAvailability(
     propertyId: string,
@@ -471,69 +477,70 @@ export class PropertiesService {
   ): Promise<PropertyAvailabilityRow[]> {
     const { data, error } = await supabase
       .from('property_availability')
-      .select('*')
+      .select('id, property_id, date, available, price_override')
       .eq('property_id', propertyId)
       .gte('date', startDate)
       .lte('date', endDate)
       .order('date');
 
     if (error) throw error;
-    return (data || []) as PropertyAvailabilityRow[];
+    return ((data || []) as Array<{
+      id: string;
+      property_id: string;
+      date: string;
+      available: boolean | null;
+      price_override: number | string | null;
+    }>).map((r) => ({
+      id: r.id,
+      property_id: r.property_id,
+      date: r.date,
+      available: r.available,
+      status: r.available === false ? 'occupied' : 'available',
+      price_override: toNumberOrNull(r.price_override),
+    }));
   }
 
   /**
-   * Imposta disponibilità e/o prezzo per una o più date
+   * Fase 2: property_availability è in sola lettura per i client in produzione
+   * (nessun upsert dall'app): calendario e prezzi per data si gestiscono dal sito.
    */
   static async setAvailability(
-    propertyId: string,
-    dates: string[],
-    status: AvailabilityStatus,
-    priceOverride: number | null
-  ) {
-    const rows = dates.map((date) => ({
-      property_id: propertyId,
-      date,
-      status,
-      price_override: priceOverride,
-      updated_at: new Date().toISOString(),
-    }));
-    const { data, error } = await supabase
-      .from('property_availability')
-      .upsert(rows, {
-        onConflict: 'property_id,date',
-        ignoreDuplicates: false,
-      })
-      .select();
-
-    if (error) throw error;
-    return data as PropertyAvailabilityRow[];
+    _propertyId: string,
+    _dates: string[],
+    _status: AvailabilityStatus,
+    _priceOverride: number | null
+  ): Promise<PropertyAvailabilityRow[]> {
+    throw new Error(FASE2_MESSAGE);
   }
 
   /**
-   * Aggiorna gli URL iCal per sincronizzazione con Airbnb e Booking.com
+   * Salva gli URL iCal per Airbnb e Booking.com (PATCH /api/properties/[id]/calendar-sync;
+   * colonne di produzione airbnb_ical_url / booking_ical_url).
    */
   static async updatePropertyCalendarSync(
     propertyId: string,
     sync: { airbnb_ical_import_url?: string | null; booking_ical_import_url?: string | null }
-  ) {
-    return this.updateProperty(propertyId, sync);
+  ): Promise<void> {
+    await apiFetch(`/api/properties/${encodeURIComponent(propertyId)}/calendar-sync`, {
+      method: 'PATCH',
+      body: {
+        airbnb_ical_url: sync.airbnb_ical_import_url ?? null,
+        booking_ical_url: sync.booking_ical_import_url ?? null,
+      },
+    });
   }
 
   /**
-   * Avvia la sincronizzazione calendari esterni (Airbnb/Booking) per una struttura.
-   * Chiama l'Edge Function che scarica gli iCal e aggiorna property_availability.
+   * Fase 2: l'edge function sync-property-calendar non è verificata in produzione:
+   * nessuna chiamata, la sincronizzazione si avvia dal sito.
    */
-  static async triggerCalendarSync(propertyId: string): Promise<{ ok: boolean; error?: string }> {
-    try {
-      const { data, error } = await supabase.functions.invoke('sync-property-calendar', {
-        body: { property_id: propertyId },
-      });
-      if (error) return { ok: false, error: error.message };
-      if (data?.error) return { ok: false, error: data.error };
-      return { ok: true };
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Sincronizzazione non disponibile';
-      return { ok: false, error: msg };
-    }
+  static async triggerCalendarSync(_propertyId: string): Promise<{ ok: boolean; error?: string }> {
+    return { ok: false, error: FASE2_MESSAGE };
+  }
+
+  /** Pagina di gestione della struttura sul sito (foto, video, calendario, iCal). */
+  static websiteManageUrl(propertyId?: string | null): string {
+    const base = config.website.baseUrl;
+    return propertyId ? `${base}/properties/${encodeURIComponent(propertyId)}/manage` : `${base}/dashboard/host`;
   }
 }

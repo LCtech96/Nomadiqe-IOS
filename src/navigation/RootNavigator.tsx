@@ -2,18 +2,31 @@
  * Root Navigator
  * Navigazione principale dell'app con gestione Auth/Onboarding/Main
  * e deep link struttura (nomadiqe://property/ID) per ospiti non loggati.
- * Deep link affiliato: nomadiqe://r/TOKEN → registra apertura e notifica host+creator.
+ * Deep link affiliato (nomadiqe://r/TOKEN): disattivato in Fase 1, le tabelle affiliate_*
+ * non esistono in produzione (il codice di tracciamento resta in services/affiliate.service.ts).
+ *
+ * Gating (stesse regole del sito, vedi constants/permissions.ts):
+ *   1. non loggato → Auth (o GuestStack da deep link struttura)
+ *   2. loggato, profilo in caricamento → splash
+ *   3. loggato, profilo NON caricato (rete/server) → schermata errore con "Riprova" (mai l'onboarding)
+ *   4. link_only_path valorizzato → schermata "accesso limitato al link" con apertura sul sito
+ *   5. ruolo assente o onboarding non completato → Onboarding (traveler e jolly approvato esclusi)
+ *   6. altrimenti → Main; tab iniziale Home se consentita dai toggle admin, altrimenti Profilo
  */
 
 import React, { useState, useEffect } from 'react';
 import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { View, Text, Image, StyleSheet } from 'react-native';
+import { View, Text, Image, StyleSheet, TouchableOpacity, Alert } from 'react-native';
 import { Linking } from 'react-native';
 import { RootStackParamList } from '../types/navigation';
 import { useAuth } from '../contexts/AuthContext';
+import { useTheme } from '../contexts/ThemeContext';
+import { useI18n } from '../contexts/I18nContext';
 import { config } from '../constants/config';
-import { AffiliateService } from '../services/affiliate.service';
+import { getInitialMainTab, getLinkOnlyPath, needsOnboarding } from '../constants/permissions';
+import { theme } from '../theme';
+import { supabase } from '../services/supabase';
 
 // Import navigators
 import { AuthStack } from './AuthStack';
@@ -37,56 +50,165 @@ function parsePropertyIdFromUrl(url: string | null): string | null {
   return null;
 }
 
-/** Estrae token link affiliato da URL (nomadiqe://r/TOKEN o https://.../r/TOKEN). */
-function parseAffiliateTokenFromUrl(url: string | null): string | null {
-  if (!url) return null;
-  const prefix1 = `${scheme}://r/`;
-  const prefix2 = '/r/';
-  if (url.startsWith(prefix1)) {
-    const token = url.slice(prefix1.length).split('?')[0].split('#')[0].trim();
-    return token || null;
-  }
-  try {
-    const idx = url.indexOf(prefix2);
-    if (idx !== -1) {
-      const token = url.slice(idx + prefix2.length).split('?')[0].split('#')[0].trim();
-      return token || null;
-    }
-  } catch (_) {}
-  return null;
+/** Testi delle schermate di stato (it/en: le chiavi i18n non coprono ancora questi casi) */
+const STATUS_TEXTS = {
+  it: {
+    errorTitle: 'Impossibile caricare il profilo',
+    errorBody: 'Controlla la connessione e riprova. Se il problema continua, esci e accedi di nuovo.',
+    retry: 'Riprova',
+    logout: 'Esci',
+    linkOnlyTitle: 'Accesso limitato al link condiviso',
+    linkOnlyBody:
+      'Il tuo account è stato creato da un link condiviso e per ora può vedere solo quella pagina. Aprila sul sito Nomadiqe per continuare.',
+    openLink: 'Apri sul sito',
+    reload: 'Aggiorna',
+    openError: 'Impossibile aprire il link.',
+  },
+  en: {
+    errorTitle: 'Could not load your profile',
+    errorBody: 'Check your connection and try again. If the problem persists, sign out and sign in again.',
+    retry: 'Try again',
+    logout: 'Sign out',
+    linkOnlyTitle: 'Access limited to a shared link',
+    linkOnlyBody:
+      'Your account was created from a shared link and for now can only view that page. Open it on the Nomadiqe website to continue.',
+    openLink: 'Open on the website',
+    reload: 'Refresh',
+    openError: 'Could not open the link.',
+  },
+} as const;
+
+type StatusTexts = (typeof STATUS_TEXTS)['it'] | (typeof STATUS_TEXTS)['en'];
+
+function useStatusTexts(): StatusTexts {
+  const { locale } = useI18n();
+  return String(locale).toLowerCase().startsWith('it') ? STATUS_TEXTS.it : STATUS_TEXTS.en;
 }
 
-async function handleAffiliateLinkOpen(token: string): Promise<void> {
-  const link = await AffiliateService.getLinkByToken(token);
-  if (link) await AffiliateService.recordLinkOpen(link.id);
+/** Logout robusto: se la chiamata al server fallisce (rete), cancella comunque la sessione locale */
+async function safeSignOut(signOut: () => Promise<void>): Promise<void> {
+  try {
+    await signOut();
+  } catch (_) {
+    try {
+      await supabase.auth.signOut({ scope: 'local' });
+    } catch (__) {
+      // ignore
+    }
+  }
+}
+
+function StatusScreen({
+  title,
+  body,
+  detail,
+  primaryLabel,
+  onPrimary,
+  secondaryLabel,
+  onSecondary,
+  tertiaryLabel,
+  onTertiary,
+}: {
+  title: string;
+  body: string;
+  detail?: string | null;
+  primaryLabel: string;
+  onPrimary: () => void;
+  secondaryLabel?: string;
+  onSecondary?: () => void;
+  tertiaryLabel?: string;
+  onTertiary?: () => void;
+}) {
+  const { isDark } = useTheme();
+  const palette = isDark ? theme.colors.dark : theme.colors.light;
+  return (
+    <View style={[statusStyles.container, { backgroundColor: palette.background }]}>
+      <Image source={require('../../assets/icon.png')} style={statusStyles.logo} resizeMode="contain" />
+      <Text style={[statusStyles.title, { color: palette.label }]}>{title}</Text>
+      <Text style={[statusStyles.body, { color: palette.secondaryLabel }]}>{body}</Text>
+      {detail ? (
+        <Text style={[statusStyles.detail, { color: palette.tertiaryLabel }]} numberOfLines={3}>
+          {detail}
+        </Text>
+      ) : null}
+      <TouchableOpacity style={statusStyles.primaryButton} onPress={onPrimary} accessibilityRole="button">
+        <Text style={statusStyles.primaryText}>{primaryLabel}</Text>
+      </TouchableOpacity>
+      {secondaryLabel && onSecondary ? (
+        <TouchableOpacity style={statusStyles.secondaryButton} onPress={onSecondary} accessibilityRole="button">
+          <Text style={[statusStyles.secondaryText, { color: theme.colors.primary.blue }]}>{secondaryLabel}</Text>
+        </TouchableOpacity>
+      ) : null}
+      {tertiaryLabel && onTertiary ? (
+        <TouchableOpacity style={statusStyles.secondaryButton} onPress={onTertiary} accessibilityRole="button">
+          <Text style={[statusStyles.secondaryText, { color: palette.secondaryLabel }]}>{tertiaryLabel}</Text>
+        </TouchableOpacity>
+      ) : null}
+    </View>
+  );
+}
+
+/** Profilo non caricato (rete/server/401): riprova o esci. NON manda all'onboarding. */
+function ProfileErrorScreen() {
+  const { profileError, refreshProfile, signOut } = useAuth();
+  const texts = useStatusTexts();
+  return (
+    <StatusScreen
+      title={texts.errorTitle}
+      body={texts.errorBody}
+      detail={profileError}
+      primaryLabel={texts.retry}
+      onPrimary={() => {
+        refreshProfile().catch(() => {});
+      }}
+      secondaryLabel={texts.logout}
+      onSecondary={() => {
+        safeSignOut(signOut);
+      }}
+    />
+  );
+}
+
+/** Traveler "solo link" (profiles.link_only_path): come LinkOnlyGate del sito, può vedere solo quella pagina. */
+function LinkOnlyScreen({ path }: { path: string }) {
+  const { refreshProfile, signOut } = useAuth();
+  const texts = useStatusTexts();
+  const url = `${config.website.baseUrl}${path}`;
+  return (
+    <StatusScreen
+      title={texts.linkOnlyTitle}
+      body={texts.linkOnlyBody}
+      detail={url}
+      primaryLabel={texts.openLink}
+      onPrimary={() => {
+        Linking.openURL(url).catch(() => Alert.alert(texts.openError));
+      }}
+      secondaryLabel={texts.reload}
+      onSecondary={() => {
+        refreshProfile().catch(() => {});
+      }}
+      tertiaryLabel={texts.logout}
+      onTertiary={() => {
+        safeSignOut(signOut);
+      }}
+    />
+  );
 }
 
 export function RootNavigator() {
-  const { user, profile, loading } = useAuth();
+  const { user, profile, loading, profileStatus, permissions } = useAuth();
   const [initialGuestPropertyId, setInitialGuestPropertyId] = useState<string | null>(null);
 
   useEffect(() => {
     Linking.getInitialURL().then((url) => {
-      const id = parsePropertyIdFromUrl(url);
+      const id = parsePropertyIdFromUrl(url ?? null);
       if (id) setInitialGuestPropertyId(id);
     });
   }, []);
 
-  useEffect(() => {
-    if (!user) return;
-    const processUrl = (url: string | null) => {
-      const token = parseAffiliateTokenFromUrl(url);
-      if (token) handleAffiliateLinkOpen(token).catch(() => {});
-    };
-    Linking.getInitialURL().then(processUrl);
-    const sub = Linking.addEventListener('url', (e) => processUrl(e?.url ?? null));
-    return () => sub.remove();
-  }, [user?.id]);
-
-  const isLoading = Boolean(loading);
-  const onboardingCompleted =
-    profile?.onboarding_completed === true ||
-    String(profile?.onboarding_completed).toLowerCase() === 'true';
+  // Loggato ma profilo non ancora arrivato: splash (evita il lampo dell'onboarding)
+  const waitingProfile = !!user && !profile && (profileStatus === 'idle' || profileStatus === 'loading');
+  const isLoading = Boolean(loading) || waitingProfile;
 
   if (isLoading) {
     return (
@@ -100,6 +222,20 @@ export function RootNavigator() {
       </View>
     );
   }
+
+  // Profilo non caricato: errore con "Riprova" (NON onboarding)
+  if (user && profileStatus === 'error' && !profile) {
+    return <ProfileErrorScreen />;
+  }
+
+  // Accesso limitato al link condiviso (come LinkOnlyGate del sito)
+  const linkOnlyPath = user ? getLinkOnlyPath(profile) : null;
+  if (user && linkOnlyPath) {
+    return <LinkOnlyScreen path={linkOnlyPath} />;
+  }
+
+  const showOnboarding = !!user && needsOnboarding(profile);
+  const initialTab = getInitialMainTab(profile, permissions);
 
   const screenOptions = { headerShown: false as const };
   const showGuestFlow = !user && initialGuestPropertyId;
@@ -117,13 +253,13 @@ export function RootNavigator() {
           ) : (
             <Stack.Screen name="Auth" component={AuthStack} />
           )
-        ) : !onboardingCompleted ? (
-          // Authenticated but not onboarded - Show Onboarding
+        ) : showOnboarding ? (
+          // Ruolo assente o onboarding non completato (profilo assente → set-role lo crea)
           <Stack.Screen name="Onboarding" component={OnboardingStack} />
         ) : (
-          // Authenticated and onboarded - Show Main app
+          // Authenticated and onboarded - Show Main app (tab iniziale secondo i toggle admin)
           <>
-            <Stack.Screen name="Main" component={MainTabs} />
+            <Stack.Screen name="Main" component={MainTabs} initialParams={{ screen: initialTab }} />
             {/* Modal screens */}
             <Stack.Screen
               name="CreatePost"
@@ -156,5 +292,59 @@ const loadingStyles = StyleSheet.create({
     fontSize: 24,
     fontWeight: '700',
     color: '#000',
+  },
+});
+
+const statusStyles = StyleSheet.create({
+  container: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 32,
+  },
+  logo: {
+    width: 88,
+    height: 88,
+    marginBottom: 24,
+  },
+  title: {
+    fontSize: 22,
+    fontWeight: '700',
+    textAlign: 'center',
+    marginBottom: 12,
+  },
+  body: {
+    fontSize: 16,
+    lineHeight: 22,
+    textAlign: 'center',
+    marginBottom: 12,
+  },
+  detail: {
+    fontSize: 13,
+    textAlign: 'center',
+    marginBottom: 12,
+  },
+  primaryButton: {
+    marginTop: 12,
+    alignSelf: 'stretch',
+    backgroundColor: theme.colors.primary.blue,
+    borderRadius: 12,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  primaryText: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '600',
+  },
+  secondaryButton: {
+    marginTop: 8,
+    alignSelf: 'stretch',
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  secondaryText: {
+    fontSize: 16,
+    fontWeight: '500',
   },
 });

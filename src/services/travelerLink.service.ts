@@ -1,10 +1,14 @@
 /**
  * Link condivisibili con viaggiatori (struttura, date, ospiti) — tabella traveler_booking_links
+ *
+ * Fase 2: la tabella traveler_booking_links non esiste in produzione e la schermata
+ * HostTravelerLink non è registrata nella navigazione; da portare su un'API del sito.
  */
 
 import { supabase } from './supabase';
+import { config } from '../constants/config';
 
-const PUBLIC_BOOKING_BASE = 'https://nomadiqe.app/book';
+const PUBLIC_BOOKING_BASE = `${config.website.baseUrl}/book`;
 
 const ALPHANUM = 'abcdefghijklmnopqrstuvwxyz0123456789';
 

@@ -1,6 +1,11 @@
 /**
  * Notifications Screen
- * Lista notifiche in-app, segna come letto
+ * Lista notifiche in-app, segna come letto.
+ *
+ * Fase 1 (backend di produzione): i dati arrivano da /api/notifications/inbox del sito
+ * (NotificationsService; la tabella notifications non è accessibile dall'app).
+ * Il tocco segna sempre la notifica come letta e, dove possibile, apre il contenuto
+ * collegato (url salvato con la notifica oppure related_id in base al tipo, come la navbar del sito).
  */
 
 import React, { useState, useEffect } from 'react';
@@ -21,7 +26,39 @@ import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
 import { NotificationsService, type Notification } from '../../services/notifications.service';
 import { formatRelativeTime } from '../../utils/formatters';
-import type { ProfileScreenProps } from '../../types/navigation';
+import type { ProfileScreenProps, ProfileStackParamList } from '../../types/navigation';
+
+type NotificationTarget =
+  | { screen: 'PostDetail'; params: ProfileStackParamList['PostDetail'] }
+  | { screen: 'ViewUserProfile'; params: ProfileStackParamList['ViewUserProfile'] }
+  | { screen: 'MessagesList' };
+
+/** Destinazione nell'app di una notifica (stessa logica della navbar del sito). */
+function notificationTarget(n: Notification): NotificationTarget | null {
+  const url = typeof n.url === 'string' ? n.url : '';
+  const urlId = (prefix: string) => {
+    if (!url.startsWith(prefix)) return null;
+    const id = url.slice(prefix.length).split(/[/?#]/)[0];
+    return id ? decodeURIComponent(id) : null;
+  };
+  const postFromUrl = urlId('/posts/');
+  if (postFromUrl) return { screen: 'PostDetail', params: { postId: postFromUrl } };
+  const profileFromUrl = urlId('/profile/');
+  if (profileFromUrl) return { screen: 'ViewUserProfile', params: { userId: profileFromUrl } };
+  if (url.startsWith('/messages')) return { screen: 'MessagesList' };
+
+  const type = n.type || '';
+  if (n.related_id) {
+    if (type.includes('post') || type === 'like' || type === 'comment') {
+      return { screen: 'PostDetail', params: { postId: n.related_id } };
+    }
+    if (type.includes('follow') || type.includes('profile')) {
+      return { screen: 'ViewUserProfile', params: { userId: n.related_id } };
+    }
+  }
+  if (type === 'message' || type === 'new_message') return { screen: 'MessagesList' };
+  return null;
+}
 
 export default function NotificationsScreen({
   navigation,
@@ -31,14 +68,17 @@ export default function NotificationsScreen({
   const [list, setList] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
 
   const load = async () => {
     if (!user?.id) return;
     try {
       const data = await NotificationsService.getNotifications(user.id);
       setList(data);
+      setLoadError(false);
     } catch (e) {
-      console.error(e);
+      console.warn('[notifications] caricamento non riuscito:', (e as Error)?.message);
+      setLoadError(true);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -55,13 +95,24 @@ export default function NotificationsScreen({
   };
 
   const handleMarkAllRead = async () => {
-    if (!user?.id) return;
-    try {
-      await NotificationsService.markAllAsRead(user.id);
-      setList((prev) => prev.map((n) => ({ ...n, read: true })));
-    } catch (e) {
-      console.error(e);
+    const unreadIds = list.filter((n) => !n.read).map((n) => n.id);
+    if (unreadIds.length === 0) return;
+    const done = new Set(await NotificationsService.markAllAsRead(unreadIds));
+    setList((prev) => prev.map((n) => (done.has(n.id) ? { ...n, read: true } : n)));
+  };
+
+  const handlePress = async (item: Notification) => {
+    if (!item.read) {
+      try {
+        await NotificationsService.markAsRead(item.id);
+        setList((prev) => prev.map((n) => (n.id === item.id ? { ...n, read: true } : n)));
+      } catch (_) {}
     }
+    const target = notificationTarget(item);
+    if (!target) return;
+    if (target.screen === 'PostDetail') navigation.navigate('PostDetail', target.params);
+    else if (target.screen === 'ViewUserProfile') navigation.navigate('ViewUserProfile', target.params);
+    else navigation.navigate('MessagesList');
   };
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
@@ -101,36 +152,29 @@ export default function NotificationsScreen({
         ListEmptyComponent={
           <View style={styles.empty}>
             <Ionicons name="notifications-off-outline" size={48} color={secondary} />
-            <Text style={[styles.emptyText, { color: secondary }]}>Nessuna notifica</Text>
+            <Text style={[styles.emptyText, { color: secondary }]}>
+              {loadError ? 'Impossibile caricare le notifiche. Trascina per riprovare.' : 'Nessuna notifica'}
+            </Text>
           </View>
         }
         renderItem={({ item }) => {
-          const isCollabRequest = item.type === 'collaboration_request';
-          const isAffiliateRequest = item.type === 'affiliate_link_request';
-          const isAffiliateCreated = item.type === 'affiliate_link_created';
+          const type = item.type || '';
           const iconName: keyof typeof Ionicons.glyphMap =
-            item.type === 'like' ? 'heart'
-            : item.type === 'comment' ? 'chatbubble'
-            : isCollabRequest ? 'person-add'
-            : isAffiliateRequest || isAffiliateCreated ? 'link'
+            type.includes('like') ? 'heart'
+            : type.includes('comment') ? 'chatbubble'
+            : type.includes('follow') ? 'person-add'
+            : type.includes('message') ? 'mail'
+            : type.includes('collab') ? 'people'
+            : type.includes('bio_link') ? 'link'
+            : type.includes('post') ? 'image'
             : 'notifications';
-          const canNavigate = (isCollabRequest && item.related_id) || isAffiliateRequest;
+          const canNavigate = !!notificationTarget(item);
           return (
             <TouchableOpacity
               style={[styles.row, !item.read && styles.rowUnread]}
-              onPress={async () => {
-                try {
-                  await NotificationsService.markAsRead(item.id);
-                  setList((prev) => prev.map((n) => (n.id === item.id ? { ...n, read: true } : n)));
-                } catch (_) {}
-                if (isCollabRequest && item.related_id) {
-                  (navigation as { navigate: (a: string, b?: { userId?: string }) => void }).navigate('ViewUserProfile', { userId: item.related_id });
-                } else if (isAffiliateRequest) {
-                  navigation.navigate('AffiliateLinkRequests');
-                }
-              }}
-              activeOpacity={canNavigate ? 0.7 : 1}
-              disabled={!canNavigate}
+              onPress={() => handlePress(item)}
+              activeOpacity={canNavigate || !item.read ? 0.7 : 1}
+              disabled={!canNavigate && item.read}
             >
               <View style={styles.iconWrap}>
                 <Ionicons name={iconName} size={22} color={theme.colors.primary.blue} />

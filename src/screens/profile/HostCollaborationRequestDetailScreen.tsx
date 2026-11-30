@@ -1,8 +1,17 @@
 /**
- * Host: dettaglio richiesta di collaborazione + form (date, servizi, descrizione, programma parziale, contenuti)
+ * Host: dettaglio di una richiesta di collaborazione (KOL&BED).
+ *
+ * Fase 1 (backend di produzione): `requestId` è l'id della tabella unificata
+ * collaboration_requests (lo passa la Dashboard da GET /api/collaborations/mine).
+ * - Dettaglio: GET /api/collaborations/[id]
+ * - Accetta / Rifiuta (solo destinatario, richiesta in attesa): POST /api/collaborations/[id]/action
+ * - Fase 2: controproposta gialla (metà costi / sconto 50%) e form dettagli (date, servizi
+ *   accessori, collaborazione a pagamento, descrizione, programma parziale, contenuti) tolti:
+ *   le colonne non esistono in host_creator_collaboration_requests e il client non può
+ *   aggiornarla (nessuna policy UPDATE). Si gestiscono dal sito (link "Apri sul sito").
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -11,42 +20,60 @@ import {
   ScrollView,
   ActivityIndicator,
   Alert,
-  Switch,
+  Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 
-import { Avatar, Button, Input } from '../../components/ui';
+import { Avatar, Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { useI18n } from '../../contexts/I18nContext';
 import {
   CollaborationService,
-  type CollaborationRequestWithCreator,
-  type CollaborationRequestDetails,
-  type KolbedPartialType,
-  type CollaborationRequestExtras,
+  collaborationStatusLabel,
+  type CollaborationDetail,
+  type CollaborationAction,
 } from '../../services/collaboration.service';
-import { ProfilesService } from '../../services/profiles.service';
-import { containsLink } from '../../utils/bio';
 import { theme } from '../../theme';
 import type { ProfileScreenProps } from '../../types/navigation';
 
-const ACCESSORY_OPTIONS = [
-  { key: 'transfer', labelKey: 'collabRequestDetail.transfer' },
-  { key: 'boat_tour', labelKey: 'collabRequestDetail.boatTour' },
-  { key: 'horse_ride', labelKey: 'collabRequestDetail.horseRide' },
-  { key: 'other', labelKey: 'collabRequestDetail.other' },
-] as const;
+/** Testi nuovi (it/en: le chiavi i18n non coprono ancora questi casi) */
+const TEXTS = {
+  it: {
+    status: 'Stato',
+    goal: 'Obiettivo',
+    message: 'Messaggio',
+    nights: 'Notti',
+    travelCovered: 'Copertura spese di viaggio offerta',
+    manageTitle: 'Gestisci questa richiesta dal sito',
+    manageBody:
+      'Controproposte, termini dell’accordo, firma, biglietti e calendario si gestiscono per ora dal sito Nomadiqe.',
+    openWebsite: 'Apri sul sito',
+    openError: 'Impossibile aprire il sito.',
+    loadError: 'Impossibile caricare la richiesta.',
+  },
+  en: {
+    status: 'Status',
+    goal: 'Goal',
+    message: 'Message',
+    nights: 'Nights',
+    travelCovered: 'Travel costs coverage offered',
+    manageTitle: 'Manage this request on the website',
+    manageBody:
+      'Counter-offers, agreement terms, signature, tickets and calendar are managed on the Nomadiqe website for now.',
+    openWebsite: 'Open on website',
+    openError: 'Could not open the website.',
+    loadError: 'Could not load the request.',
+  },
+};
 
-const KOLBED_PARTIAL_OPTIONS: { value: KolbedPartialType; labelKey: string }[] = [
-  { value: 'full', labelKey: 'collabRequestDetail.kolbedFull' },
-  { value: 'cleaning_only', labelKey: 'collabRequestDetail.kolbedCleaningOnly' },
-  { value: '50_discount', labelKey: 'collabRequestDetail.kolbed50Discount' },
-  { value: 'half_coverage', labelKey: 'collabRequestDetail.kolbedHalfCoverage' },
-];
-
-const MAX_DESCRIPTION = 500;
+function roleLabel(role: string | null | undefined, t: (key: string) => string): string {
+  if (role === 'creator') return 'Creator';
+  if (role === 'jolly') return 'Jolly';
+  if (role === 'host') return 'Host';
+  return role ? t(`roles.${role}`) || role : '—';
+}
 
 export default function HostCollaborationRequestDetailScreen({
   navigation,
@@ -54,90 +81,45 @@ export default function HostCollaborationRequestDetailScreen({
 }: ProfileScreenProps<'HostCollaborationRequestDetail'>) {
   const { requestId } = route.params;
   const { isDark } = useTheme();
-  const { profile } = useAuth();
-  const { t } = useI18n();
-  const [request, setRequest] = useState<CollaborationRequestWithCreator | null>(null);
+  const { refreshProfile } = useAuth();
+  const { t, locale } = useI18n();
+  const texts = locale === 'it' ? TEXTS.it : TEXTS.en;
+  const [detail, setDetail] = useState<CollaborationDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
-  const [accessoryServices, setAccessoryServices] = useState<string[]>([]);
-  const [paidCollaboration, setPaidCollaboration] = useState(false);
-  const [description, setDescription] = useState('');
-  const [kolbedPartialType, setKolbedPartialType] = useState<KolbedPartialType | null>(null);
-  const [contentQuantity, setContentQuantity] = useState('');
-  const [descriptionError, setDescriptionError] = useState<string | null>(null);
-  const [jollyNames, setJollyNames] = useState<string[]>([]);
   const [acting, setActing] = useState(false);
 
-  useEffect(() => {
-    CollaborationService.getRequestById(requestId)
-      .then((r) => {
-        setRequest(r);
-        if (r) {
-          setDateFrom(r.preferred_dates_from ?? '');
-          setDateTo(r.preferred_dates_to ?? '');
-          setAccessoryServices(r.accessory_services ?? []);
-          setPaidCollaboration(r.paid_collaboration ?? false);
-          setDescription(r.description ?? '');
-          setKolbedPartialType((r.kolbed_partial_type as KolbedPartialType) ?? null);
-          setContentQuantity(r.content_quantity_desired ?? '');
-        }
-      })
-      .catch(() => setRequest(null))
-      .finally(() => setLoading(false));
+  const load = useCallback(async () => {
+    try {
+      setDetail(await CollaborationService.getCollaborationById(requestId));
+    } catch (e) {
+      console.warn('[collab-detail] richiesta non caricata:', (e as Error)?.message);
+      setDetail(null);
+    } finally {
+      setLoading(false);
+    }
   }, [requestId]);
 
   useEffect(() => {
-    if (!request?.request_extras) {
-      setJollyNames([]);
-      return;
-    }
-    const raw = request.request_extras as CollaborationRequestExtras | Record<string, unknown>;
-    const ids = Array.isArray((raw as { selected_jolly_ids?: string[] }).selected_jolly_ids)
-      ? (raw as { selected_jolly_ids: string[] }).selected_jolly_ids
-      : [];
-    if (ids.length === 0) {
-      setJollyNames([]);
-      return;
-    }
-    ProfilesService.getProfilesByIds(ids)
-      .then((list) => setJollyNames(list.map((p) => p.full_name || p.username || 'Jolly')))
-      .catch(() => setJollyNames([]));
-  }, [request?.request_extras, request?.id]);
+    load();
+  }, [load]);
 
-  const toggleAccessory = (key: string) => {
-    setAccessoryServices((prev) =>
-      prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]
+  const openWebsite = () => {
+    Linking.openURL(CollaborationService.websiteUrl(requestId)).catch(() =>
+      Alert.alert(t('common.error'), texts.openError)
     );
   };
 
-  const handleSave = async () => {
-    if (!request || !profile?.id || profile.id !== request.host_id) return;
-    const desc = description.slice(0, MAX_DESCRIPTION);
-    if (desc && containsLink(desc)) {
-      setDescriptionError(t('collabRequestDetail.descriptionNoLinks'));
-      return;
-    }
-    setDescriptionError(null);
-    setSaving(true);
+  const respond = async (action: Extract<CollaborationAction, 'accept' | 'reject'>) => {
+    if (acting) return;
+    setActing(true);
     try {
-      const details: CollaborationRequestDetails = {
-        preferred_dates_from: dateFrom || undefined,
-        preferred_dates_to: dateTo || undefined,
-        accessory_services: accessoryServices.length ? accessoryServices : undefined,
-        paid_collaboration: paidCollaboration,
-        description: desc || undefined,
-        kolbed_partial_type: kolbedPartialType ?? undefined,
-        content_quantity_desired: contentQuantity || undefined,
-      };
-      await CollaborationService.updateRequestDetails(requestId, profile.id, details);
-      Alert.alert('', t('collabRequestDetail.saved'));
+      await CollaborationService.performAction(requestId, action);
+      if (action === 'accept') await refreshProfile?.();
+      navigation.goBack();
     } catch (e) {
-      Alert.alert(t('common.error'), (e as Error).message);
+      Alert.alert(t('common.error'), (e as Error)?.message || t('common.error'));
     } finally {
-      setSaving(false);
+      setActing(false);
     }
   };
 
@@ -146,6 +128,28 @@ export default function HostCollaborationRequestDetailScreen({
   const secondary = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
   const cardBg = isDark ? theme.colors.dark.card : theme.colors.light.card;
 
+  const header = (
+    <View style={styles.header}>
+      <TouchableOpacity onPress={() => navigation.goBack()}>
+        <Ionicons name="arrow-back" size={24} color={textColor} />
+      </TouchableOpacity>
+      <Text style={[styles.headerTitle, { color: textColor }]} numberOfLines={1}>
+        {t('collabRequestDetail.title')}
+      </Text>
+      <View style={styles.headerRight} />
+    </View>
+  );
+
+  const websiteBox = (
+    <View style={[styles.card, { backgroundColor: cardBg }]}>
+      <Text style={[styles.sectionLabel, { color: textColor }]}>{texts.manageTitle}</Text>
+      <Text style={[styles.hint, { color: secondary }]}>{texts.manageBody}</Text>
+      <Button variant="outline" onPress={openWebsite} style={styles.websiteButton}>
+        {texts.openWebsite}
+      </Button>
+    </View>
+  );
+
   if (loading) {
     return (
       <View style={[styles.centered, { backgroundColor: bg }]}>
@@ -153,250 +157,107 @@ export default function HostCollaborationRequestDetailScreen({
       </View>
     );
   }
-  if (!request) {
+  if (!detail) {
     return (
       <SafeAreaView style={[styles.container, { backgroundColor: bg }]} edges={['top']}>
-        <View style={styles.header}>
-          <TouchableOpacity onPress={() => navigation.goBack()}>
-            <Ionicons name="arrow-back" size={24} color={textColor} />
-          </TouchableOpacity>
-          <Text style={[styles.headerTitle, { color: textColor }]}>{t('collabRequestDetail.title')}</Text>
-          <View style={styles.headerRight} />
-        </View>
-        <View style={styles.centered}>
-          <Text style={[styles.emptyText, { color: secondary }]}>{t('common.error')}</Text>
-        </View>
+        {header}
+        <ScrollView style={styles.scroll} contentContainerStyle={styles.content}>
+          <Text style={[styles.emptyText, { color: secondary }]}>{texts.loadError}</Text>
+          {websiteBox}
+        </ScrollView>
       </SafeAreaView>
     );
   }
 
-  const creator = request.creator;
-  const pendingFromCreator =
-    request.initiated_by === 'creator' && request.status === 'pending' && profile?.id === request.host_id;
-  const extras = (request.request_extras || {}) as CollaborationRequestExtras;
+  const { collab, viewer } = detail;
+  const counterpart = viewer.role === 'initiator' ? detail.target : detail.initiator;
+  const counterpartRole = (viewer.role === 'initiator' ? collab.target_role : collab.initiator_role) ?? counterpart?.role;
+  const canRespond = CollaborationService.canRespond({ status: collab.status, viewer });
+  const dates =
+    collab.requested_start_date || collab.requested_end_date
+      ? `${collab.requested_start_date ?? '—'} → ${collab.requested_end_date ?? '—'}`
+      : null;
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: bg }]} edges={['top']}>
-      <View style={styles.header}>
-        <TouchableOpacity onPress={() => navigation.goBack()}>
-          <Ionicons name="arrow-back" size={24} color={textColor} />
-        </TouchableOpacity>
-        <Text style={[styles.headerTitle, { color: textColor }]} numberOfLines={1}>
-          {t('collabRequestDetail.title')}
-        </Text>
-        <View style={styles.headerRight} />
-      </View>
-      <ScrollView style={styles.scroll} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-        {pendingFromCreator && (
+      {header}
+      <ScrollView style={styles.scroll} contentContainerStyle={styles.content}>
+        {canRespond && (
           <>
             <Text style={[styles.sectionLabel, { color: textColor }]}>{t('collabRequestDetail.pendingHostActions')}</Text>
-            <Text style={[styles.hintSmall, { color: secondary }]}>{t('collabRequestDetail.counterYellowHint')}</Text>
+            {/* Rifiuta / Accetta via API del sito. Fase 2: controproposta gialla (oggi dal sito) */}
             <View style={styles.hostActionRow}>
               <TouchableOpacity
                 style={[styles.hostActBtn, { backgroundColor: '#FF3B30' }]}
                 disabled={acting}
-                onPress={async () => {
-                  if (!profile?.id) return;
-                  setActing(true);
-                  try {
-                    await CollaborationService.hostRejectCollaborationRequest(request.id, profile.id);
-                    navigation.goBack();
-                  } catch (e) {
-                    Alert.alert(t('common.error'), (e as Error).message);
-                  } finally {
-                    setActing(false);
-                  }
-                }}
+                onPress={() => respond('reject')}
+                accessibilityLabel={t('dashboard.reject')}
               >
                 <Ionicons name="close" size={22} color="#fff" />
               </TouchableOpacity>
               <TouchableOpacity
-                style={[styles.hostActBtn, { backgroundColor: '#FFCC00' }]}
-                disabled={acting}
-                onPress={() => {
-                  Alert.alert(
-                    t('collabRequestDetail.pendingHostActions'),
-                    undefined,
-                    [
-                      {
-                        text: t('collabRequestDetail.kolbedHalfCoverage'),
-                        onPress: async () => {
-                          if (!profile?.id) return;
-                          setActing(true);
-                          try {
-                            await CollaborationService.hostCounterOfferCollaboration(request.id, profile.id, 'half_coverage');
-                            navigation.goBack();
-                          } catch (e) {
-                            Alert.alert(t('common.error'), (e as Error).message);
-                          } finally {
-                            setActing(false);
-                          }
-                        },
-                      },
-                      {
-                        text: t('collabRequestDetail.kolbed50Discount'),
-                        onPress: async () => {
-                          if (!profile?.id) return;
-                          setActing(true);
-                          try {
-                            await CollaborationService.hostCounterOfferCollaboration(request.id, profile.id, '50_discount');
-                            navigation.goBack();
-                          } catch (e) {
-                            Alert.alert(t('common.error'), (e as Error).message);
-                          } finally {
-                            setActing(false);
-                          }
-                        },
-                      },
-                      { text: t('common.cancel'), style: 'cancel' },
-                    ]
-                  );
-                }}
-              >
-                <Ionicons name="remove-outline" size={24} color="#333" />
-              </TouchableOpacity>
-              <TouchableOpacity
                 style={[styles.hostActBtn, { backgroundColor: '#34C759' }]}
                 disabled={acting}
-                onPress={async () => {
-                  if (!profile?.id) return;
-                  setActing(true);
-                  try {
-                    await CollaborationService.hostAcceptCollaborationRequest(request.id, profile.id);
-                    navigation.goBack();
-                  } catch (e) {
-                    Alert.alert(t('common.error'), (e as Error).message);
-                  } finally {
-                    setActing(false);
-                  }
-                }}
+                onPress={() => respond('accept')}
+                accessibilityLabel={t('dashboard.accept')}
               >
-                <Ionicons name="checkmark" size={24} color="#fff" />
+                {acting ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Ionicons name="checkmark" size={24} color="#fff" />
+                )}
               </TouchableOpacity>
-            </View>
-
-            <View style={[styles.summaryCard, { backgroundColor: cardBg, marginBottom: theme.spacing.lg }]}>
-              <Text style={[styles.sectionLabel, { color: textColor, marginBottom: 8 }]}>
-                {t('collabRequestDetail.creatorRequestSummary')}
-              </Text>
-              {extras.cover_flights ? (
-                <Text style={{ color: textColor, marginBottom: 6 }}>✓ {t('collabRequestDetail.coverFlightsYes')}</Text>
-              ) : null}
-              {jollyNames.length > 0 ? (
-                <Text style={{ color: secondary, marginBottom: 6 }}>
-                  {t('collabRequestDetail.selectedJollies')}: {jollyNames.join(', ')}
-                </Text>
-              ) : null}
-              {extras.notes ? (
-                <Text style={{ color: textColor }}>{extras.notes}</Text>
-              ) : null}
             </View>
           </>
         )}
 
-        {/* Creator/Jolly summary */}
+        {/* Controparte (creator / jolly) */}
         <View style={[styles.summaryCard, { backgroundColor: cardBg }]}>
-          <Avatar uri={creator?.avatar_url} size={64} />
+          <Avatar uri={counterpart?.avatar_url} size={64} />
           <View style={styles.summaryInfo}>
             <Text style={[styles.summaryName, { color: textColor }]} numberOfLines={1}>
-              {creator?.full_name || creator?.username || '—'}
+              {counterpart?.full_name || counterpart?.username || '—'}
             </Text>
             <Text style={[styles.summaryRole, { color: secondary }]}>
-              {creator?.role === 'creator' ? 'Creator' : 'Jolly'}
-              {creator?.role === 'creator' && (creator?.followers_count ?? 0) > 0
-                ? ` · ${(creator.followers_count ?? 0) >= 1000 ? `${((creator.followers_count ?? 0) / 1000).toFixed(1)}K` : creator.followers_count} follower`
-                : ''}
+              {roleLabel(counterpartRole, t)} · {collaborationStatusLabel(collab.status, locale)}
             </Text>
           </View>
         </View>
 
-        <Text style={[styles.sectionLabel, { color: secondary }]}>{t('collabRequestDetail.preferredDates')}</Text>
-        <View style={styles.row}>
-          <Input
-            containerStyle={styles.halfInput}
-            placeholder={t('collabRequestDetail.from')}
-            value={dateFrom}
-            onChangeText={setDateFrom}
-            style={{ color: textColor }}
-            placeholderTextColor={secondary}
-          />
-          <Input
-            containerStyle={styles.halfInput}
-            placeholder={t('collabRequestDetail.to')}
-            value={dateTo}
-            onChangeText={setDateTo}
-            style={{ color: textColor }}
-            placeholderTextColor={secondary}
-          />
+        {/* Dati della richiesta (sola lettura) */}
+        <View style={[styles.card, { backgroundColor: cardBg }]}>
+          <Text style={[styles.fieldLabel, { color: secondary }]}>{texts.status}</Text>
+          <Text style={[styles.fieldValue, { color: textColor }]}>{collaborationStatusLabel(collab.status, locale)}</Text>
+          {collab.goal ? (
+            <>
+              <Text style={[styles.fieldLabel, { color: secondary }]}>{texts.goal}</Text>
+              <Text style={[styles.fieldValue, { color: textColor }]}>{collab.goal}</Text>
+            </>
+          ) : null}
+          {dates ? (
+            <>
+              <Text style={[styles.fieldLabel, { color: secondary }]}>{t('collabRequestDetail.preferredDates')}</Text>
+              <Text style={[styles.fieldValue, { color: textColor }]}>{dates}</Text>
+            </>
+          ) : null}
+          {collab.requested_nights ? (
+            <>
+              <Text style={[styles.fieldLabel, { color: secondary }]}>{texts.nights}</Text>
+              <Text style={[styles.fieldValue, { color: textColor }]}>{collab.requested_nights}</Text>
+            </>
+          ) : null}
+          {collab.offer_covers_travel_costs ? (
+            <Text style={[styles.fieldValue, { color: textColor }]}>✓ {texts.travelCovered}</Text>
+          ) : null}
+          {collab.message ? (
+            <>
+              <Text style={[styles.fieldLabel, { color: secondary }]}>{texts.message}</Text>
+              <Text style={[styles.fieldValue, { color: textColor }]}>{collab.message}</Text>
+            </>
+          ) : null}
         </View>
 
-        <Text style={[styles.sectionLabel, { color: secondary }]}>{t('collabRequestDetail.accessoryServices')}</Text>
-        <View style={styles.chipsRow}>
-          {ACCESSORY_OPTIONS.map((opt) => (
-            <TouchableOpacity
-              key={opt.key}
-              style={[
-                styles.chip,
-                { backgroundColor: accessoryServices.includes(opt.key) ? theme.colors.primary.blue : cardBg, borderColor: secondary },
-              ]}
-              onPress={() => toggleAccessory(opt.key)}
-            >
-              <Text style={[styles.chipText, { color: accessoryServices.includes(opt.key) ? '#fff' : textColor }]}>
-                {t(opt.labelKey)}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-
-        <View style={styles.switchRow}>
-          <Text style={[styles.switchLabel, { color: textColor }]}>{t('collabRequestDetail.paidCollaboration')}</Text>
-          <Switch value={paidCollaboration} onValueChange={setPaidCollaboration} trackColor={{ false: secondary, true: theme.colors.primary.blue }} thumbColor="#fff" />
-        </View>
-        <Text style={[styles.hint, { color: secondary }]}>{t('collabRequestDetail.paidCollaborationHint')}</Text>
-
-        <Text style={[styles.sectionLabel, { color: secondary }]}>{t('collabRequestDetail.description')}</Text>
-        <Input
-          multiline
-          numberOfLines={4}
-          placeholder={t('collabRequestDetail.descriptionPlaceholder')}
-          value={description}
-          onChangeText={(v) => { setDescription(v.slice(0, MAX_DESCRIPTION)); setDescriptionError(null); }}
-          error={descriptionError ?? undefined}
-          helperText={`${description.length}/${MAX_DESCRIPTION}. ${t('collabRequestDetail.descriptionNoLinks')}`}
-          style={{ color: textColor }}
-          placeholderTextColor={secondary}
-        />
-
-        <Text style={[styles.sectionLabel, { color: secondary }]}>{t('collabRequestDetail.kolbedPartial')}</Text>
-        <View style={styles.chipsRow}>
-          {KOLBED_PARTIAL_OPTIONS.map((opt) => (
-            <TouchableOpacity
-              key={opt.value}
-              style={[
-                styles.chip,
-                { backgroundColor: kolbedPartialType === opt.value ? theme.colors.primary.blue : cardBg, borderColor: secondary },
-              ]}
-              onPress={() => setKolbedPartialType(opt.value)}
-            >
-              <Text style={[styles.chipText, { color: kolbedPartialType === opt.value ? '#fff' : textColor }]}>
-                {t(opt.labelKey)}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-
-        <Text style={[styles.sectionLabel, { color: secondary }]}>{t('collabRequestDetail.contentQuantity')}</Text>
-        <Input
-          placeholder={t('collabRequestDetail.contentQuantityPlaceholder')}
-          value={contentQuantity}
-          onChangeText={setContentQuantity}
-          style={{ color: textColor }}
-          placeholderTextColor={secondary}
-        />
-
-        <Button onPress={handleSave} loading={saving} style={styles.saveButton}>
-          {t('collabRequestDetail.save')}
-        </Button>
+        {websiteBox}
       </ScrollView>
     </SafeAreaView>
   );
@@ -416,34 +277,28 @@ const styles = StyleSheet.create({
   headerRight: { width: 24 },
   scroll: { flex: 1 },
   content: { padding: theme.spacing.screenPadding, paddingBottom: theme.spacing['3xl'] },
-  emptyText: { ...theme.typography.body },
+  emptyText: { ...theme.typography.body, marginBottom: theme.spacing.lg },
   summaryCard: {
     flexDirection: 'row',
     alignItems: 'center',
     padding: theme.spacing.lg,
     borderRadius: theme.borderRadius.lg,
-    marginBottom: theme.spacing.xl,
+    marginBottom: theme.spacing.lg,
     gap: theme.spacing.md,
   },
   summaryInfo: { flex: 1 },
   summaryName: { ...theme.typography.title3, fontWeight: '600' },
   summaryRole: { ...theme.typography.caption1, marginTop: 2 },
-  sectionLabel: { ...theme.typography.subheadline, fontWeight: '600', marginBottom: theme.spacing.sm },
-  row: { flexDirection: 'row', gap: theme.spacing.sm, marginBottom: theme.spacing.md },
-  halfInput: { flex: 1 },
-  chipsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.spacing.sm, marginBottom: theme.spacing.md },
-  chip: {
-    paddingHorizontal: theme.spacing.md,
-    paddingVertical: theme.spacing.sm,
-    borderRadius: theme.borderRadius.full,
-    borderWidth: 1,
+  card: {
+    padding: theme.spacing.lg,
+    borderRadius: theme.borderRadius.lg,
+    marginBottom: theme.spacing.lg,
   },
-  chipText: { ...theme.typography.subheadline },
-  switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: theme.spacing.xs },
-  switchLabel: { ...theme.typography.body, flex: 1 },
+  sectionLabel: { ...theme.typography.subheadline, fontWeight: '600', marginBottom: theme.spacing.sm },
+  fieldLabel: { ...theme.typography.caption1, marginTop: theme.spacing.sm },
+  fieldValue: { ...theme.typography.body, marginTop: 2 },
   hint: { ...theme.typography.caption1, marginBottom: theme.spacing.md },
-  saveButton: { marginTop: theme.spacing.xl },
-  hintSmall: { ...theme.typography.caption1, marginBottom: theme.spacing.sm },
+  websiteButton: { marginTop: theme.spacing.xs },
   hostActionRow: {
     flexDirection: 'row',
     justifyContent: 'center',

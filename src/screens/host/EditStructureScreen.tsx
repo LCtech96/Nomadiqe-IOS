@@ -1,7 +1,16 @@
 /**
  * Edit Structure Screen
- * Modifica dati struttura: nome, camere, posti letto, servizi, paese, prezzo, sconti.
- * L'host può anche eliminare la struttura.
+ * Modifica dati struttura: nome, descrizione, indirizzo, ospiti, camere, bagni, servizi,
+ * prezzo e visibilità. L'host può anche eliminare la struttura.
+ *
+ * Fase 1 (backend di produzione): salvataggio con POST /api/properties/update e
+ * eliminazione con DELETE /api/properties/delete (PropertiesService; il servizio reinvia
+ * anche i campi non modificati perché la route li sovrascrive).
+ * Servizi: in produzione properties.amenities contiene le etichette del sito ("WiFi",
+ * "Cucina", ...): si convertono con AMENITY_DB_VALUES e i valori senza equivalente
+ * nell'app vengono conservati.
+ * Fase 2: posti letto (non accettati dalla route), tipo offerta KOL&BED e sconti per
+ * soggiorni lunghi (colonne assenti in produzione): per ora dal sito.
  */
 
 import React, { useState, useEffect } from 'react';
@@ -14,6 +23,9 @@ import {
   TextInput,
   Alert,
   ActivityIndicator,
+  Switch,
+  KeyboardAvoidingView,
+  Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -22,15 +34,19 @@ import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { PropertiesService } from '../../services/properties.service';
+import {
+  PropertiesService,
+  propertyDisplayName,
+  type ProductionProperty,
+} from '../../services/properties.service';
 import {
   AMENITIES_REQUESTED,
   AMENITIES_INTEREST,
   AMENITIES_SECURITY,
+  AMENITY_DB_VALUES,
+  amenitiesToDbValues,
   type AmenityKey,
 } from '../../constants/propertyOnboarding';
-import { STRUCTURE_OPPORTUNITIES, type StructureOpportunity } from '../../constants/creator';
-import type { Property } from '../../types/property';
 import type { ProfileScreenProps } from '../../types/navigation';
 
 function StepperRow({
@@ -100,11 +116,26 @@ function AmenityChip({
   );
 }
 
-const DISCOUNT_5_OPTIONS = [
-  { value: 5, label: '5%' },
-  { value: 10, label: '10%' },
-  { value: -1, label: 'Personalizzato' },
-] as const;
+const ALL_AMENITIES: AmenityKey[] = [...AMENITIES_REQUESTED, ...AMENITIES_INTEREST, ...AMENITIES_SECURITY];
+const DESCRIPTION_MAX = 1000; // PROPERTY_DESCRIPTION_MAX del sito
+
+/** Valori DB → chiavi dell'app selezionate (accetta anche le chiavi legacy salvate dall'app). */
+function amenityKeysFromDb(values: readonly string[]): AmenityKey[] {
+  const lower = new Set(values.map((v) => v.trim().toLowerCase()));
+  return ALL_AMENITIES.filter(
+    (key) => lower.has(AMENITY_DB_VALUES[key].toLowerCase()) || lower.has(key.toLowerCase())
+  );
+}
+
+/** Valori DB che non corrispondono a nessuna chiave dell'app (servizi impostati dal sito): da conservare. */
+function unmappedAmenities(values: readonly string[]): string[] {
+  const known = new Set<string>();
+  ALL_AMENITIES.forEach((key) => {
+    known.add(AMENITY_DB_VALUES[key].toLowerCase());
+    known.add(key.toLowerCase());
+  });
+  return values.filter((v) => !known.has(v.trim().toLowerCase()));
+}
 
 export default function EditStructureScreen({
   navigation,
@@ -113,20 +144,21 @@ export default function EditStructureScreen({
   const { propertyId } = route.params;
   const { isDark } = useTheme();
   const { t } = useI18n();
-  const [property, setProperty] = useState<Property | null>(null);
+  const [property, setProperty] = useState<ProductionProperty | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
-  const [title, setTitle] = useState('');
-  const [bedrooms, setBedrooms] = useState(1);
-  const [beds, setBeds] = useState(1);
-  const [amenities, setAmenities] = useState<string[]>([]);
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [address, setAddress] = useState('');
+  const [city, setCity] = useState('');
   const [country, setCountry] = useState('');
-  const [basePrice, setBasePrice] = useState('');
-  const [discount5Option, setDiscount5Option] = useState<5 | 10 | -1>(5);
-  const [discount5Custom, setDiscount5Custom] = useState('');
-  const [discount14, setDiscount14] = useState('');
-  const [offerType, setOfferType] = useState<StructureOpportunity | null>('basic');
+  const [maxGuests, setMaxGuests] = useState(1);
+  const [bedrooms, setBedrooms] = useState(1);
+  const [bathrooms, setBathrooms] = useState(1);
+  const [amenities, setAmenities] = useState<AmenityKey[]>([]);
+  const [price, setPrice] = useState('');
+  const [isActive, setIsActive] = useState(true);
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
@@ -134,28 +166,30 @@ export default function EditStructureScreen({
   const cardBg = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)';
 
   useEffect(() => {
-    PropertiesService.getProperty(propertyId).then((p) => {
-      if (p) {
+    let cancelled = false;
+    PropertiesService.getProperty(propertyId)
+      .then((p) => {
+        if (cancelled || !p) return;
         setProperty(p);
-        setTitle(p.title || '');
+        setName(propertyDisplayName(p));
+        setDescription(p.description ?? '');
+        setAddress(p.address ?? '');
+        setCity(p.city ?? '');
+        setCountry(p.country ?? '');
+        setMaxGuests(p.max_guests || 1);
         setBedrooms(p.bedrooms ?? 1);
-        setBeds(p.beds ?? 1);
-        setAmenities(p.amenities ?? []);
-        setCountry(p.country || 'IT');
-        setBasePrice(p.base_price_per_night != null ? String(p.base_price_per_night) : '');
-        const d5 = p.discount_5_nights_percent;
-        if (d5 == null) setDiscount5Option(-1);
-        else if (d5 === 5) setDiscount5Option(5);
-        else if (d5 === 10) setDiscount5Option(10);
-        else {
-          setDiscount5Option(-1);
-          setDiscount5Custom(String(d5));
-        }
-        setDiscount14(p.discount_14_nights_percent != null ? String(p.discount_14_nights_percent) : '');
-        setOfferType((p.offer_type as StructureOpportunity) ?? 'basic');
-      }
-      setLoading(false);
-    });
+        setBathrooms(p.bathrooms ?? 1);
+        setAmenities(amenityKeysFromDb(p.amenities ?? []));
+        const current = p.price_per_night ?? p.base_price_per_night;
+        setPrice(current ? String(current) : '');
+        setIsActive(p.is_active !== false);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [propertyId]);
 
   const toggleAmenity = (key: AmenityKey) => {
@@ -164,44 +198,37 @@ export default function EditStructureScreen({
     );
   };
 
-  const getDiscount5Value = (): number | null => {
-    if (discount5Option === 5) return 5;
-    if (discount5Option === 10) return 10;
-    const v = parseFloat(discount5Custom.replace(',', '.'));
-    if (Number.isNaN(v) || v < 0 || v > 100) return null;
-    return v;
-  };
-
-  const getDiscount14Value = (): number | null => {
-    const v = parseFloat(discount14.replace(',', '.'));
-    if (discount14.trim() === '' || Number.isNaN(v) || v < 0 || v > 100) return null;
-    return v;
-  };
-
   const handleSave = async () => {
     if (!property?.id) return;
-    const price = parseFloat(basePrice.replace(',', '.'));
-    if (Number.isNaN(price) || price < 0) {
-      Alert.alert('Errore', 'Inserisci un prezzo valido.');
+    const priceValue = parseFloat(price.replace(',', '.'));
+    if (Number.isNaN(priceValue) || priceValue <= 0) {
+      Alert.alert('Errore', 'Inserisci un prezzo a notte valido.');
+      return;
+    }
+    if (name.trim().length < 2 || !address.trim() || !city.trim() || !country.trim()) {
+      Alert.alert('Errore', 'Nome, indirizzo, città e paese sono obbligatori.');
       return;
     }
     setSaving(true);
     try {
       await PropertiesService.updateProperty(property.id, {
-        title: title.trim() || 'Struttura',
+        name: name.trim(),
+        description: description.trim() || null,
+        address: address.trim(),
+        city: city.trim(),
+        country: country.trim(),
+        price_per_night: priceValue,
+        max_guests: maxGuests,
         bedrooms,
-        beds,
-        amenities,
-        country: country.trim() || 'IT',
-        base_price_per_night: price,
-        discount_5_nights_percent: getDiscount5Value(),
-        discount_14_nights_percent: getDiscount14Value(),
-        offer_type: offerType,
+        bathrooms,
+        amenities: [...unmappedAmenities(property.amenities ?? []), ...amenitiesToDbValues(amenities)],
+        is_active: isActive,
       });
       Alert.alert('Salvato', 'Modifiche salvate.');
       navigation.goBack();
     } catch (e) {
-      Alert.alert('Errore', 'Impossibile salvare.');
+      const msg = (e as { message?: unknown })?.message;
+      Alert.alert('Errore', typeof msg === 'string' && msg.trim() ? msg : 'Impossibile salvare.');
     } finally {
       setSaving(false);
     }
@@ -209,6 +236,7 @@ export default function EditStructureScreen({
 
   const handleDelete = () => {
     if (!property?.id) return;
+    const id = property.id;
     Alert.alert(
       'Elimina struttura',
       'Sei sicuro? Questa azione non si può annullare. Verranno eliminati anche foto, calendario e dati collegati.',
@@ -219,11 +247,11 @@ export default function EditStructureScreen({
           style: 'destructive',
           onPress: async () => {
             try {
-              await PropertiesService.deleteProperty(property.id);
-              navigation.getParent()?.goBack();
+              await PropertiesService.deleteProperty(id);
               navigation.navigate('Profile');
             } catch (e) {
-              Alert.alert('Errore', 'Impossibile eliminare la struttura.');
+              const msg = (e as { message?: unknown })?.message;
+              Alert.alert('Errore', typeof msg === 'string' && msg.trim() ? msg : 'Impossibile eliminare la struttura.');
             }
           },
         },
@@ -266,150 +294,149 @@ export default function EditStructureScreen({
         <View style={styles.headerRight} />
       </View>
 
-      <ScrollView
-        style={styles.scroll}
-        contentContainerStyle={styles.scrollContent}
-        showsVerticalScrollIndicator={false}
-      >
-        <Text style={[styles.label, { color: secondary }]}>{t('propertyOnboarding.step2PropertyName')}</Text>
-        <TextInput
-          style={[styles.input, { backgroundColor: cardBg, color: textColor }]}
-          placeholder={t('propertyOnboarding.step2PropertyNamePlaceholder')}
-          placeholderTextColor={secondary}
-          value={title}
-          onChangeText={setTitle}
-        />
-
-        <Text style={[styles.label, { color: secondary }]}>{t('propertyOnboarding.bedrooms')}</Text>
-        <StepperRow
-          label={t('propertyOnboarding.bedrooms')}
-          value={bedrooms}
-          onChange={setBedrooms}
-          min={0}
-          max={20}
-          textColor={textColor}
-          secondary={secondary}
-        />
-
-        <Text style={[styles.label, { color: secondary }]}>Posti letto</Text>
-        <StepperRow
-          label="Posti letto"
-          value={beds}
-          onChange={setBeds}
-          min={1}
-          max={30}
-          textColor={textColor}
-          secondary={secondary}
-        />
-
-        <Text style={[styles.sectionTitle, { color: textColor }]}>Servizi</Text>
-        <View style={styles.amenityGrid}>
-          {[...AMENITIES_REQUESTED, ...AMENITIES_INTEREST, ...AMENITIES_SECURITY].map((key) => (
-            <AmenityChip
-              key={key}
-              id={key}
-              selected={amenities.includes(key)}
-              onToggle={() => toggleAmenity(key)}
-              textColor={textColor}
-              cardBg={cardBg}
-              t={t}
-            />
-          ))}
-        </View>
-
-        <Text style={[styles.label, { color: secondary }]}>{t('propertyOnboarding.step2Country')}</Text>
-        <TextInput
-          style={[styles.input, { backgroundColor: cardBg, color: textColor }]}
-          placeholder={t('propertyOnboarding.step2CountryPlaceholder')}
-          placeholderTextColor={secondary}
-          value={country}
-          onChangeText={setCountry}
-          autoCapitalize="characters"
-          maxLength={3}
-        />
-
-        <Text style={[styles.sectionTitle, { color: textColor }]}>Tipo offerta KOL&BED</Text>
-        <Text style={[styles.hint, { color: secondary }]}>
-          Determina quali creator (in base alle opportunità approvate) possono vedere questa struttura.
-        </Text>
-        <View style={styles.amenityGrid}>
-          {STRUCTURE_OPPORTUNITIES.map((opt) => (
-            <TouchableOpacity
-              key={opt.value}
-              style={[
-                styles.amenityChip,
-                {
-                  backgroundColor: offerType === opt.value ? theme.colors.primary.blue : cardBg,
-                  borderWidth: offerType === opt.value ? 2 : 1,
-                  borderColor: offerType === opt.value ? theme.colors.primary.blue : 'transparent',
-                },
-              ]}
-              onPress={() => setOfferType(opt.value)}
-            >
-              <Text style={[styles.amenityChipText, { color: offerType === opt.value ? '#fff' : textColor }]} numberOfLines={2}>
-                {t(opt.labelKey as keyof typeof t)}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-
-        <Text style={[styles.label, { color: secondary }]}>Prezzo a notte (€)</Text>
-        <TextInput
-          style={[styles.input, { backgroundColor: cardBg, color: textColor }]}
-          placeholder="Es. 120"
-          placeholderTextColor={secondary}
-          value={basePrice}
-          onChangeText={setBasePrice}
-          keyboardType="decimal-pad"
-        />
-
-        <Text style={[styles.sectionTitle, { color: textColor }]}>Sconto per soggiorni superiori a 5 notti</Text>
-        <View style={styles.discountRow}>
-          {DISCOUNT_5_OPTIONS.map((opt) => (
-            <TouchableOpacity
-              key={opt.value}
-              style={[
-                styles.discountChip,
-                { backgroundColor: discount5Option === opt.value ? theme.colors.primary.blue : cardBg, borderColor: discount5Option === opt.value ? theme.colors.primary.blue : 'transparent' },
-              ]}
-              onPress={() => setDiscount5Option(opt.value)}
-            >
-              <Text style={[styles.discountChipText, { color: discount5Option === opt.value ? '#fff' : textColor }]}>
-                {opt.label}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-        {discount5Option === -1 && (
+      <KeyboardAvoidingView style={styles.scroll} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <ScrollView
+          style={styles.scroll}
+          contentContainerStyle={styles.scrollContent}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+        >
+          <Text style={[styles.label, { color: secondary }]}>{t('propertyOnboarding.step2PropertyName')}</Text>
           <TextInput
-            style={[styles.input, { backgroundColor: cardBg, color: textColor, marginTop: 8 }]}
-            placeholder="% (es. 15)"
+            style={[styles.input, { backgroundColor: cardBg, color: textColor }]}
+            placeholder={t('propertyOnboarding.step2PropertyNamePlaceholder')}
             placeholderTextColor={secondary}
-            value={discount5Custom}
-            onChangeText={setDiscount5Custom}
+            value={name}
+            onChangeText={setName}
+            maxLength={120}
+          />
+
+          <Text style={[styles.label, { color: secondary }]}>Descrizione</Text>
+          <TextInput
+            style={[styles.input, styles.inputMultiline, { backgroundColor: cardBg, color: textColor }]}
+            placeholder="Descrivi la struttura"
+            placeholderTextColor={secondary}
+            value={description}
+            onChangeText={setDescription}
+            maxLength={DESCRIPTION_MAX}
+            multiline
+          />
+
+          <Text style={[styles.label, { color: secondary }]}>
+            {t('propertyOnboarding.step2Address', { defaultValue: 'Indirizzo (via e numero civico)' })}
+          </Text>
+          <TextInput
+            style={[styles.input, { backgroundColor: cardBg, color: textColor }]}
+            placeholder={t('propertyOnboarding.step2AddressPlaceholder', { defaultValue: 'Es. Via Roma 10' })}
+            placeholderTextColor={secondary}
+            value={address}
+            onChangeText={setAddress}
+            maxLength={200}
+          />
+
+          <Text style={[styles.label, { color: secondary }]}>{t('propertyOnboarding.step2City')}</Text>
+          <TextInput
+            style={[styles.input, { backgroundColor: cardBg, color: textColor }]}
+            placeholder={t('propertyOnboarding.step2CityPlaceholder')}
+            placeholderTextColor={secondary}
+            value={city}
+            onChangeText={setCity}
+            autoCapitalize="words"
+            maxLength={120}
+          />
+
+          <Text style={[styles.label, { color: secondary }]}>
+            {t('propertyOnboarding.step2CountryName', { defaultValue: 'Paese' })}
+          </Text>
+          <TextInput
+            style={[styles.input, { backgroundColor: cardBg, color: textColor }]}
+            placeholder="Italia"
+            placeholderTextColor={secondary}
+            value={country}
+            onChangeText={setCountry}
+            autoCapitalize="words"
+            maxLength={120}
+          />
+
+          <Text style={[styles.sectionTitle, { color: textColor }]}>Capienza</Text>
+          <StepperRow
+            label={t('propertyOnboarding.guests')}
+            value={maxGuests}
+            onChange={setMaxGuests}
+            min={1}
+            max={30}
+            textColor={textColor}
+            secondary={secondary}
+          />
+          <StepperRow
+            label={t('propertyOnboarding.bedrooms')}
+            value={bedrooms}
+            onChange={setBedrooms}
+            min={0}
+            max={20}
+            textColor={textColor}
+            secondary={secondary}
+          />
+          <StepperRow
+            label={t('propertyOnboarding.bathrooms')}
+            value={bathrooms}
+            onChange={setBathrooms}
+            min={0}
+            max={20}
+            textColor={textColor}
+            secondary={secondary}
+          />
+
+          <Text style={[styles.sectionTitle, { color: textColor }]}>Servizi</Text>
+          <View style={styles.amenityGrid}>
+            {ALL_AMENITIES.map((key) => (
+              <AmenityChip
+                key={key}
+                id={key}
+                selected={amenities.includes(key)}
+                onToggle={() => toggleAmenity(key)}
+                textColor={textColor}
+                cardBg={cardBg}
+                t={t}
+              />
+            ))}
+          </View>
+
+          <Text style={[styles.label, { color: secondary }]}>Prezzo a notte (€)</Text>
+          <TextInput
+            style={[styles.input, { backgroundColor: cardBg, color: textColor }]}
+            placeholder="Es. 120"
+            placeholderTextColor={secondary}
+            value={price}
+            onChangeText={(v) => setPrice(v.replace(/[^0-9,.]/g, ''))}
             keyboardType="decimal-pad"
           />
-        )}
 
-        <Text style={[styles.sectionTitle, { color: textColor }]}>Sconto per soggiorni superiori a 2 settimane (%)</Text>
-        <TextInput
-          style={[styles.input, { backgroundColor: cardBg, color: textColor }]}
-          placeholder="Es. 20 (personalizzato)"
-          placeholderTextColor={secondary}
-          value={discount14}
-          onChangeText={setDiscount14}
-          keyboardType="decimal-pad"
-        />
+          <View style={[styles.switchRow, { backgroundColor: cardBg }]}>
+            <View style={styles.switchText}>
+              <Text style={[styles.switchLabel, { color: textColor }]}>Struttura attiva</Text>
+              <Text style={[styles.hint, { color: secondary }]}>
+                Se disattivata non è visibile a viaggiatori e creator.
+              </Text>
+            </View>
+            <Switch value={isActive} onValueChange={setIsActive} />
+          </View>
 
-        <Button onPress={handleSave} disabled={saving} style={styles.saveBtn}>
-          {saving ? <ActivityIndicator size="small" color="#fff" /> : t('common.save')}
-        </Button>
+          {/* Fase 2: posti letto, tipo offerta KOL&BED e sconti per soggiorni lunghi → dal sito */}
+          <Text style={[styles.hint, { color: secondary, marginTop: 16 }]}>
+            Foto, video, calendario e prezzi per data si gestiscono dalla schermata della struttura e dal sito.
+          </Text>
 
-        <TouchableOpacity style={styles.deleteBtn} onPress={handleDelete}>
-          <Ionicons name="trash-outline" size={22} color={theme.colors.error} />
-          <Text style={[styles.deleteBtnText, { color: theme.colors.error }]}>Elimina struttura</Text>
-        </TouchableOpacity>
-      </ScrollView>
+          <Button onPress={handleSave} disabled={saving} style={styles.saveBtn}>
+            {saving ? <ActivityIndicator size="small" color="#fff" /> : t('common.save')}
+          </Button>
+
+          <TouchableOpacity style={styles.deleteBtn} onPress={handleDelete}>
+            <Ionicons name="trash-outline" size={22} color={theme.colors.error} />
+            <Text style={[styles.deleteBtnText, { color: theme.colors.error }]}>Elimina struttura</Text>
+          </TouchableOpacity>
+        </ScrollView>
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
@@ -437,7 +464,11 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     ...theme.typography.body,
   },
+  inputMultiline: { minHeight: 96, textAlignVertical: 'top' },
   sectionTitle: { ...theme.typography.headline, fontWeight: '600', marginTop: 24, marginBottom: 12 },
+  switchRow: { flexDirection: 'row', alignItems: 'center', borderRadius: 10, padding: 14, marginTop: 20, gap: 12 },
+  switchText: { flex: 1 },
+  switchLabel: { ...theme.typography.body, fontWeight: '600' },
   hint: { ...theme.typography.caption1, marginBottom: 8 },
   stepperRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
   stepperLabel: { ...theme.typography.body },
@@ -447,9 +478,6 @@ const styles = StyleSheet.create({
   amenityGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   amenityChip: { paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10 },
   amenityChipText: { ...theme.typography.caption1 },
-  discountRow: { flexDirection: 'row', gap: 12, flexWrap: 'wrap' },
-  discountChip: { paddingVertical: 10, paddingHorizontal: 16, borderRadius: 10, borderWidth: 2 },
-  discountChipText: { ...theme.typography.subheadline, fontWeight: '600' },
   saveBtn: { marginTop: 24 },
   deleteBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 32, paddingVertical: 16 },
   deleteBtnText: { ...theme.typography.headline, fontWeight: '600' },

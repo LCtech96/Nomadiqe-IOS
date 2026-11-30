@@ -1,6 +1,9 @@
 /**
  * Request Support Screen
  * Form: dispositivo, tipo richiesta, messaggio, max 5 screenshot
+ *
+ * DISATTIVATA in Fase 1 (non registrata in ProfileStack, sorgente conservato per il porting):
+ * support_tickets* non esistono in produzione; l'assistenza è un link email/sito in Impostazioni.
  */
 
 import React, { useState } from 'react';
@@ -25,7 +28,7 @@ import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
 import { SupportService } from '../../services/support.service';
-import type { ProfileScreenProps } from '../../types/navigation';
+import type { DisabledProfileScreenProps } from '../../types/navigation';
 
 const REQUEST_TYPES = [
   'support.typeTechnical',
@@ -38,7 +41,7 @@ const MAX_SCREENSHOTS = 5;
 
 export default function RequestSupportScreen({
   navigation,
-}: ProfileScreenProps<'RequestSupport'>) {
+}: DisabledProfileScreenProps<'RequestSupport'>) {
   const { user } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();

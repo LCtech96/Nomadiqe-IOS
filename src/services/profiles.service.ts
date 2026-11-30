@@ -1,46 +1,137 @@
 /**
  * Profiles Service
- * Fetch profiles by role, ensure profile exists (per follow, FCM, ecc.)
+ * Profilo dell'utente loggato (via API del sito), profili altrui (colonne pubbliche), follow.
+ *
+ * In produzione `profiles` NON ha SELECT a livello tabella: le colonne con dati
+ * personali (email, telefono, residenza, documenti, Stripe) non sono leggibili
+ * da anon/authenticated, quindi un select('*') dal client FALLISCE.
+ * - Proprio profilo completo → GET /api/profile/me (getMyProfile)
+ * - Modifiche al proprio profilo → API del sito (updateMyProfile)
+ * - Profili altrui → select(PROFILE_PUBLIC_COLUMNS)
  */
 
 import { supabase } from './supabase';
+import { apiGet, apiPost, isApiError } from './api';
 import { containsLink } from '../utils/bio';
 import type { UserProfile } from '../types';
 import type { UserRole } from '../types/user';
 
+/**
+ * Colonne di `profiles` leggibili con la anon key (allineato a lib/profile-columns.ts
+ * del sito / migration 174). Usare SEMPRE questo al posto di '*'.
+ */
+export const PROFILE_PUBLIC_COLUMNS =
+  'id, full_name, username, avatar_url, role, bio, onboarding_completed, ' +
+  'onboarding_step, points, created_at, updated_at, username_changed_at, ' +
+  'total_xp, current_tier, is_legendary_nomad, signup_date, last_activity, ' +
+  'ai_actions_count, host_level, creator_level, presentation_video_url, ' +
+  'creator_verified_at, creator_verified_by, structure_level, profile_hidden, ' +
+  'stripe_onboarding_complete, referral_code, payment_activation_approved, ' +
+  'booking_type, profile_gallery_urls, host_payment_model, ' +
+  'nomadiqe_commission_percent, kol_bed_beta_unlocked, home_city, ' +
+  'nearest_airport_iata, preferred_language, jolly_approval_status, ' +
+  'ql_embed_enabled, dashboard_enabled, home_enabled, explore_enabled, ' +
+  'link_only_path, payment_plan, payment_subscription_status, ' +
+  'payment_subscription_expires_at, invite_cta_enabled, calendar_enabled';
+
+/** Campi accettati da POST /api/profile/update (app/api/profile/update/route.ts del sito). */
+export const PROFILE_API_UPDATABLE_FIELDS = [
+  'full_name',
+  'username',
+  'bio',
+  'avatar_url',
+  'username_changed_at',
+  'presentation_video_url',
+] as const;
+
+/** Ruoli impostabili con POST /api/onboarding/set-role. */
+const SET_ROLE_ROLES: NonNullable<UserRole>[] = ['host', 'creator', 'jolly', 'traveler'];
+
+/** Campi tecnici che non si inviano mai (gestiti dal server). */
+const SILENTLY_SKIPPED_FIELDS = new Set(['id', 'created_at', 'updated_at']);
+
+export interface ProfileUpdateResult {
+  /** Campi richiesti ma NON salvati (nessuna API del sito li accetta / colonne assenti in produzione) */
+  ignoredFields: string[];
+}
+
 export class ProfilesService {
   /**
-   * Assicura che esista una riga in profiles per userId.
-   * Se non esiste, crea un profilo con id, email, full_name (opzionale).
-   * Da chiamare prima di follow, notifiche, ecc. quando l'utente potrebbe essere appena registrato da altro flusso.
+   * Profilo completo dell'utente loggato (anche colonne sensibili) da GET /api/profile/me.
+   * - null se il profilo non esiste ancora (404: lo crea /api/onboarding/set-role)
+   * - lancia ApiError per errori di rete/server/401 (sessione non valida)
+   */
+  static async getMyProfile(signal?: AbortSignal): Promise<UserProfile | null> {
+    try {
+      return await apiGet<UserProfile>('/api/profile/me', undefined, { signal });
+    } catch (err) {
+      if (isApiError(err) && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  /**
+   * Aggiorna il PROPRIO profilo passando dalle API del sito (niente update diretti su `profiles`):
+   * 1. `role` → POST /api/onboarding/set-role (solo se diverso dall'attuale; azzera onboarding_completed)
+   * 2. campi di PROFILE_API_UPDATABLE_FIELDS → POST /api/profile/update
+   *    (per gli host i link in bio vengono messi in approvazione dal server)
+   * 3. `onboarding_completed: true` → POST /api/onboarding/complete
+   * Gli altri campi non sono salvabili: vengono ignorati e restituiti in `ignoredFields`.
+   */
+  static async updateMyProfile(updates: Partial<UserProfile>): Promise<ProfileUpdateResult> {
+    const { role, onboarding_completed, ...rest } = updates;
+    const ignoredFields: string[] = [];
+    const apiPayload: Record<string, unknown> = {};
+
+    for (const [key, value] of Object.entries(rest)) {
+      if (value === undefined || SILENTLY_SKIPPED_FIELDS.has(key)) continue;
+      if ((PROFILE_API_UPDATABLE_FIELDS as readonly string[]).includes(key)) {
+        apiPayload[key] = value;
+      } else {
+        ignoredFields.push(key);
+      }
+    }
+
+    if (role !== undefined) {
+      if (role && SET_ROLE_ROLES.includes(role)) {
+        // set-role riapplica i default (onboarding_completed=false, toggle): chiamarlo solo se il ruolo cambia
+        const current = await ProfilesService.getMyProfile();
+        if (current?.role !== role) {
+          await apiPost('/api/onboarding/set-role', { role });
+        }
+      } else {
+        ignoredFields.push('role');
+      }
+    }
+
+    if (Object.keys(apiPayload).length > 0) {
+      await apiPost('/api/profile/update', apiPayload);
+    }
+
+    if (onboarding_completed === true) {
+      await apiPost('/api/onboarding/complete');
+    } else if (onboarding_completed !== undefined) {
+      ignoredFields.push('onboarding_completed');
+    }
+
+    if (ignoredFields.length > 0) {
+      console.warn('[profiles] campi non salvabili dall\'app (nessuna API del sito), ignorati:', ignoredFields.join(', '));
+    }
+    return { ignoredFields };
+  }
+
+  /**
+   * @deprecated Il client non crea più righe in `profiles` (insert + select('*') fallisce in produzione).
+   * Restituisce il proprio profilo da /api/profile/me, null se non esiste ancora
+   * (verrà creato da POST /api/onboarding/set-role durante l'onboarding).
    */
   static async ensureProfile(
-    userId: string,
-    email: string,
-    fullName?: string | null,
-    username?: string | null
-  ): Promise<UserProfile> {
-    const { data: existing } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', userId)
-      .maybeSingle();
-
-    if (existing) return existing as UserProfile;
-
-    const { data: created, error } = await supabase
-      .from('profiles')
-      .insert({
-        id: userId,
-        email,
-        full_name: fullName ?? null,
-        username: username ?? null,
-      })
-      .select()
-      .single();
-
-    if (error) throw error;
-    return created as UserProfile;
+    _userId?: string,
+    _email?: string,
+    _fullName?: string | null,
+    _username?: string | null
+  ): Promise<UserProfile | null> {
+    return ProfilesService.getMyProfile();
   }
 
   /**
@@ -50,13 +141,13 @@ export class ProfilesService {
     if (ids.length === 0) return [];
     const { data, error } = await supabase
       .from('profiles')
-      .select('*')
+      .select(PROFILE_PUBLIC_COLUMNS)
       .in('id', ids)
-      .eq('is_active', true)
+      .not('profile_hidden', 'is', true)
       .order('full_name', { ascending: true });
 
     if (error) throw error;
-    return (data as UserProfile[]) || [];
+    return (data as unknown as UserProfile[]) || [];
   }
 
   /**
@@ -69,17 +160,18 @@ export class ProfilesService {
     }
     const { data, error } = await supabase
       .from('profiles')
-      .select('*')
+      .select(PROFILE_PUBLIC_COLUMNS)
       .in('role', valid)
-      .eq('is_active', true)
+      .not('profile_hidden', 'is', true)
       .order('full_name', { ascending: true });
 
     if (error) throw error;
-    return (data as UserProfile[]) || [];
+    return (data as unknown as UserProfile[]) || [];
   }
 
   /**
    * Get creator niches by user IDs (for KOL&BED card chips)
+   * In produzione creator_niches non è leggibile dal client (nessun grant): fail-soft → {}.
    */
   static async getCreatorNichesByUserIds(userIds: string[]): Promise<Record<string, string[]>> {
     if (userIds.length === 0) return {};
@@ -87,7 +179,10 @@ export class ProfilesService {
       .from('creator_niches')
       .select('user_id, niche')
       .in('user_id', userIds);
-    if (error) throw error;
+    if (error) {
+      console.warn('[profiles] creator_niches non leggibile:', error.message);
+      return {};
+    }
     const map: Record<string, string[]> = {};
     for (const row of (data || []) as { user_id: string; niche: string }[]) {
       if (!map[row.user_id]) map[row.user_id] = [];
@@ -97,28 +192,19 @@ export class ProfilesService {
   }
 
   /**
-   * Segui un utente (insert in follows)
+   * Segui un utente: POST /api/follow (in produzione `follows` non ha policy INSERT per il client).
+   * followerId è ignorato dal server (usa l'utente del Bearer): resta per compatibilità.
    */
   static async follow(followerId: string, followingId: string): Promise<void> {
     if (followerId === followingId) return;
-    const { error } = await supabase
-      .from('follows')
-      .insert({ follower_id: followerId, following_id: followingId })
-      .select()
-      .single();
-    if (error) throw error;
+    await apiPost('/api/follow', { action: 'follow', followingId });
   }
 
   /**
-   * Smetti di seguire
+   * Smetti di seguire: POST /api/follow (nessuna policy DELETE per il client in produzione)
    */
-  static async unfollow(followerId: string, followingId: string): Promise<void> {
-    const { error } = await supabase
-      .from('follows')
-      .delete()
-      .eq('follower_id', followerId)
-      .eq('following_id', followingId);
-    if (error) throw error;
+  static async unfollow(_followerId: string, followingId: string): Promise<void> {
+    await apiPost('/api/follow', { action: 'unfollow', followingId });
   }
 
   /**
@@ -160,7 +246,9 @@ export class ProfilesService {
   }
 
   /**
-   * Restituisce gli id profilo per le email date (es. admin)
+   * Restituisce gli id profilo per le email date (es. admin).
+   * In produzione la colonna email NON è leggibile dal client: la query fallisce e si
+   * restituisce [] (le notifiche agli admin le generano le API del sito, es. /api/profile/update).
    */
   static async getProfileIdsByEmails(emails: string[]): Promise<string[]> {
     if (emails.length === 0) return [];
@@ -168,27 +256,32 @@ export class ProfilesService {
       .from('profiles')
       .select('id')
       .in('email', emails.map((e) => e.toLowerCase().trim()));
-    if (error) throw error;
+    if (error) {
+      console.warn('[profiles] ricerca per email non consentita dal client:', error.message);
+      return [];
+    }
     return (data || []).map((r) => r.id);
   }
 
   /**
    * Profili con bio non approvata per link (bio_links_approved = false, bio presente). Filtro link in app con containsLink.
+   * @deprecated Non funziona in produzione (colonna bio_links_approved assente; approvazioni in bio_link_approvals lato sito).
    */
   static async getProfilesPendingBioLinkApproval(): Promise<UserProfile[]> {
     const { data, error } = await supabase
       .from('profiles')
-      .select('*')
+      .select(PROFILE_PUBLIC_COLUMNS)
       .eq('bio_links_approved', false)
       .not('bio', 'is', null);
 
     if (error) throw error;
-    const list = (data || []) as UserProfile[];
+    const list = (data || []) as unknown as UserProfile[];
     return list.filter((p) => containsLink(p.bio));
   }
 
   /**
    * Approva i link nella bio di un profilo (admin)
+   * @deprecated Non funziona in produzione (colonna assente): usare il pannello admin del sito.
    */
   static async approveBioLinks(profileId: string): Promise<void> {
     const { error } = await supabase
@@ -200,50 +293,50 @@ export class ProfilesService {
   }
 
   /**
-   * Invio richiesta creator: categoria, preferenze strutture, link social. Imposta creator_status = pending e completa onboarding.
+   * Invio richiesta creator: categoria, preferenze strutture, link social + completa onboarding.
+   * Passa da updateMyProfile: in produzione esiste solo onboarding_completed (→ /api/onboarding/complete);
+   * creator_category / creator_structure_preferences / social_links / creator_status non esistono
+   * e vengono ignorati (vedi ProfileUpdateResult.ignoredFields). Restituisce il profilo aggiornato.
    */
   static async submitCreatorApplication(
-    userId: string,
+    _userId: string,
     data: {
       creator_category: 'micro_influencer' | 'influencer' | 'ugc_creator';
       creator_structure_preferences: string[];
       social_links: Record<string, string | null>;
     }
   ): Promise<UserProfile> {
-    const { data: updated, error } = await supabase
-      .from('profiles')
-      .update({
-        creator_category: data.creator_category,
-        creator_structure_preferences: data.creator_structure_preferences,
-        social_links: data.social_links,
-        creator_status: 'pending',
-        onboarding_completed: true,
-      })
-      .eq('id', userId)
-      .select()
-      .single();
-
-    if (error) throw error;
-    return updated as UserProfile;
+    await ProfilesService.updateMyProfile({
+      creator_category: data.creator_category,
+      creator_structure_preferences: data.creator_structure_preferences,
+      social_links: data.social_links,
+      creator_status: 'pending',
+      onboarding_completed: true,
+    });
+    const updated = await ProfilesService.getMyProfile();
+    if (!updated) throw new Error('Profilo non trovato');
+    return updated;
   }
 
   /**
    * Lista profili creator con richiesta (per admin): tutti quelli con role=creator e con dati creator compilati.
+   * @deprecated Non funziona in produzione (creator_category assente, select('*') negato): usare il pannello admin del sito.
    */
   static async getCreatorApplicationsForAdmin(): Promise<UserProfile[]> {
     const { data, error } = await supabase
       .from('profiles')
-      .select('*')
+      .select(PROFILE_PUBLIC_COLUMNS)
       .eq('role', 'creator')
       .not('creator_category', 'is', null)
       .order('created_at', { ascending: false });
 
     if (error) throw error;
-    return (data || []) as UserProfile[];
+    return (data || []) as unknown as UserProfile[];
   }
 
   /**
    * Admin: approva o rifiuta un creator e imposta le opportunità (tipi strutture che potrà vedere in KOL&BED).
+   * @deprecated Non funziona in produzione (colonne creator_status/admin_approved_opportunities assenti).
    */
   static async setCreatorApproval(
     profileId: string,

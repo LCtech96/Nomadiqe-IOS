@@ -1,7 +1,11 @@
 /**
  * Post Detail Screen
- * Immagini (carousel se più di una), testo, mi piace e commenti.
+ * Immagini (carousel se più di una), video (apertura esterna), testo, mi piace e commenti.
  * Swipe da sinistra a destra (iOS) o indietro: torna alla schermata precedente (gesture stack).
+ *
+ * Fase 1 (produzione): colonne images / video_url / like_count / comments_count; i post non
+ * approvati li vede solo l'autore (come app/posts/[id] del sito); commenti approvati più
+ * quelli dell'utente in attesa di approvazione.
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -22,6 +26,7 @@ import {
   Dimensions,
   NativeSyntheticEvent,
   NativeScrollEvent,
+  Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Image } from 'expo-image';
@@ -32,31 +37,13 @@ import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { PostsService } from '../../services/posts.service';
+import { PostsService, commentAuthorFromProfile } from '../../services/posts.service';
 import { formatRelativeTime } from '../../utils/formatters';
-import type { Post, PostMedia, PostComment } from '../../types';
+import type { Post, PostComment } from '../../types';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const H_PAD = theme.spacing.screenPadding;
 const CAROUSEL_WIDTH = SCREEN_WIDTH - H_PAD * 2;
-
-function parseMedia(media: Post['media'] | string | null | undefined): PostMedia[] {
-  if (!media) return [];
-  if (Array.isArray(media)) return media.filter((m) => m?.url);
-  if (typeof media === 'string') {
-    try {
-      const arr = JSON.parse(media) as PostMedia[];
-      return Array.isArray(arr) ? arr.filter((m) => m?.url) : [];
-    } catch {
-      return [];
-    }
-  }
-  return [];
-}
-
-function imageUrlsFromMedia(media: PostMedia[]): string[] {
-  return media.filter((m) => m.type === 'image' && m.url).map((m) => m.url);
-}
 
 type PostDetailParams = { postId: string };
 
@@ -76,6 +63,7 @@ export default function PostDetailScreen() {
   const [sending, setSending] = useState(false);
   const [liked, setLiked] = useState(false);
   const [likesCount, setLikesCount] = useState(0);
+  const [liking, setLiking] = useState(false);
   const [carouselIndex, setCarouselIndex] = useState(0);
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
@@ -87,11 +75,22 @@ export default function PostDetailScreen() {
     try {
       const [p, c] = await Promise.all([
         PostsService.getPostById(postId),
-        PostsService.getPostComments(postId),
+        PostsService.getPostComments(postId, user?.id ?? null),
       ]);
+      if (!p) {
+        Alert.alert('Post non trovato', 'Il post che stai cercando non esiste.');
+        navigation.goBack();
+        return;
+      }
+      // Come il sito: i post non approvati li vede solo l'autore
+      if (p.approval_status !== 'approved' && p.author_id !== user?.id) {
+        Alert.alert('Post non disponibile', 'Questo post non è ancora stato approvato.');
+        navigation.goBack();
+        return;
+      }
       setPost(p);
       setComments(c);
-      setLikesCount(p.likes_count ?? 0);
+      setLikesCount(p.like_count ?? 0);
       if (user?.id) {
         const isLiked = await PostsService.hasUserLikedPost(postId, user.id);
         setLiked(isLiked);
@@ -116,16 +115,29 @@ export default function PostDetailScreen() {
   };
 
   const handleLike = async () => {
-    if (!user?.id || !post) return;
-    const next = !liked;
+    if (!user?.id || !post || liking) return;
+    const prevLiked = liked;
+    const prevCount = likesCount;
+    const next = !prevLiked;
+    setLiking(true);
     setLiked(next);
-    setLikesCount((n) => (next ? n + 1 : Math.max(0, n - 1)));
+    setLikesCount(next ? prevCount + 1 : Math.max(0, prevCount - 1));
     try {
       if (next) await PostsService.likePost(post.id, user.id);
       else await PostsService.unlikePost(post.id, user.id);
     } catch {
-      setLiked(!next);
-      setLikesCount((n) => (!next ? n + 1 : Math.max(0, n - 1)));
+      setLiked(prevLiked);
+      setLikesCount(prevCount);
+    } finally {
+      setLiking(false);
+    }
+  };
+
+  const openVideo = async (url: string) => {
+    try {
+      await Linking.openURL(url);
+    } catch {
+      Alert.alert(t('common.error'), 'Impossibile aprire il video.');
     }
   };
 
@@ -135,12 +147,13 @@ export default function PostDetailScreen() {
     setSending(true);
     setInputText('');
     try {
-      await PostsService.createComment({
+      const created = await PostsService.createComment({
         post_id: postId,
         user_id: user.id,
         content: text,
       });
-      await loadAll();
+      // Mostrato subito all'autore come "in attesa di approvazione" (niente ricarica completa)
+      setComments((prev) => [...prev, { ...created, user: commentAuthorFromProfile(profile, user.id) }]);
       Alert.alert(
         t('common.success'),
         'Il tuo commento è in attesa di approvazione da parte dell\'admin.'
@@ -168,8 +181,7 @@ export default function PostDetailScreen() {
     );
   }
 
-  const mediaList = parseMedia(post.media);
-  const images = imageUrlsFromMedia(mediaList);
+  const images = post.images;
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: bg }]} edges={['top']}>
@@ -199,11 +211,11 @@ export default function PostDetailScreen() {
         >
           {/* Autore */}
           <View style={styles.authorRow}>
-            <Avatar uri={post.author?.avatar_url} size={44} verified={Boolean(post.author?.is_verified)} />
+            <Avatar uri={post.author?.avatar_url} size={44} />
             <View style={styles.authorMeta}>
               <View style={styles.authorNameRow}>
                 <Text style={[styles.authorName, { color: textColor }]}>
-                  {post.author?.full_name || t('common.user')}
+                  {post.author?.full_name || post.author?.username || t('common.user')}
                 </Text>
                 {post.author?.role && (
                   <Badge variant="outline" style={styles.roleBadge}>
@@ -256,11 +268,35 @@ export default function PostDetailScreen() {
             </View>
           ) : null}
 
-          <Text style={[styles.content, { color: textColor }]}>{post.content}</Text>
+          {post.video_url ? (
+            <TouchableOpacity
+              style={[styles.videoButton, { backgroundColor: inputBg }]}
+              onPress={() => openVideo(post.video_url as string)}
+              activeOpacity={0.8}
+            >
+              <Ionicons name="play-circle" size={28} color={theme.colors.primary.blue} />
+              <Text style={[styles.videoButtonText, { color: textColor }]}>Guarda il video</Text>
+            </TouchableOpacity>
+          ) : null}
+
+          {post.approval_status !== 'approved' ? (
+            <View style={styles.pendingBanner}>
+              <Ionicons name="time-outline" size={16} color="#F5A623" />
+              <Text style={styles.pendingBannerText}>
+                {post.approval_status === 'rejected'
+                  ? 'Post non approvato: è visibile solo a te.'
+                  : 'In attesa di approvazione: sarà visibile nel feed dopo la revisione dell\'admin.'}
+              </Text>
+            </View>
+          ) : null}
+
+          {post.content ? (
+            <Text style={[styles.content, { color: textColor }]}>{post.content}</Text>
+          ) : null}
 
           {/* Azioni */}
           <View style={styles.actions}>
-            <TouchableOpacity style={styles.actionBtn} onPress={handleLike} disabled={!user}>
+            <TouchableOpacity style={styles.actionBtn} onPress={handleLike} disabled={!user || liking}>
               <Ionicons
                 name={liked ? 'heart' : 'heart-outline'}
                 size={26}
@@ -283,15 +319,18 @@ export default function PostDetailScreen() {
           ) : (
             comments.map((item) => (
               <View key={item.id} style={styles.commentRow}>
-                <Avatar uri={(item.user as { avatar_url?: string })?.avatar_url} size={36} />
+                <Avatar uri={item.user?.avatar_url} size={36} />
                 <View style={styles.commentBody}>
                   <View style={styles.commentHeader}>
                     <Text style={[styles.commentAuthor, { color: textColor }]}>
-                      {(item.user as { full_name?: string })?.full_name || 'Utente'}
+                      {item.user?.full_name || item.user?.username || 'Utente'}
                     </Text>
                     <Text style={[styles.commentTime, { color: secondary }]}>
                       {formatRelativeTime(item.created_at)}
                     </Text>
+                    {!item.approved && (
+                      <Text style={styles.commentPending}>In attesa di approvazione</Text>
+                    )}
                   </View>
                   <Text style={[styles.commentContent, { color: textColor }]}>{item.content}</Text>
                 </View>
@@ -386,7 +425,29 @@ const styles = StyleSheet.create({
   commentHeader: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 2 },
   commentAuthor: { ...theme.typography.subheadline, fontWeight: '600' },
   commentTime: { ...theme.typography.caption1 },
+  commentPending: { ...theme.typography.caption1, color: '#F5A623', fontWeight: '600' },
   commentContent: { ...theme.typography.body },
+  videoButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: theme.spacing.sm,
+    padding: theme.spacing.md,
+    borderRadius: theme.borderRadius.lg,
+    marginBottom: theme.spacing.md,
+  },
+  videoButtonText: { ...theme.typography.headline, fontWeight: '600' },
+  pendingBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    padding: theme.spacing.sm,
+    borderRadius: theme.borderRadius.md,
+    borderWidth: 1,
+    borderColor: 'rgba(255,165,0,0.4)',
+    backgroundColor: 'rgba(255,165,0,0.12)',
+    marginBottom: theme.spacing.md,
+  },
+  pendingBannerText: { ...theme.typography.caption1, color: '#F5A623', flex: 1, lineHeight: 16 },
   inputRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',

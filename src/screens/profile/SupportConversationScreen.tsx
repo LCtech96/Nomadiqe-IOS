@@ -1,6 +1,9 @@
 /**
  * Support Conversation Screen
  * Visualizza la conversazione con l'assistenza; se non c'è ticket mostra CTA per creare richiesta
+ *
+ * DISATTIVATA in Fase 1 (non registrata in ProfileStack, sorgente conservato per il porting):
+ * support_tickets* non esistono in produzione; l'assistenza è un link email/sito in Impostazioni.
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -31,12 +34,12 @@ import {
   type SupportTicketWithDetails,
   type SupportTicketMessage,
 } from '../../services/support.service';
-import type { ProfileScreenProps } from '../../types/navigation';
+import type { DisabledProfileScreenProps } from '../../types/navigation';
 
 export default function SupportConversationScreen({
   navigation,
   route,
-}: ProfileScreenProps<'SupportConversation'>) {
+}: DisabledProfileScreenProps<'SupportConversation'>) {
   const ticketIdParam = route.params?.ticketId;
   const { user } = useAuth();
   const { isDark } = useTheme();

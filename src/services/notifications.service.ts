@@ -1,11 +1,16 @@
 /**
  * Notifications Service
- * Lettura, creazione e segna come letto per le notifiche in-app
+ * Notifiche in-app dell'utente: lettura e segna come letto.
+ *
+ * Fase 1 (backend di produzione): la tabella `notifications` non è accessibile dai client
+ * (nessun grant): si passa da /api/notifications/inbox del sito con il Bearer Supabase.
+ *   GET            → { notifications } (ultime 20, più recenti prima)
+ *   PATCH { id }   → segna come letta una propria notifica
+ * Le notifiche le crea solo il server (es. bio con link → /api/profile/update avvisa l'admin).
+ * Fase 2: create() resta per i servizi non raggiungibili (support, affiliate) ma non scrive nulla.
  */
 
-import { supabase } from './supabase';
-import { ProfilesService } from './profiles.service';
-import { ADMIN_EMAILS } from '../constants/admin';
+import { apiFetch, apiGet } from './api';
 
 export interface Notification {
   id: string;
@@ -16,80 +21,55 @@ export interface Notification {
   related_id: string | null;
   read: boolean;
   created_at: string;
+  /** Link salvato con la notifica (path del sito, es. /posts/<id>), se presente */
+  url?: string | null;
 }
 
 export class NotificationsService {
   /**
-   * Notifiche per l'utente (più recenti prima)
+   * Notifiche dell'utente del Bearer (più recenti prima). La route ne restituisce al massimo 20:
+   * `userId` e `limit` restano per compatibilità.
    */
-  static async getNotifications(userId: string, limit = 50): Promise<Notification[]> {
-    const { data, error } = await supabase
-      .from('notifications')
-      .select('*')
-      .eq('user_id', userId)
-      .order('created_at', { ascending: false })
-      .limit(limit);
-
-    if (error) throw error;
-    return (data || []) as Notification[];
+  static async getNotifications(_userId?: string, limit = 50): Promise<Notification[]> {
+    const res = await apiGet<{ notifications?: Notification[] }>('/api/notifications/inbox');
+    return (res?.notifications ?? []).slice(0, limit).map((n) => ({ ...n, read: n.read === true }));
   }
 
   /**
    * Segna una notifica come letta
    */
   static async markAsRead(notificationId: string): Promise<void> {
-    const { error } = await supabase
-      .from('notifications')
-      .update({ read: true })
-      .eq('id', notificationId);
-
-    if (error) throw error;
+    await apiFetch('/api/notifications/inbox', { method: 'PATCH', body: { id: notificationId } });
   }
 
   /**
-   * Crea una notifica per un utente (es. per admin: bio link in attesa)
+   * Segna come lette le notifiche indicate (la route non ha un "segna tutte": una PATCH per id).
+   * Restituisce gli id effettivamente aggiornati.
+   */
+  static async markAllAsRead(notificationIds: string[]): Promise<string[]> {
+    const done: string[] = [];
+    for (const id of notificationIds) {
+      try {
+        await this.markAsRead(id);
+        done.push(id);
+      } catch (err) {
+        console.warn('[notifications] notifica non segnata come letta:', (err as Error)?.message);
+      }
+    }
+    return done;
+  }
+
+  /**
+   * Fase 2: i client non possono creare notifiche in produzione (le crea il server).
+   * Usato solo da servizi non raggiungibili (support, affiliate): nessuna scrittura.
    */
   static async create(
-    userId: string,
-    type: string,
-    title: string,
-    message: string | null = null,
-    relatedId: string | null = null
+    _userId: string,
+    _type: string,
+    _title: string,
+    _message: string | null = null,
+    _relatedId: string | null = null
   ): Promise<Notification> {
-    const { data, error } = await supabase
-      .from('notifications')
-      .insert({ user_id: userId, type, title, message, related_id: relatedId })
-      .select()
-      .single();
-
-    if (error) throw error;
-    return data as Notification;
-  }
-
-  /**
-   * Notifica gli admin che un profilo ha salvato una bio con link (in attesa di approvazione)
-   */
-  static async notifyAdminsBioLinkApproval(profileId: string, profileEmail: string): Promise<void> {
-    const adminIds = await ProfilesService.getProfileIdsByEmails(ADMIN_EMAILS);
-    const title = 'Bio con link in attesa';
-    const message = `${profileEmail} ha inserito un link nella bio. Approva dalla Pagina Admin.`;
-    await Promise.all(
-      adminIds.map((adminId) =>
-        this.create(adminId, 'bio_link_approval', title, message, profileId)
-      )
-    );
-  }
-
-  /**
-   * Segna tutte le notifiche dell'utente come lette
-   */
-  static async markAllAsRead(userId: string): Promise<void> {
-    const { error } = await supabase
-      .from('notifications')
-      .update({ read: true })
-      .eq('user_id', userId)
-      .eq('read', false);
-
-    if (error) throw error;
+    throw new Error('Fase 2: le notifiche vengono create solo dal server.');
   }
 }

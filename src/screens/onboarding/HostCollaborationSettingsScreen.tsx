@@ -1,6 +1,8 @@
 /**
  * Host Collaboration Settings Screen
- * Settima fase onboarding host: scegli impostazioni collaborazione (Creator / Creator Verificato)
+ * Settima fase onboarding host: scegli impostazioni collaborazione (Creator / Creator Verificato).
+ * SOLO UI: in produzione non esiste una colonna per il tipo di primo ospite (first_guest_type):
+ * la scelta resta nel PropertyOnboardingContext e non viene salvata sul server.
  */
 
 import React, { useState } from 'react';
@@ -11,32 +13,27 @@ import { Ionicons } from '@expo/vector-icons';
 import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { usePropertyOnboarding, type FirstGuestType } from '../../contexts/PropertyOnboardingContext';
 import { theme } from '../../theme';
-import { PropertiesService } from '../../services/properties.service';
 import type { OnboardingScreenProps } from '../../types/navigation';
-
-type FirstGuestType = 'any_creator' | 'verified_creator';
 
 export default function HostCollaborationSettingsScreen({
   navigation,
-  route,
 }: OnboardingScreenProps<'HostCollaborationSettings'>) {
-  const { propertyId } = route.params;
   const { isDark } = useTheme();
   const { t } = useI18n();
-  const [selected, setSelected] = useState<FirstGuestType | null>(null);
+  const { state, setWhoToHost } = usePropertyOnboarding();
+  const [selected, setSelected] = useState<FirstGuestType | null>(state.whoToHost);
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
   const secondary = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
   const cardBg = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)';
 
-  const handleContinue = async () => {
+  const handleContinue = () => {
     if (!selected) return;
-    try {
-      await PropertiesService.updateProperty(propertyId, { first_guest_type: selected });
-    } catch (_) {}
-    navigation.navigate('HostKolbedProgram', { propertyId });
+    setWhoToHost(selected);
+    navigation.navigate('HostKolbedProgram');
   };
 
   return (

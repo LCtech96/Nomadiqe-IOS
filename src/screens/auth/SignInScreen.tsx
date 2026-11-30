@@ -1,6 +1,8 @@
 /**
  * Sign In Screen
- * Schermata di login con email/password e Google OAuth
+ * Schermata di login con email/password (supabase.auth.signInWithPassword, stesso
+ * account del sito). Niente login Google: il pulsante non aveva un handler e
+ * offrire un login social su iOS obbliga ad aggiungere anche Sign in with Apple.
  */
 
 import React, { useState } from 'react';
@@ -15,7 +17,6 @@ import {
   Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -25,8 +26,9 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
-import { emailSchema, passwordSchema } from '../../utils/validators';
+import { emailSchema } from '../../utils/validators';
 import type { AuthScreenProps } from '../../types/navigation';
+import { useAuthTexts } from './authTexts';
 
 type SignInFormData = { email: string; password: string };
 
@@ -34,6 +36,7 @@ export default function SignInScreen({ navigation }: AuthScreenProps<'SignIn'>) 
   const { signIn } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();
+  const { tx } = useAuthTexts();
   const [loading, setLoading] = useState(false);
 
   const signInSchema = React.useMemo(
@@ -56,9 +59,20 @@ export default function SignInScreen({ navigation }: AuthScreenProps<'SignIn'>) 
   const onSubmit = async (data: SignInFormData) => {
     try {
       setLoading(true);
-      await signIn(data.email, data.password);
+      await signIn(data.email.trim(), data.password);
     } catch (error: any) {
-      Alert.alert(t('common.error'), error.message || t('auth.signInError'));
+      // Messaggi tradotti per i casi più comuni (codici di Supabase Auth)
+      const code = typeof error?.code === 'string' ? error.code : '';
+      const message = typeof error?.message === 'string' ? error.message : '';
+      let text = message || t('auth.signInError');
+      if (code === 'invalid_credentials' || /invalid login credentials/i.test(message)) {
+        text = tx('auth.signin.invalidCredentials');
+      } else if (code === 'email_not_confirmed' || /email not confirmed/i.test(message)) {
+        text = tx('auth.signin.emailNotConfirmed');
+      } else if (error?.name === 'AuthRetryableFetchError' || /network request failed/i.test(message)) {
+        text = tx('auth.signup.networkError');
+      }
+      Alert.alert(t('common.error'), text);
     } finally {
       setLoading(false);
     }
@@ -97,7 +111,7 @@ export default function SignInScreen({ navigation }: AuthScreenProps<'SignIn'>) 
                 },
               ]}
             >
-              Welcome back to Nomadiqe
+              {tx('auth.signin.subtitle')}
             </Text>
           </View>
 
@@ -150,7 +164,7 @@ export default function SignInScreen({ navigation }: AuthScreenProps<'SignIn'>) 
             </TouchableOpacity>
 
             <Button
-              onPress={handleSubmit(onSubmit)}
+              onPress={() => { void handleSubmit(onSubmit)(); }}
               loading={loading}
               disabled={loading}
               size="lg"
@@ -159,48 +173,6 @@ export default function SignInScreen({ navigation }: AuthScreenProps<'SignIn'>) 
               {t('auth.signIn')}
             </Button>
           </View>
-
-          {/* Divider */}
-          <View style={styles.divider}>
-            <View
-              style={[
-                styles.dividerLine,
-                {
-                  backgroundColor: isDark
-                    ? theme.colors.dark.separator
-                    : theme.colors.light.separator,
-                },
-              ]}
-            />
-            <Text
-              style={[
-                styles.dividerText,
-                {
-                  color: isDark
-                    ? theme.colors.dark.tertiaryLabel
-                    : theme.colors.light.tertiaryLabel,
-                },
-              ]}
-            >
-              {t('auth.orContinueWith')}
-            </Text>
-            <View
-              style={[
-                styles.dividerLine,
-                {
-                  backgroundColor: isDark
-                    ? theme.colors.dark.separator
-                    : theme.colors.light.separator,
-                },
-              ]}
-            />
-          </View>
-
-          {/* Social Login */}
-          <Button variant="outline" size="lg" style={styles.googleButton}>
-            <Ionicons name="logo-google" size={20} style={{ marginRight: 8 }} />
-            <Text>Continue with Google</Text>
-          </Button>
 
           {/* Sign Up Link */}
           <View style={styles.signUpContainer}>
@@ -263,22 +235,6 @@ const styles = StyleSheet.create({
   },
   signInButton: {
     marginTop: theme.spacing.md,
-  },
-  divider: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginVertical: theme.spacing['2xl'],
-  },
-  dividerLine: {
-    flex: 1,
-    height: 1,
-  },
-  dividerText: {
-    ...theme.typography.subheadline,
-    marginHorizontal: theme.spacing.md,
-  },
-  googleButton: {
-    marginBottom: theme.spacing['2xl'],
   },
   signUpContainer: {
     flexDirection: 'row',
