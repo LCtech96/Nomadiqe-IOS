@@ -18,12 +18,11 @@
 import type { UserProfile, UserRole } from '../types/user';
 import { normalizeUserRole, isOnboardingCompleted } from '../types/user';
 
-/** Admin del sito (allineato a lib/admin.ts → ADMIN_EMAILS). */
-const SITE_ADMIN_EMAILS = ['luca@facevoice.ai', 'lucacorrao1996@gmail.com'];
+import { isAdminEmail } from './admin';
 
+/** Admin del sito (allineato a lib/admin.ts → ADMIN_EMAILS; elenco in constants/admin.ts). */
 export function isSiteAdminEmail(email?: string | null): boolean {
-  if (!email) return false;
-  return SITE_ADMIN_EMAILS.includes(email.trim().toLowerCase());
+  return isAdminEmail(email);
 }
 
 export type AppFeature = 'home' | 'explore' | 'dashboard' | 'kolBed' | 'calendar' | 'createPost';

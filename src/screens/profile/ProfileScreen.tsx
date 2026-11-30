@@ -23,10 +23,12 @@ import {
   ActivityIndicator,
   Image,
   Dimensions,
+  Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
+import * as WebBrowser from 'expo-web-browser';
 
 import { Button, Avatar, Badge, LanguagePickerModal, BioText } from '../../components/ui';
 import { useAuth } from '../../contexts/AuthContext';
@@ -41,6 +43,8 @@ import type { Property } from '../../types/property';
 import type { Post } from '../../types/post';
 import { useFocusEffect } from '@react-navigation/native';
 import type { ProfileScreenProps } from '../../types/navigation';
+import { config } from '../../constants/config';
+import { isAdminEmail, ADMIN_PANEL_PATH } from '../../constants/admin';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const GRID_GAP = 12;
@@ -150,6 +154,18 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
   const showDashboard = !!profile.role && permissions.dashboard;
   // Fase 2: dashboard jolly in sola lettura (jolly approvati: permissions.dashboard è false se in attesa)
   const showJollyDashboard = profile.role === 'jolly' && permissions.dashboard;
+  // Admin del sito: pannello admin del sito nel browser integrato (la prima volta si accede sul sito)
+  const isAdmin = isAdminEmail(user?.email);
+
+  const openAdminPanel = () => {
+    const url = `${config.website.baseUrl}${ADMIN_PANEL_PATH}`;
+    WebBrowser.openBrowserAsync(url, {
+      presentationStyle: WebBrowser.WebBrowserPresentationStyle.FULL_SCREEN,
+      dismissButtonStyle: 'close',
+    }).catch(() =>
+      Linking.openURL(url).catch(() => Alert.alert(t('common.error'), 'Impossibile aprire il pannello admin.'))
+    );
+  };
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor }]} edges={['top']}>
@@ -305,7 +321,7 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
           </View>
 
           {/* Row 2: Dashboard (se consentita) + La mia struttura (solo host).
-              Admin, richieste link affiliato e link viaggiatori: tolti in Fase 1 (vedi intestazione). */}
+              Richieste link affiliato e link viaggiatori: tolti in Fase 1; admin: riga "Pannello admin" sotto. */}
           {(showDashboard || isHost) && (
             <View style={styles.gridRow}>
               {showDashboard && (
@@ -350,6 +366,19 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
               <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />
             )}
           </View>
+
+          {/* Admin del sito: pannello completo del sito (utenti, approvazioni, collaborazioni, chat, debug) */}
+          {isAdmin && (
+            <View style={styles.gridRow}>
+              <GridCard
+                icon="shield-checkmark-outline"
+                label="Pannello admin"
+                color={theme.colors.primary.blue}
+                onPress={openAdminPanel}
+              />
+              <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />
+            </View>
+          )}
 
           {/* Strutture host (card lista strutture) */}
           {isHost && hostStructures.length > 0 && (
