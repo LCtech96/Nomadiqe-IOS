@@ -7,6 +7,8 @@
  * - La tab Esplora è montata solo se permissions.explore (MainTabs); qui c'è solo un controllo difensivo.
  * - Niente posizione del dispositivo per ora: nessuna richiesta di permesso localizzazione.
  * - Le strutture senza coordinate valide compaiono solo nell'elenco.
+ * - Solo strutture approvate e con foto (ExploreService.getExploreProperties → isExplorePropertyPublic).
+ * - Mappa: sopra il prezzo di ogni struttura c'è una piccola card con la prima foto (PropertyMapMarker).
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -20,6 +22,7 @@ import {
   RefreshControl,
   ActivityIndicator,
   Keyboard,
+  Image as RNImage,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -77,6 +80,86 @@ function regionFor(points: Array<{ latitude: number; longitude: number }>): Regi
     longitudeDelta: Math.max(0.05, (maxLng - minLng) * 1.4),
   };
 }
+
+/** Dimensioni del segnaposto in mappa: card foto sopra il cartellino del prezzo. */
+const MARKER_CARD_WIDTH = 116;
+const MARKER_PHOTO_HEIGHT = 72;
+const MARKER_CARD_PADDING = 3;
+const MARKER_GAP = 4;
+const MARKER_PRICE_HEIGHT = 26;
+const MARKER_TOTAL_HEIGHT = MARKER_PHOTO_HEIGHT + MARKER_CARD_PADDING * 2 + MARKER_GAP + MARKER_PRICE_HEIGHT;
+
+interface PropertyMapMarkerProps {
+  property: ExploreProperty & { latitude: number; longitude: number };
+  isSelected: boolean;
+  isDark: boolean;
+  textColor: string;
+  separatorColor: string;
+  onSelect: (id: string) => void;
+}
+
+/**
+ * Segnaposto con card foto sopra il prezzo. Su iOS le viste personalizzate dei Marker vengono
+ * "fotografate": tracksViewChanges resta true finché la foto non è caricata (o dopo 4 s), poi
+ * false per non ridisegnare di continuo. La punta del segnaposto è in fondo al prezzo
+ * (centerOffset su iOS, anchor su Android).
+ */
+const PropertyMapMarker = React.memo(function PropertyMapMarker({
+  property: p,
+  isSelected,
+  isDark,
+  textColor,
+  separatorColor,
+  onSelect,
+}: PropertyMapMarkerProps) {
+  const [tracksViewChanges, setTracksViewChanges] = useState(true);
+  useEffect(() => {
+    const timer = setTimeout(() => setTracksViewChanges(false), 4000);
+    return () => clearTimeout(timer);
+  }, []);
+  const stopTracking = useCallback(() => setTracksViewChanges(false), []);
+  const price = displayPrice(p);
+  const cardBg = isDark ? theme.colors.dark.secondaryBackground : '#FFFFFF';
+  const borderColor = isSelected ? theme.colors.primary.blue : separatorColor;
+
+  return (
+    <Marker
+      coordinate={{ latitude: p.latitude, longitude: p.longitude }}
+      onPress={() => onSelect(p.id)}
+      stopPropagation
+      tracksViewChanges={tracksViewChanges}
+      anchor={{ x: 0.5, y: 1 }}
+      centerOffset={{ x: 0, y: -MARKER_TOTAL_HEIGHT / 2 }}
+      zIndex={isSelected ? 2 : 1}
+      accessibilityLabel={`${p.name}, ${formatEuro(price)} a notte`}
+    >
+      <View style={styles.markerWrap}>
+        <View style={[styles.markerCard, { backgroundColor: cardBg, borderColor }]}>
+          <RNImage
+            source={{ uri: p.images[0] }}
+            style={styles.markerPhoto}
+            resizeMode="cover"
+            onLoad={stopTracking}
+            onError={stopTracking}
+          />
+        </View>
+        <View
+          style={[
+            styles.priceTag,
+            styles.markerPriceTag,
+            isSelected
+              ? { backgroundColor: theme.colors.primary.blue, borderColor: theme.colors.primary.blue }
+              : { backgroundColor: cardBg, borderColor: separatorColor },
+          ]}
+        >
+          <Text style={[styles.priceTagText, { color: isSelected ? '#FFFFFF' : textColor }]}>
+            {price > 0 ? formatEuro(price) : 'Vedi'}
+          </Text>
+        </View>
+      </View>
+    </Marker>
+  );
+});
 
 function matchesQuery(p: ExploreProperty, q: string): boolean {
   if (!q) return true;
@@ -198,21 +281,6 @@ export default function ExploreMapScreen({ navigation }: ExploreScreenProps<'Exp
   }
 
   // ── Render ───────────────────────────────────────────────────────────────
-  const renderPriceTag = (p: ExploreProperty, isSelected: boolean) => (
-    <View
-      style={[
-        styles.priceTag,
-        isSelected
-          ? { backgroundColor: theme.colors.primary.blue, borderColor: theme.colors.primary.blue }
-          : { backgroundColor: isDark ? theme.colors.dark.secondaryBackground : '#FFFFFF', borderColor: colors.separator },
-      ]}
-    >
-      <Text style={[styles.priceTagText, { color: isSelected ? '#FFFFFF' : colors.text }]}>
-        {displayPrice(p) > 0 ? formatEuro(displayPrice(p)) : 'Vedi'}
-      </Text>
-    </View>
-  );
-
   const renderListItem = ({ item }: { item: ExploreProperty }) => {
     const price = displayPrice(item);
     return (
@@ -349,18 +417,16 @@ export default function ExploreMapScreen({ navigation }: ExploreScreenProps<'Exp
           {mappable.map((p) => {
             const isSelected = p.id === selectedId;
             return (
-              <Marker
-                // key con lo stato di selezione: ridisegna il cartellino quando cambia
+              <PropertyMapMarker
+                // key con lo stato di selezione: ridisegna card e cartellino quando cambia
                 key={`${p.id}-${isSelected ? 's' : 'n'}`}
-                coordinate={{ latitude: p.latitude, longitude: p.longitude }}
-                onPress={() => setSelectedId(p.id)}
-                stopPropagation
-                tracksViewChanges={false}
-                zIndex={isSelected ? 2 : 1}
-                accessibilityLabel={`${p.name}, ${formatEuro(displayPrice(p))} a notte`}
-              >
-                {renderPriceTag(p, isSelected)}
-              </Marker>
+                property={p}
+                isSelected={isSelected}
+                isDark={isDark}
+                textColor={colors.text}
+                separatorColor={colors.separator}
+                onSelect={setSelectedId}
+              />
             );
           })}
         </MapView>
@@ -594,6 +660,32 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.15,
     shadowRadius: 3,
     shadowOffset: { width: 0, height: 1 },
+  },
+  markerWrap: {
+    alignItems: 'center',
+    width: MARKER_CARD_WIDTH,
+  },
+  markerCard: {
+    width: MARKER_CARD_WIDTH,
+    padding: MARKER_CARD_PADDING,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    shadowColor: '#000',
+    shadowOpacity: 0.2,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  markerPhoto: {
+    width: MARKER_CARD_WIDTH - MARKER_CARD_PADDING * 2 - 3,
+    height: MARKER_PHOTO_HEIGHT,
+    borderRadius: 9,
+    backgroundColor: '#8E8E93',
+  },
+  markerPriceTag: {
+    marginTop: MARKER_GAP,
+    height: MARKER_PRICE_HEIGHT,
+    justifyContent: 'center',
+    paddingVertical: 0,
   },
   priceTagText: {
     ...theme.typography.footnote,

@@ -367,6 +367,26 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
             )}
           </View>
 
+          {/* Creator: follower per social e lingue parlate (modifica sul sito, stessa pagina dell'onboarding) */}
+          {profile.role === 'creator' && (
+            <View style={styles.gridRow}>
+              <GridCard
+                icon="people-circle-outline"
+                label="Aggiorna follower e lingue"
+                onPress={() => {
+                  const url = `${config.website.baseUrl}/onboarding?edit_step=social&return_to=%2Fprofile`;
+                  WebBrowser.openBrowserAsync(url, {
+                    presentationStyle: WebBrowser.WebBrowserPresentationStyle.FULL_SCREEN,
+                    dismissButtonStyle: 'close',
+                  })
+                    .then(() => refreshProfile())
+                    .catch(() => Linking.openURL(url).catch(() => {}));
+                }}
+              />
+              <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />
+            </View>
+          )}
+
           {/* Admin del sito: pannello completo del sito (utenti, approvazioni, collaborazioni, chat, debug) */}
           {isAdmin && (
             <View style={styles.gridRow}>

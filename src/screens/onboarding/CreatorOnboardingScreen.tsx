@@ -4,7 +4,9 @@
  * Salvataggio come l'onboarding creator del sito (niente colonne inesistenti su `profiles`):
  * - categoria  → creator_onboarding.kol_bed_level (ugc_creator=base, micro_influencer=medio, influencer=lusso)
  * - strutture  → creator_onboarding.preferred_structure_levels (basic | medium | luxury)
- * - social     → PUT /api/social-accounts (almeno Instagram o TikTok, come sul sito)
+ * - social     → PUT /api/social-accounts (almeno Instagram o TikTok, come sul sito) con il numero di
+ *                follower di ogni social indicato (obbligatorio) + lingue parlate (obbligatorie, la prima
+ *                è la madrelingua) salvate con POST /api/onboarding/creator/state (content_languages)
  * - disclaimer → final_terms_accepted + completeOnboarding con POST /api/onboarding/creator/state
  * Poi il creator attende la verifica admin (creator_verified_at).
  */
@@ -42,6 +44,23 @@ import {
   type StructureOpportunity,
   type SocialLinksMap,
 } from '../../constants/creator';
+import {
+  MAX_SPOKEN_LANGUAGES,
+  SPOKEN_LANGUAGE_CODES,
+  getSpokenLanguageFlag,
+  getSpokenLanguageName,
+} from '../../constants/spokenLanguages';
+import { formatGroupedInteger } from '../../utils/formatters';
+
+const MAX_FOLLOWERS = 2_000_000_000;
+
+/** Follower digitati → intero valido (0..2 miliardi) oppure null. */
+function parseFollowers(value: string | undefined): number | null {
+  const digits = String(value ?? '').replace(/\D/g, '');
+  if (!digits) return null;
+  const n = Number(digits);
+  return Number.isSafeInteger(n) && n >= 0 && n <= MAX_FOLLOWERS ? n : null;
+}
 
 const STEPS = 4;
 
@@ -65,13 +84,17 @@ function toPreferredStructureLevels(selections: StructureOpportunity[]): string[
 export default function CreatorOnboardingScreen({ navigation }: OnboardingScreenProps<'CreatorOnboarding'>) {
   const { user, refreshProfile } = useAuth();
   const { isDark } = useTheme();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [step, setStep] = useState(1);
   const [loading, setLoading] = useState(false);
 
   const [category, setCategory] = useState<CreatorCategory | null>(null);
   const [structureSelections, setStructureSelections] = useState<StructureOpportunity[]>([]);
   const [socialLinks, setSocialLinks] = useState<SocialLinksMap>({});
+  /** Follower per social (solo cifre, come digitate) */
+  const [followers, setFollowers] = useState<Record<string, string>>({});
+  /** Lingue parlate in ordine di scelta: la prima è la madrelingua */
+  const [languages, setLanguages] = useState<string[]>([]);
   const [disclaimerAccepted, setDisclaimerAccepted] = useState(false);
   const [disclaimerModalVisible, setDisclaimerModalVisible] = useState(false);
 
@@ -85,10 +108,25 @@ export default function CreatorOnboardingScreen({ navigation }: OnboardingScreen
     setSocialLinks((prev) => ({ ...prev, [key]: value.trim() || null }));
   };
 
+  const toggleLanguage = (code: string) => {
+    setLanguages((prev) =>
+      prev.includes(code)
+        ? prev.filter((c) => c !== code)
+        : prev.length >= MAX_SPOKEN_LANGUAGES
+          ? prev
+          : [...prev, code]
+    );
+  };
+
+  /** Social compilati: per ognuno serve il numero di follower */
+  const filledPlatforms = SOCIAL_PLATFORMS.filter(({ key }) => !!socialLinks[key]?.trim()).map(({ key }) => key);
+  const followersComplete = filledPlatforms.every((key) => parseFollowers(followers[key]) != null);
+
   const canProceedStep1 = category != null;
   const canProceedStep2 = structureSelections.length >= MIN_STRUCTURE_SELECTIONS;
   // Come il sito: serve almeno Instagram o TikTok
-  const canProceedStep3 = !!(socialLinks.instagram?.trim() || socialLinks.tiktok?.trim());
+  const canProceedStep3 =
+    !!(socialLinks.instagram?.trim() || socialLinks.tiktok?.trim()) && followersComplete && languages.length > 0;
   const canProceedStep4 = disclaimerAccepted;
 
   const handleNext = () => {
@@ -105,10 +143,14 @@ export default function CreatorOnboardingScreen({ navigation }: OnboardingScreen
     try {
       setLoading(true);
       // 1. Account social (scrittura lato server: il client non scrive su social_accounts)
-      const accounts = SOCIAL_PLATFORMS.map(({ key }) => ({
-        platform: key,
-        username: (socialLinks[key] ?? '').trim(),
-      })).filter((a) => a.username);
+      const accounts = SOCIAL_PLATFORMS.map(({ key }) => {
+        const count = parseFollowers(followers[key]);
+        return {
+          platform: key,
+          username: (socialLinks[key] ?? '').trim(),
+          ...(count != null ? { follower_count: count } : {}),
+        };
+      }).filter((a) => a.username);
       if (accounts.length > 0) {
         await OnboardingService.replaceSocialAccounts(accounts);
       }
@@ -118,6 +160,7 @@ export default function CreatorOnboardingScreen({ navigation }: OnboardingScreen
           kol_bed_level: KOL_BED_LEVEL_BY_CATEGORY[category],
           preferred_structure_levels: toPreferredStructureLevels(structureSelections),
           final_terms_accepted: true,
+          content_languages: languages,
         },
         completeOnboarding: true,
       });
@@ -277,19 +320,82 @@ export default function CreatorOnboardingScreen({ navigation }: OnboardingScreen
               <Text style={[styles.hint, { color: secondaryColor }]}>
                 {t('creator.socialRequiredHint', { defaultValue: 'Inserisci almeno Instagram o TikTok.' })}
               </Text>
-              {SOCIAL_PLATFORMS.map(({ key, labelKey, placeholder }) => (
-                <Input
-                  key={key}
-                  label={t(labelKey)}
-                  placeholder={placeholder}
-                  value={socialLinks[key] ?? ''}
-                  onChangeText={(v) => setSocialLink(key, v)}
-                  containerStyle={styles.inputRow}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  keyboardType="url"
-                />
-              ))}
+              {SOCIAL_PLATFORMS.map(({ key, labelKey, placeholder }) => {
+                const filled = !!socialLinks[key]?.trim();
+                const count = parseFollowers(followers[key]);
+                return (
+                  <View key={key}>
+                    <Input
+                      label={t(labelKey)}
+                      placeholder={placeholder}
+                      value={socialLinks[key] ?? ''}
+                      onChangeText={(v) => setSocialLink(key, v)}
+                      containerStyle={styles.inputRow}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      keyboardType="url"
+                    />
+                    {/* Numero di follower: obbligatorio per ogni social indicato */}
+                    {filled && (
+                      <Input
+                        label={`${locale === 'it' ? 'Numero di follower' : 'Number of followers'} · ${t(labelKey)} *`}
+                        placeholder="12.500"
+                        value={count != null ? formatGroupedInteger(count, locale) : followers[key] ?? ''}
+                        onChangeText={(v) => setFollowers((prev) => ({ ...prev, [key]: v.replace(/\D/g, '') }))}
+                        containerStyle={styles.inputRow}
+                        keyboardType="number-pad"
+                        maxLength={13}
+                      />
+                    )}
+                  </View>
+                );
+              })}
+
+              {/* Lingue parlate: obbligatorie, la prima scelta è la madrelingua */}
+              <Text style={[styles.title, styles.languagesTitle, { color: textColor }]}>
+                {locale === 'it' ? 'Lingue che parli *' : 'Languages you speak *'}
+              </Text>
+              <Text style={[styles.hint, { color: secondaryColor }]}>
+                {locale === 'it'
+                  ? `Tocca le lingue in ordine: la prima è la tua madrelingua (max ${MAX_SPOKEN_LANGUAGES}).`
+                  : `Tap languages in order: the first one is your mother tongue (max ${MAX_SPOKEN_LANGUAGES}).`}
+              </Text>
+              {languages.length > 0 && (
+                <Text style={[styles.hint, { color: textColor }]}>
+                  {languages
+                    .map(
+                      (c, i) =>
+                        `${getSpokenLanguageFlag(c)} ${getSpokenLanguageName(c, locale)}${
+                          i === 0 ? (locale === 'it' ? ' (madrelingua)' : ' (mother tongue)') : ''
+                        }`
+                    )
+                    .join(' · ')}
+                </Text>
+              )}
+              <View style={styles.languageChips}>
+                {SPOKEN_LANGUAGE_CODES.map((code) => {
+                  const index = languages.indexOf(code);
+                  const selected = index >= 0;
+                  return (
+                    <TouchableOpacity
+                      key={code}
+                      onPress={() => toggleLanguage(code)}
+                      activeOpacity={0.8}
+                      style={[
+                        styles.languageChip,
+                        { backgroundColor: selected ? theme.colors.primary.blue : cardBg },
+                      ]}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                    >
+                      <Text style={[styles.languageChipText, { color: selected ? '#fff' : textColor }]}>
+                        {selected ? `${index + 1}. ` : ''}
+                        {getSpokenLanguageFlag(code)} {getSpokenLanguageName(code, locale)}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
             </View>
           )}
         </ScrollView>
@@ -403,6 +509,26 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   inputRow: { marginBottom: theme.spacing.md },
+  languagesTitle: {
+    fontSize: 18,
+    marginTop: 16,
+  },
+  languageChips: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 8,
+    marginBottom: 16,
+  },
+  languageChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 16,
+  },
+  languageChipText: {
+    fontSize: 14,
+    fontWeight: '500',
+  },
   footer: {
     padding: theme.spacing.screenPadding,
     paddingTop: theme.spacing.md,

@@ -179,6 +179,17 @@ export interface ExploreProperty {
   propertyType: string | null;
   kindLabel: string;
   ownerId: string | null;
+  /** Foto della struttura approvate dall'admin (media_approval_status = 'approved') */
+  mediaApproved: boolean;
+}
+
+/**
+ * Struttura mostrabile in Esplora (lista e mappa), per tutti, proprietario e admin compresi:
+ * solo se approvata dall'admin (media_approval_status = 'approved') e con almeno una foto valida.
+ * Stessa regola dei profili in KOL&BED (approvati e con foto).
+ */
+export function isExplorePropertyPublic(p: Pick<ExploreProperty, 'mediaApproved' | 'images'>): boolean {
+  return p.mediaApproved && p.images.length > 0;
 }
 
 /** Scheda struttura: riga normalizzata + campi calcolati per la UI. */
@@ -219,8 +230,9 @@ interface ExploreApiResponse {
 
 export class ExploreService {
   /**
-   * Strutture attive per Esplora (GET /api/properties/explore).
-   * `viewerId` serve solo a mostrare al proprietario le proprie foto non ancora approvate.
+   * Strutture attive per Esplora (GET /api/properties/explore): SOLO quelle approvate e con almeno
+   * una foto (isExplorePropertyPublic), così lista, ricerca, conteggi e mappa coincidono.
+   * Le strutture in attesa, rifiutate o senza foto non compaiono, nemmeno al proprietario.
    */
   static async getExploreProperties(viewerId?: string | null, signal?: AbortSignal): Promise<ExploreProperty[]> {
     const res = await apiGet<ExploreApiResponse>('/api/properties/explore', undefined, { auth: false, signal });
@@ -253,8 +265,10 @@ export class ExploreService {
           propertyType: typeof r.property_type === 'string' ? r.property_type : null,
           kindLabel: structureKindLabel(r as { structure_kind?: string | null; property_type?: string | null }),
           ownerId: typeof r.owner_id === 'string' ? r.owner_id : null,
+          mediaApproved: String(row.media_approval_status ?? '').trim().toLowerCase() === 'approved',
         };
-      });
+      })
+      .filter(isExplorePropertyPublic);
   }
 
   /**

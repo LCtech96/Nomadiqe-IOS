@@ -23,6 +23,9 @@
  *   sfogliabili (metà destra = successiva, metà sinistra = precedente).
  * - "Strutture per te": copertina solo tra le foto approvate (visiblePropertyImages, come
  *   Esplora); le strutture senza foto approvate non si mostrano.
+ * - card creator: social + follower, totale follower, lingue parlate ed engagement calcolato
+ *   dall'AI arrivano da POST /api/kol-bed/creator-gallery (campo details, insieme alla galleria)
+ *   e finiscono nel profilo come kolbedDetails (buildKolbedDeck).
  */
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
@@ -68,6 +71,8 @@ import {
   isKolbedCreatorApproved,
   isKolbedJollyApproved,
   matchesJollySubcategory,
+  parseKolbedCreatorDetails,
+  type KolbedCreatorDetails,
   type KolbedProfile,
   type KolbedVisibilityContext,
 } from './kolbedVisibility';
@@ -150,6 +155,8 @@ export default function KOLBEDScreen() {
   const [jollyServicePhotos, setJollyServicePhotos] = useState<Record<string, string[]>>({});
   /** Galleria estetica dei creator approvati (POST /api/kol-bed/creator-gallery del sito) */
   const [creatorGalleryPhotos, setCreatorGalleryPhotos] = useState<Record<string, string[]>>({});
+  /** Dati della card creator (social, follower, lingue, engagement AI) dalla stessa API del sito */
+  const [creatorDetails, setCreatorDetails] = useState<Record<string, KolbedCreatorDetails>>({});
   /** Tipi dei servizi attivi dei jolly approvati (manager_services.service_type), per id jolly */
   const [jollyServiceTypes, setJollyServiceTypes] = useState<Record<string, string[]>>({});
   /** Host che hanno aderito a KOL&BED (host_kol_bed_preferences.kolbed_tier valorizzato) */
@@ -218,27 +225,38 @@ export default function KOLBEDScreen() {
   };
 
   /**
-   * Galleria estetica dei creator approvati (creator_onboarding.travel_gallery_urls): il client non
-   * può leggerla (RLS), la fornisce il sito. Fail-soft: errore → nessuna foto aggiuntiva.
+   * Galleria estetica dei creator approvati (creator_onboarding.travel_gallery_urls) e dati della
+   * card (details: social con follower, totale follower, lingue, engagement AI): il client non può
+   * leggere creator_onboarding altrui (RLS), li fornisce il sito. Fail-soft: errore → nessuna foto
+   * aggiuntiva e nessun dato (la card mostra "—" o nasconde le righe).
    */
-  const loadCreatorGalleries = async (profiles: UserProfile[]): Promise<Record<string, string[]>> => {
+  const loadCreatorGalleries = async (
+    profiles: UserProfile[]
+  ): Promise<{ galleries: Record<string, string[]>; details: Record<string, KolbedCreatorDetails> }> => {
     const ids = profiles
       .filter((p) => p.role === 'creator' && p.profile_hidden !== true && isKolbedCreatorApproved(p))
       .map((p) => p.id);
-    const out: Record<string, string[]> = {};
+    const galleries: Record<string, string[]> = {};
+    const details: Record<string, KolbedCreatorDetails> = {};
     for (let i = 0; i < ids.length; i += 100) {
       try {
-        const res = await apiPost<{ galleries?: Record<string, unknown> }>('/api/kol-bed/creator-gallery', {
-          creatorIds: ids.slice(i, i + 100),
-        });
+        const res = await apiPost<{ galleries?: Record<string, unknown>; details?: Record<string, unknown> }>(
+          '/api/kol-bed/creator-gallery',
+          { creatorIds: ids.slice(i, i + 100) }
+        );
         for (const [id, urls] of Object.entries(res?.galleries ?? {})) {
-          if (Array.isArray(urls)) out[id] = urls.filter((u): u is string => typeof u === 'string');
+          if (Array.isArray(urls)) galleries[id] = urls.filter((u): u is string => typeof u === 'string');
+        }
+        // Sito non ancora aggiornato (senza details) → nessun dato, la card resta senza valori inventati
+        for (const [id, raw] of Object.entries(res?.details ?? {})) {
+          const parsed = parseKolbedCreatorDetails(raw);
+          if (parsed) details[id] = parsed;
         }
       } catch (e) {
         console.warn('[kolbed] galleria creator non disponibile:', e instanceof Error ? e.message : e);
       }
     }
-    return out;
+    return { galleries, details };
   };
 
   /** Host aderenti a KOL&BED; errore → nessun host mostrato (come il sito, che non mostra nulla). */
@@ -259,13 +277,15 @@ export default function KOLBEDScreen() {
         ]);
         setUsers(creatorAndJolly);
         setJollyServicePhotos(jollyServices.photos);
-        setCreatorGalleryPhotos(creatorGalleries);
+        setCreatorGalleryPhotos(creatorGalleries.galleries);
+        setCreatorDetails(creatorGalleries.details);
         setJollyServiceTypes(jollyServices.types);
         setKolbedHostIds([]);
         setStructures([]);
       } else if (isCreator) {
         setJollyServicePhotos({});
         setCreatorGalleryPhotos({});
+        setCreatorDetails({});
         setJollyServiceTypes({});
         if (creatorPending || creatorRejected) {
           setUsers([]);
@@ -309,11 +329,14 @@ export default function KOLBEDScreen() {
           rolesToShow.includes('jolly')
             ? loadJollyServices(profilesData)
             : Promise.resolve({ photos: {}, types: {} }),
-          rolesToShow.includes('creator') ? loadCreatorGalleries(profilesData) : Promise.resolve({}),
+          rolesToShow.includes('creator')
+            ? loadCreatorGalleries(profilesData)
+            : Promise.resolve({ galleries: {}, details: {} }),
         ]);
         setUsers(profilesData);
         setJollyServicePhotos(jollyServices.photos);
-        setCreatorGalleryPhotos(creatorGalleries);
+        setCreatorGalleryPhotos(creatorGalleries.galleries);
+        setCreatorDetails(creatorGalleries.details);
         setJollyServiceTypes(jollyServices.types);
         setKolbedHostIds(optedInHostIds);
         setStructures(structuresData);
@@ -346,9 +369,10 @@ export default function KOLBEDScreen() {
         ...jollyServicePhotos,
         ...creatorGalleryPhotos,
       },
+      creatorDetailsById: creatorDetails,
     };
     return buildKolbedDeck(users, ctx);
-  }, [users, structures, kolbedHostIds, jollyServicePhotos, creatorGalleryPhotos, profile?.id]);
+  }, [users, structures, kolbedHostIds, jollyServicePhotos, creatorGalleryPhotos, creatorDetails, profile?.id]);
 
   /** Lista filtrata per host: Creator approvati oppure Jolly approvati (con subcategoria) */
   const hostFilteredUsers = useMemo(() => {

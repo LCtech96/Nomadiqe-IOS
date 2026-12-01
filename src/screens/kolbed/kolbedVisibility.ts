@@ -33,6 +33,12 @@
  *
  * Se l'API della galleria creator non risponde, la card del creator mostra solo avatar +
  * profile_gallery_urls e i creator approvati senza avatar restano nascosti (nessuna foto leggibile).
+ *
+ * Dati della card creator (stessa API, campo `details`): social con follower, totale follower,
+ * lingue parlate (creator_onboarding.content_languages, la prima è la madrelingua) ed engagement
+ * calcolato dall'AI dagli screenshot delle analitiche (percentuale: 4.25 = 4,25%). buildKolbedDeck
+ * li aggiunge al profilo come `kolbedDetails` (solo creator). API non disponibile → nessun dato
+ * (la card mostra "—" / nasconde le righe, mai valori inventati).
  */
 
 import { normalizeUserRole } from '../../types/user';
@@ -42,8 +48,36 @@ import type { UserProfile } from '../../types';
 /** Massimo di foto per card (le tacche di avanzamento devono restare leggibili). */
 export const KOLBED_MAX_PHOTOS = 20;
 
-/** Profilo nei deck KOL&BED: `kolbedPhotos` è l'elenco foto già calcolato da buildKolbedDeck. */
-export type KolbedProfile = UserProfile & { kolbedPhotos?: string[] };
+/** Account social del creator come lo fornisce POST /api/kol-bed/creator-gallery (details). */
+export interface KolbedCreatorSocial {
+  /** instagram, tiktok, youtube, facebook, x, linkedin, reddit, pinterest, ... (minuscolo) */
+  platform: string;
+  /** null se il sito non mostra il contatto a chi guarda (accesso non approvato dallo staff) */
+  username: string | null;
+  url: string | null;
+  /** null se non indicati dal creator */
+  followers: number | null;
+  /** true se handle/URL sono nascosti a chi guarda */
+  locked: boolean;
+}
+
+/** Dati della card creator (POST /api/kol-bed/creator-gallery → details[creatorId]). */
+export interface KolbedCreatorDetails {
+  socials: KolbedCreatorSocial[];
+  /** Somma dei follower indicati; null se nessuno */
+  totalFollowers: number | null;
+  /** Codici ISO 639-1, il primo è la madrelingua */
+  languages: string[];
+  /** Percentuale già in percento (4.25 = 4,25%) calcolata dall'AI; null se assente */
+  engagementRate: number | null;
+  engagementAnalyzedAt: string | null;
+}
+
+/**
+ * Profilo nei deck KOL&BED: `kolbedPhotos` è l'elenco foto già calcolato da buildKolbedDeck,
+ * `kolbedDetails` i dati della card creator (social, follower, lingue, engagement AI).
+ */
+export type KolbedProfile = UserProfile & { kolbedPhotos?: string[]; kolbedDetails?: KolbedCreatorDetails | null };
 
 /** Contesto per le regole di visibilità. */
 export interface KolbedVisibilityContext {
@@ -55,6 +89,8 @@ export interface KolbedVisibilityContext {
   kolbedHostIds?: ReadonlySet<string>;
   /** Foto aggiuntive per id profilo (servizi jolly, strutture host), già in ordine. */
   extraPhotosById?: Readonly<Record<string, readonly string[] | undefined>>;
+  /** Dati della card per id creator (POST /api/kol-bed/creator-gallery → details). */
+  creatorDetailsById?: Readonly<Record<string, KolbedCreatorDetails | undefined>>;
 }
 
 /**
@@ -171,9 +207,78 @@ export function buildKolbedDeck(profiles: readonly UserProfile[], ctx: KolbedVis
     const photos = buildKolbedPhotos(p, ctx.extraPhotosById?.[p.id]);
     if (photos.length === 0) continue;
     seen.add(p.id);
-    out.push({ ...p, kolbedPhotos: photos });
+    const details = normalizeUserRole(p.role) === 'creator' ? ctx.creatorDetailsById?.[p.id] : undefined;
+    out.push(details ? { ...p, kolbedPhotos: photos, kolbedDetails: details } : { ...p, kolbedPhotos: photos });
   }
   return out;
+}
+
+const MAX_FOLLOWERS = 2_000_000_000;
+
+/** Follower validi (intero > 0); 0, negativi, testo o assenti → null ("non indicati"). */
+function followersOrNull(value: unknown, max: number = MAX_FOLLOWERS): number | null {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), max) : null;
+}
+
+function textOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/** Codici lingua ISO 639-1 validi, senza doppioni, max 8 (ordine preservato: il primo è la madrelingua). */
+function languageCodes(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    const code = typeof item === 'string' ? item.trim().toLowerCase() : '';
+    if (/^[a-z]{2}$/.test(code) && !out.includes(code)) out.push(code);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+/**
+ * Dati della card di un creator dalla risposta di POST /api/kol-bed/creator-gallery
+ * (details[creatorId]), validati campo per campo: valori non validi → null / [].
+ * Engagement: percentuale tra 0 e 100 (non si moltiplica per 100).
+ */
+export function parseKolbedCreatorDetails(value: unknown): KolbedCreatorDetails | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const socials: KolbedCreatorSocial[] = [];
+  const seenPlatforms = new Set<string>();
+  for (const item of Array.isArray(raw.socials) ? raw.socials : []) {
+    if (!item || typeof item !== 'object') continue;
+    const s = item as Record<string, unknown>;
+    const platform = String(s.platform ?? '').trim().toLowerCase();
+    if (!platform || seenPlatforms.has(platform)) continue;
+    seenPlatforms.add(platform);
+    const username = textOrNull(s.username);
+    const url = textOrNull(s.url);
+    socials.push({
+      platform,
+      username,
+      url: url && /^https?:\/\//i.test(url) ? url : null,
+      followers: followersOrNull(s.followers),
+      locked: s.locked === true || (username == null && url == null),
+    });
+  }
+  const counted = socials.filter((s) => s.followers != null);
+  // Il totale è una somma: niente tetto per singolo account
+  const total = followersOrNull(raw.totalFollowers, Number.MAX_SAFE_INTEGER);
+  const rate = typeof raw.engagementRate === 'number' ? raw.engagementRate : Number(raw.engagementRate ?? NaN);
+  return {
+    socials,
+    // Totale del server; se manca, somma dei follower dei social
+    totalFollowers:
+      total ?? (counted.length > 0 ? counted.reduce((sum, s) => sum + (s.followers ?? 0), 0) : null),
+    languages: languageCodes(raw.languages),
+    engagementRate:
+      raw.engagementRate != null && Number.isFinite(rate) && rate >= 0 && rate <= 100
+        ? Math.round(rate * 100) / 100
+        : null,
+    engagementAnalyzedAt: textOrNull(raw.engagementAnalyzedAt),
+  };
 }
 
 /**

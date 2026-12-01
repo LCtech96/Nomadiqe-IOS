@@ -27,7 +27,8 @@ import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
-import { LANGUAGE_OPTIONS, type Language } from '../../constants/translations';
+import { getSpokenLanguageFlag, getSpokenLanguageName, normalizeLanguageCodes } from '../../constants/spokenLanguages';
+import { formatCompactCount, formatGroupedInteger, formatPercentValue } from '../../utils/formatters';
 import { JollyService, type JollyRatingSummary } from '../../services/jolly.service';
 import { getKolbedPhotos, type KolbedProfile } from './kolbedVisibility';
 
@@ -52,14 +53,28 @@ function getAge(dob: string | null | undefined): number | null {
   return age;
 }
 
-function getFlagForLang(code: string): string {
-  const opt = LANGUAGE_OPTIONS.find((o) => o.code === code);
-  return opt?.flag ?? '🌐';
-}
+/** Icona e nome dei social (piattaforme di social_accounts sul sito). */
+const SOCIAL_META: Record<string, { icon: keyof typeof Ionicons.glyphMap; label: string }> = {
+  instagram: { icon: 'logo-instagram', label: 'Instagram' },
+  tiktok: { icon: 'logo-tiktok', label: 'TikTok' },
+  youtube: { icon: 'logo-youtube', label: 'YouTube' },
+  facebook: { icon: 'logo-facebook', label: 'Facebook' },
+  x: { icon: 'logo-x', label: 'X' },
+  twitter: { icon: 'logo-x', label: 'X' },
+  linkedin: { icon: 'logo-linkedin', label: 'LinkedIn' },
+  reddit: { icon: 'logo-reddit', label: 'Reddit' },
+  pinterest: { icon: 'logo-pinterest', label: 'Pinterest' },
+  twitch: { icon: 'logo-twitch', label: 'Twitch' },
+  snapchat: { icon: 'logo-snapchat', label: 'Snapchat' },
+};
 
-function getLabelForLang(code: string): string {
-  const opt = LANGUAGE_OPTIONS.find((o) => o.code === code);
-  return opt?.label ?? code;
+function socialMeta(platform: string): { icon: keyof typeof Ionicons.glyphMap; label: string } {
+  return (
+    SOCIAL_META[platform] ?? {
+      icon: 'globe-outline',
+      label: platform ? platform.charAt(0).toUpperCase() + platform.slice(1) : '—',
+    }
+  );
 }
 
 export interface KolbedCreatorCardProps {
@@ -80,7 +95,7 @@ const JOLLY_HOME_PRODUCTS = 'home_products';
 
 export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccept, onPressViewCatalog }: KolbedCreatorCardProps) {
   const { isDark } = useTheme();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { user: currentUser, profile: currentProfile } = useAuth();
   const [ratingSummary, setRatingSummary] = useState<JollyRatingSummary | null>(null);
   const [canVote, setCanVote] = useState(false);
@@ -142,18 +157,25 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
   }, [photos, photoIndex]);
 
   const age = getAge(profile.date_of_birth);
-  const languages: string[] = Array.isArray((profile as { content_language?: string[] }).content_language)
-    ? (profile as { content_language: string[] }).content_language
-    : [];
+  // Dati della card creator dal sito (social, follower, lingue, engagement AI): mai valori inventati
+  const isCreator = profile.role === 'creator';
+  const details = profile.kolbedDetails ?? null;
+  const languages: string[] = details?.languages?.length
+    ? details.languages
+    : normalizeLanguageCodes((profile as { content_language?: unknown }).content_language);
   const motherTongue = languages[0];
   const otherLanguages = languages.slice(1);
+  const languageLabel = (code: string) => getSpokenLanguageName(code, locale);
   const nichesDisplay =
     (profile as { niches_display?: string[] }).niches_display ??
     (profile as { niches?: { niche: string }[] }).niches?.map((n) => n.niche) ??
     [];
-  const followersCount = profile.followers_count ?? 0;
+  const legacyFollowers = typeof profile.followers_count === 'number' && profile.followers_count > 0 ? profile.followers_count : null;
+  const totalFollowers: number | null = details ? details.totalFollowers : legacyFollowers;
+  const socials = details?.socials ?? [];
   const name = profile.full_name || profile.username || '—';
-  const engagementRate = (profile as { average_engagement_rate?: number | null }).average_engagement_rate;
+  // Percentuale già in percento (4.25 = 4,25%), calcolata dall'AI sul sito; null → riga nascosta
+  const engagementRate: number | null = details?.engagementRate ?? null;
 
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
   const secondaryColor = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
@@ -252,7 +274,7 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
             activeOpacity={0.8}
           >
             <Text style={styles.flagText}>
-              {motherTongue ? getFlagForLang(motherTongue) : '🌐'}
+              {motherTongue ? getSpokenLanguageFlag(motherTongue) : '🌐'}
             </Text>
           </TouchableOpacity>
         </View>
@@ -271,10 +293,11 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
             {name}
           </Text>
           <View style={styles.nameMetaRow}>
-            <Text style={[styles.followersInline, { color: secondaryColor }]}>
-              {followersCount >= 1000 ? `${(followersCount / 1000).toFixed(1)}K` : String(followersCount)}{' '}
-              {t('profile.followers')}
-            </Text>
+            {totalFollowers != null && (
+              <Text style={[styles.followersInline, { color: secondaryColor }]}>
+                {formatCompactCount(totalFollowers, locale)} {t('profile.followers')}
+              </Text>
+            )}
             {nichesDisplay.length > 0 && (
               <View style={styles.nichesRowInline}>
                 {nichesDisplay.slice(0, 4).map((niche, i) => (
@@ -364,37 +387,63 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
           ) : (
             <>
               <Text style={[styles.analyticsHint, { color: secondaryColor }]}>{t('kolbed.scrollUpForAnalytics')}</Text>
-              <Text style={[styles.analyticsSectionLabel, { color: secondaryColor }]}>{t('kolbed.analytics')}</Text>
+              {/* Lingue parlate (la prima è la madrelingua) */}
               <View style={styles.analyticsRow}>
-                <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.followersCount')}</Text>
-                <Text style={[styles.analyticsValue, { color: textColor }]}>
-                  {followersCount >= 1000 ? `${(followersCount / 1000).toFixed(1)}K` : String(followersCount)}
+                <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.languagesLabel')}</Text>
+                <Text style={[styles.analyticsValue, styles.analyticsValueWide, { color: textColor }]} numberOfLines={3}>
+                  {languages.length === 0
+                    ? t('kolbed.languagesNotSpecified')
+                    : languages
+                        .map((c, i) =>
+                          `${getSpokenLanguageFlag(c)} ${languageLabel(c)}${i === 0 ? ` (${t('kolbed.motherTongueShort')})` : ''}`
+                        )
+                        .join(' · ')}
                 </Text>
               </View>
-              <View style={styles.analyticsRow}>
-                <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.engagementRate')}</Text>
-                <Text style={[styles.analyticsValue, { color: textColor }]}>
-                  {engagementRate != null && !Number.isNaN(engagementRate)
-                    ? `${Number(engagementRate * 100).toFixed(2)}%`
-                    : '3,2%'}
-                </Text>
-              </View>
-              <View style={styles.analyticsRow}>
-                <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.reachMedio')}</Text>
-                <Text style={[styles.analyticsValue, { color: textColor }]}>
-                  {followersCount >= 1000
-                    ? `${((followersCount * 0.5) / 1000).toFixed(1)}K`
-                    : String(Math.round(followersCount * 0.5))}
-                </Text>
-              </View>
-              <View style={styles.analyticsRow}>
-                <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.interazioni')}</Text>
-                <Text style={[styles.analyticsValue, { color: textColor }]}>
-                  {followersCount >= 1000
-                    ? `${((followersCount * 0.05) / 1000).toFixed(1)}K`
-                    : String(Math.max(1, Math.round(followersCount * 0.05)))}
-                </Text>
-              </View>
+              {isCreator && (
+                <>
+                  <Text style={[styles.analyticsSectionLabel, { color: secondaryColor }]}>{t('kolbed.analytics')}</Text>
+                  <View style={styles.analyticsRow}>
+                    <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.followersCount')}</Text>
+                    <Text style={[styles.analyticsValue, { color: textColor }]}>
+                      {totalFollowers != null ? formatGroupedInteger(totalFollowers, locale) : '—'}
+                    </Text>
+                  </View>
+                  {engagementRate != null && (
+                    <>
+                      <View style={styles.analyticsRow}>
+                        <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.engagementAi')}</Text>
+                        <Text style={[styles.analyticsValue, { color: textColor }]}>
+                          {formatPercentValue(engagementRate, locale)}
+                        </Text>
+                      </View>
+                      <Text style={[styles.analyticsCaption, { color: secondaryColor }]}>{t('kolbed.engagementAiHint')}</Text>
+                    </>
+                  )}
+                  {socials.length > 0 && (
+                    <>
+                      <Text style={[styles.analyticsSectionLabel, { color: secondaryColor }]}>{t('kolbed.socials')}</Text>
+                      {socials.map((s) => {
+                        const meta = socialMeta(s.platform);
+                        return (
+                          <View key={s.platform} style={styles.analyticsRow}>
+                            <View style={styles.socialLabelWrap}>
+                              <Ionicons name={meta.icon} size={18} color={textColor} />
+                              <Text style={[styles.analyticsLabel, { color: secondaryColor }]} numberOfLines={1}>
+                                {meta.label}
+                                {s.username ? ` · @${s.username.replace(/^@/, '')}` : ''}
+                              </Text>
+                            </View>
+                            <Text style={[styles.analyticsValue, { color: s.followers != null ? textColor : secondaryColor }]}>
+                              {s.followers != null ? formatGroupedInteger(s.followers, locale) : '—'}
+                            </Text>
+                          </View>
+                        );
+                      })}
+                    </>
+                  )}
+                </>
+              )}
               {nichesDisplay.length > 0 && (
                 <View style={styles.analyticsRow}>
                   <Text style={[styles.analyticsLabel, { color: secondaryColor }]}>{t('kolbed.niches')}</Text>
@@ -458,13 +507,12 @@ export function KolbedCreatorCard({ profile, onPressLanguages, onReject, onAccep
             </Text>
             {motherTongue && (
               <Text style={[styles.languageRow, { color: textColor }]}>
-                {getFlagForLang(motherTongue)} {t('kolbed.motherTongueLabel')}: {getLabelForLang(motherTongue)}
+                {getSpokenLanguageFlag(motherTongue)} {t('kolbed.motherTongueLabel')}: {languageLabel(motherTongue)}
               </Text>
             )}
             {otherLanguages.length > 0 && (
               <Text style={[styles.languageRow, { color: secondaryColor }]}>
-                {otherLanguages.map((c) => getFlagForLang(c)).join(' ')} —{' '}
-                {otherLanguages.map((c) => getLabelForLang(c)).join(', ')}
+                {otherLanguages.map((c) => `${getSpokenLanguageFlag(c)} ${languageLabel(c)}`).join(', ')}
               </Text>
             )}
             {languages.length === 0 && (
@@ -619,6 +667,23 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 6,
     flex: 1,
+  },
+  analyticsValueWide: {
+    flex: 1,
+    textAlign: 'right',
+    marginLeft: 12,
+  },
+  analyticsCaption: {
+    fontSize: 12,
+    marginTop: -4,
+    marginBottom: 8,
+  },
+  socialLabelWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 1,
+    marginRight: 12,
   },
   analyticsSectionLabel: {
     ...theme.typography.subheadline,

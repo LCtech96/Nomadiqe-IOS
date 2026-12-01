@@ -58,6 +58,8 @@ export interface CreatorStateUpdate {
     portfolio_urls?: string[];
     final_terms_accepted?: true;
     sponsor_content_consent?: boolean;
+    /** Lingue parlate: codici ISO 639-1, la prima è la madrelingua (max 8) */
+    content_languages?: string[];
   };
   /** true → il server imposta onboarding_completed = true */
   completeOnboarding?: boolean;
@@ -67,6 +69,8 @@ export interface SocialAccountInput {
   platform: string;
   /** username o URL del profilo (il server normalizza l'URL) */
   username: string;
+  /** Numero di follower dichiarato dal creator (intero ≥ 0); assente → il server conserva il valore salvato */
+  follower_count?: number;
 }
 
 /** Payload di POST /api/properties/create (obbligatori: name, property_type, address, city, country, price_per_night, max_guests). */
