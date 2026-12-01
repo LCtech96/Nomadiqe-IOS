@@ -5,7 +5,8 @@
  * Fase 1 (backend di produzione): NON sono registrate, e quindi non raggiungibili,
  * le schermate costruite su tabelle che in produzione non esistono o solo admin.
  * I file restano nel repo per il porting futuro (tipi in DisabledProfileStackParamList):
- *  - AdminScreen, AdminSupportTicketScreen → solo admin; la moderazione si fa dal pannello admin del sito
+ *  - AdminScreen, AdminSupportTicketScreen (screens/profile) → vecchie schermate admin su tabelle
+ *    assenti; sostituite dal pannello admin nativo in screens/admin (rotte Admin*, sotto)
  *  - RequestSupportScreen, SupportConversationScreen → support_tickets* assenti
  *    (l'assistenza è un link email/sito in Impostazioni)
  *  - AffiliateLinkRequestsScreen → affiliate_* assenti
@@ -23,6 +24,9 @@
  *    /api/bookings/accept|reject (services/bookings.service.ts)
  *  - JollyDashboard → /api/service-requests/mine e /api/jolly/inbox in sola lettura
  *  - BlockedUsers → /api/moderation/blocked (utenti bloccati)
+ *
+ * Pannello admin nativo (solo email admin, constants/admin.ts):
+ *  - AdminHome + una schermata per sezione del pannello del sito → /api/admin/* (services/admin.service.ts)
  */
 
 import React from 'react';
@@ -52,6 +56,40 @@ import MyBookingsScreen from '../screens/bookings/MyBookingsScreen';
 import HostBookingsScreen from '../screens/bookings/HostBookingsScreen';
 import BookingDetailScreen from '../screens/bookings/BookingDetailScreen';
 import JollyDashboardScreen from '../screens/jolly/JollyDashboardScreen';
+
+// Pannello admin nativo (screens/admin): stesse sezioni di /admin-panel del sito.
+// Raggiungibile da Profilo → "Pannello admin" (solo email admin); ogni schermata
+// ricontrolla l'admin (AdminScreen) e le API /api/admin/* verificano la sessione.
+import AdminHomeScreen from '../screens/admin/AdminHomeScreen';
+import AdminHostPendingScreen from '../screens/admin/HostPendingScreen';
+import AdminJollyPendingScreen from '../screens/admin/JollyPendingScreen';
+import AdminCleanerApprovalsScreen from '../screens/admin/CleanerApprovalsScreen';
+import AdminCreatorVerificationScreen from '../screens/admin/CreatorVerificationScreen';
+import AdminPaymentActivationScreen from '../screens/admin/PaymentActivationScreen';
+import AdminPropertyMediaScreen from '../screens/admin/PropertyMediaScreen';
+import AdminPostsScreen from '../screens/admin/PostsScreen';
+import AdminCommentsScreen from '../screens/admin/CommentsScreen';
+import AdminBioLinksScreen from '../screens/admin/BioLinksScreen';
+import AdminSocialLinkRequestsScreen from '../screens/admin/SocialLinkRequestsScreen';
+import AdminCreatorAnalyticsScreen from '../screens/admin/CreatorAnalyticsScreen';
+import AdminUsersScreen from '../screens/admin/UsersScreen';
+import AdminUserDetailScreen from '../screens/admin/UserDetailScreen';
+import AdminApprovedIncompleteScreen from '../screens/admin/ApprovedIncompleteScreen';
+import AdminWaitlistScreen from '../screens/admin/WaitlistScreen';
+import AdminRoleVisibilityScreen from '../screens/admin/RoleVisibilityScreen';
+import AdminCommissionsScreen from '../screens/admin/CommissionsScreen';
+import AdminSupportScreen from '../screens/admin/SupportScreen';
+import AdminSupportThreadScreen from '../screens/admin/SupportThreadScreen';
+import AdminHostCreatorMessagesScreen from '../screens/admin/HostCreatorMessagesScreen';
+import AdminInvitesScreen from '../screens/admin/InvitesScreen';
+import AdminCollaborationsScreen from '../screens/admin/CollaborationsScreen';
+import AdminChatScreen from '../screens/admin/ChatScreen';
+import AdminReferralsScreen from '../screens/admin/ReferralsScreen';
+import AdminHostReferralLinksScreen from '../screens/admin/HostReferralLinksScreen';
+import AdminHostsByReferralScreen from '../screens/admin/HostsByReferralScreen';
+import AdminBlogScreen from '../screens/admin/BlogScreen';
+import AdminResendEventsScreen from '../screens/admin/ResendEventsScreen';
+import AdminDebugEmailScreen from '../screens/admin/DebugEmailScreen';
 
 const Stack = createNativeStackNavigator<ProfileStackParamList>();
 
@@ -87,6 +125,38 @@ export function ProfileStack() {
       <Stack.Screen name="BookingDetail" component={BookingDetailScreen} />
       <Stack.Screen name="JollyDashboard" component={JollyDashboardScreen} />
       <Stack.Screen name="BlockedUsers" component={BlockedUsersScreen} />
+
+      {/* Pannello admin nativo */}
+      <Stack.Screen name="AdminHome" component={AdminHomeScreen} />
+      <Stack.Screen name="AdminHostPending" component={AdminHostPendingScreen} />
+      <Stack.Screen name="AdminJollyPending" component={AdminJollyPendingScreen} />
+      <Stack.Screen name="AdminCleanerApprovals" component={AdminCleanerApprovalsScreen} />
+      <Stack.Screen name="AdminCreatorVerification" component={AdminCreatorVerificationScreen} />
+      <Stack.Screen name="AdminPaymentActivation" component={AdminPaymentActivationScreen} />
+      <Stack.Screen name="AdminPropertyMedia" component={AdminPropertyMediaScreen} />
+      <Stack.Screen name="AdminPosts" component={AdminPostsScreen} />
+      <Stack.Screen name="AdminComments" component={AdminCommentsScreen} />
+      <Stack.Screen name="AdminBioLinks" component={AdminBioLinksScreen} />
+      <Stack.Screen name="AdminSocialLinkRequests" component={AdminSocialLinkRequestsScreen} />
+      <Stack.Screen name="AdminCreatorAnalytics" component={AdminCreatorAnalyticsScreen} />
+      <Stack.Screen name="AdminUsers" component={AdminUsersScreen} />
+      <Stack.Screen name="AdminUserDetail" component={AdminUserDetailScreen} />
+      <Stack.Screen name="AdminApprovedIncomplete" component={AdminApprovedIncompleteScreen} />
+      <Stack.Screen name="AdminWaitlist" component={AdminWaitlistScreen} />
+      <Stack.Screen name="AdminRoleVisibility" component={AdminRoleVisibilityScreen} />
+      <Stack.Screen name="AdminCommissions" component={AdminCommissionsScreen} />
+      <Stack.Screen name="AdminSupport" component={AdminSupportScreen} />
+      <Stack.Screen name="AdminSupportThread" component={AdminSupportThreadScreen} />
+      <Stack.Screen name="AdminHostCreatorMessages" component={AdminHostCreatorMessagesScreen} />
+      <Stack.Screen name="AdminInvites" component={AdminInvitesScreen} />
+      <Stack.Screen name="AdminCollaborations" component={AdminCollaborationsScreen} />
+      <Stack.Screen name="AdminChat" component={AdminChatScreen} />
+      <Stack.Screen name="AdminReferrals" component={AdminReferralsScreen} />
+      <Stack.Screen name="AdminHostReferralLinks" component={AdminHostReferralLinksScreen} />
+      <Stack.Screen name="AdminHostsByReferral" component={AdminHostsByReferralScreen} />
+      <Stack.Screen name="AdminBlog" component={AdminBlogScreen} />
+      <Stack.Screen name="AdminResendEvents" component={AdminResendEventsScreen} />
+      <Stack.Screen name="AdminDebugEmail" component={AdminDebugEmailScreen} />
     </Stack.Navigator>
   );
 }

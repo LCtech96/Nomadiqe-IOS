@@ -44,7 +44,7 @@ import type { Post } from '../../types/post';
 import { useFocusEffect } from '@react-navigation/native';
 import type { ProfileScreenProps } from '../../types/navigation';
 import { config } from '../../constants/config';
-import { isAdminEmail, ADMIN_PANEL_PATH } from '../../constants/admin';
+import { isAdminEmail } from '../../constants/admin';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const GRID_GAP = 12;
@@ -154,18 +154,8 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
   const showDashboard = !!profile.role && permissions.dashboard;
   // Fase 2: dashboard jolly in sola lettura (jolly approvati: permissions.dashboard è false se in attesa)
   const showJollyDashboard = profile.role === 'jolly' && permissions.dashboard;
-  // Admin del sito: pannello admin del sito nel browser integrato (la prima volta si accede sul sito)
+  // Admin del sito: pannello admin nativo (screens/admin, rotta AdminHome)
   const isAdmin = isAdminEmail(user?.email);
-
-  const openAdminPanel = () => {
-    const url = `${config.website.baseUrl}${ADMIN_PANEL_PATH}`;
-    WebBrowser.openBrowserAsync(url, {
-      presentationStyle: WebBrowser.WebBrowserPresentationStyle.FULL_SCREEN,
-      dismissButtonStyle: 'close',
-    }).catch(() =>
-      Linking.openURL(url).catch(() => Alert.alert(t('common.error'), 'Impossibile aprire il pannello admin.'))
-    );
-  };
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor }]} edges={['top']}>
@@ -387,14 +377,14 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
             </View>
           )}
 
-          {/* Admin del sito: pannello completo del sito (utenti, approvazioni, collaborazioni, chat, debug) */}
+          {/* Admin del sito: pannello admin nativo (approvazioni, utenti, messaggi, collaborazioni, chat, crescita, email) */}
           {isAdmin && (
             <View style={styles.gridRow}>
               <GridCard
                 icon="shield-checkmark-outline"
                 label="Pannello admin"
                 color={theme.colors.primary.blue}
-                onPress={openAdminPanel}
+                onPress={() => navigation.navigate('AdminHome')}
               />
               <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />
             </View>

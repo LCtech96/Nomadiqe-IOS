@@ -100,6 +100,51 @@ export type ProfileStackParamList = {
   BlockedUsers: undefined;
   /** Jolly: richieste e prenotazioni dei servizi, sola lettura (screens/jolly) */
   JollyDashboard: undefined;
+} & AdminStackParamList;
+
+/**
+ * Pannello admin nativo (screens/admin): stesse sezioni del pannello del sito (/admin-panel),
+ * registrate nello stack del profilo. Ogni schermata mostra "Accesso riservato agli admin"
+ * se l'utente non è admin (AdminScreen in screens/admin/components/AdminUI.tsx).
+ */
+export type AdminStackParamList = {
+  /** Home del pannello: gruppi Da approvare / Utenti / Messaggi / Crescita / Sistema */
+  AdminHome: undefined;
+  // Da approvare
+  AdminHostPending: undefined;
+  AdminJollyPending: undefined;
+  AdminCleanerApprovals: undefined;
+  AdminCreatorVerification: undefined;
+  AdminPaymentActivation: undefined;
+  AdminPropertyMedia: undefined;
+  AdminPosts: undefined;
+  AdminComments: undefined;
+  AdminBioLinks: undefined;
+  AdminSocialLinkRequests: undefined;
+  AdminCreatorAnalytics: undefined;
+  // Utenti
+  AdminUsers: undefined;
+  AdminUserDetail: { userId: string };
+  AdminApprovedIncomplete: undefined;
+  AdminWaitlist: undefined;
+  AdminRoleVisibility: undefined;
+  AdminCommissions: undefined;
+  // Messaggi
+  AdminSupport: undefined;
+  AdminSupportThread: { ticketId: string };
+  AdminHostCreatorMessages: undefined;
+  AdminInvites: undefined;
+  // Collaborazioni e chat
+  AdminCollaborations: undefined;
+  AdminChat: undefined;
+  // Crescita
+  AdminReferrals: undefined;
+  AdminHostReferralLinks: undefined;
+  AdminHostsByReferral: undefined;
+  AdminBlog: undefined;
+  // Sistema
+  AdminResendEvents: undefined;
+  AdminDebugEmail: undefined;
 };
 
 /**
@@ -183,6 +228,10 @@ export type HomeScreenProps<T extends keyof HomeStackParamList> =
   NativeStackScreenProps<HomeStackParamList, T>;
 
 export type ProfileScreenProps<T extends keyof ProfileStackParamList> =
+  NativeStackScreenProps<ProfileStackParamList, T>;
+
+/** Props delle schermate del pannello admin (registrate nello stack del profilo). */
+export type AdminRouteProps<T extends keyof AdminStackParamList> =
   NativeStackScreenProps<ProfileStackParamList, T>;
 
 /** Props delle schermate disattivate (vedi DisabledProfileStackParamList): solo per far compilare i sorgenti conservati. */
