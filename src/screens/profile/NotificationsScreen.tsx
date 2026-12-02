@@ -4,8 +4,11 @@
  *
  * Fase 1 (backend di produzione): i dati arrivano da /api/notifications/inbox del sito
  * (NotificationsService; la tabella notifications non è accessibile dall'app).
- * Il tocco segna sempre la notifica come letta e, dove possibile, apre il contenuto
- * collegato (url salvato con la notifica oppure related_id in base al tipo, come la navbar del sito).
+ * Il tocco segna sempre la notifica come letta e apre la schermata nativa collegata, con la stessa
+ * logica delle notifiche push (resolvePushTarget + openAppTarget in services/push.service.ts):
+ * url salvato con la notifica oppure related_id in base al tipo. Collaborazioni → dettaglio o lista
+ * nativa, /dashboard/* → Dashboard / prenotazioni host / struttura, strutture, admin, profili, post,
+ * messaggi. Il browser in-app solo per percorsi del sito senza schermata nativa.
  *
  * Fase 2: in cima l'interruttore "Attiva notifiche" per le notifiche push (services/push.service.ts).
  * Spento → token cancellato dal server e scelta ricordata; acceso → permesso iOS (o Impostazioni
@@ -38,41 +41,35 @@ import {
   enablePush,
   disablePush,
   openPushSettings,
+  openAppTarget,
+  resolvePushTarget,
   type PushStatus,
+  type PushTarget,
 } from '../../services/push.service';
 import { formatRelativeTime } from '../../utils/formatters';
-import type { ProfileScreenProps, ProfileStackParamList } from '../../types/navigation';
+import type { ProfileScreenProps } from '../../types/navigation';
 
-type NotificationTarget =
-  | { screen: 'PostDetail'; params: ProfileStackParamList['PostDetail'] }
-  | { screen: 'ViewUserProfile'; params: ProfileStackParamList['ViewUserProfile'] }
-  | { screen: 'MessagesList' };
+/** Destinazione nell'app di una notifica della campanella (stessa logica delle push). */
+function notificationTarget(n: Notification): PushTarget {
+  return resolvePushTarget({
+    url: typeof n.url === 'string' ? n.url : null,
+    type: n.type,
+    related_id: n.related_id,
+  });
+}
 
-/** Destinazione nell'app di una notifica (stessa logica della navbar del sito). */
-function notificationTarget(n: Notification): NotificationTarget | null {
-  const url = typeof n.url === 'string' ? n.url : '';
-  const urlId = (prefix: string) => {
-    if (!url.startsWith(prefix)) return null;
-    const id = url.slice(prefix.length).split(/[/?#]/)[0];
-    return id ? decodeURIComponent(id) : null;
-  };
-  const postFromUrl = urlId('/posts/');
-  if (postFromUrl) return { screen: 'PostDetail', params: { postId: postFromUrl } };
-  const profileFromUrl = urlId('/profile/');
-  if (profileFromUrl) return { screen: 'ViewUserProfile', params: { userId: profileFromUrl } };
-  if (url.startsWith('/messages')) return { screen: 'MessagesList' };
-
-  const type = n.type || '';
-  if (n.related_id) {
-    if (type.includes('post') || type === 'like' || type === 'comment') {
-      return { screen: 'PostDetail', params: { postId: n.related_id } };
-    }
-    if (type.includes('follow') || type.includes('profile')) {
-      return { screen: 'ViewUserProfile', params: { userId: n.related_id } };
-    }
-  }
-  if (type === 'message' || type === 'new_message') return { screen: 'MessagesList' };
-  return null;
+/** Icona in base al tipo di notifica. */
+function notificationIcon(type: string): keyof typeof Ionicons.glyphMap {
+  if (type.includes('like')) return 'heart';
+  if (type.includes('comment')) return 'chatbubble';
+  if (type.includes('follow')) return 'person-add';
+  if (type.includes('message')) return 'mail';
+  if (type.includes('collab') || type.startsWith('jolly_booking')) return 'people';
+  if (type.includes('booking')) return 'calendar';
+  if (type.includes('payment')) return 'card';
+  if (type.includes('bio_link')) return 'link';
+  if (type.includes('post')) return 'image';
+  return 'notifications';
 }
 
 /** Interruttore "Attiva notifiche" (push) in cima alla lista. */
@@ -182,7 +179,7 @@ function PushToggleCard({ userId, isDark }: { userId: string; isDark: boolean })
 export default function NotificationsScreen({
   navigation,
 }: ProfileScreenProps<'Notifications'>) {
-  const { user } = useAuth();
+  const { user, permissions } = useAuth();
   const { isDark } = useTheme();
   const [list, setList] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(true);
@@ -228,10 +225,12 @@ export default function NotificationsScreen({
       } catch (_) {}
     }
     const target = notificationTarget(item);
-    if (!target) return;
-    if (target.screen === 'PostDetail') navigation.navigate('PostDetail', target.params);
-    else if (target.screen === 'ViewUserProfile') navigation.navigate('ViewUserProfile', target.params);
-    else navigation.navigate('MessagesList');
+    if (target.kind === 'notifications') return;
+    try {
+      await openAppTarget(target, navigation, permissions);
+    } catch (e) {
+      console.warn('[notifications] apertura non riuscita:', (e as Error)?.message);
+    }
   };
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
@@ -278,17 +277,8 @@ export default function NotificationsScreen({
           </View>
         }
         renderItem={({ item }) => {
-          const type = item.type || '';
-          const iconName: keyof typeof Ionicons.glyphMap =
-            type.includes('like') ? 'heart'
-            : type.includes('comment') ? 'chatbubble'
-            : type.includes('follow') ? 'person-add'
-            : type.includes('message') ? 'mail'
-            : type.includes('collab') ? 'people'
-            : type.includes('bio_link') ? 'link'
-            : type.includes('post') ? 'image'
-            : 'notifications';
-          const canNavigate = !!notificationTarget(item);
+          const iconName = notificationIcon((item.type || '').toLowerCase());
+          const canNavigate = notificationTarget(item).kind !== 'notifications';
           return (
             <TouchableOpacity
               style={[styles.row, !item.read && styles.rowUnread]}

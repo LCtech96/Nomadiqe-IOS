@@ -3,6 +3,8 @@
  * Schermata di login con email/password (supabase.auth.signInWithPassword, stesso
  * account del sito). Niente login Google: il pulsante non aveva un handler e
  * offrire un login social su iOS obbliga ad aggiungere anche Sign in with Apple.
+ * Account non ancora attivo (email_not_confirmed): "Crea la password" invia il codice
+ * (POST /api/auth/signup-code) e apre VerifyEmail, dove la password si crea nell'app.
  */
 
 import React, { useState } from 'react';
@@ -22,6 +24,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 
 import { Button, Input } from '../../components/ui';
+import { AuthService, isAuthFlowError } from '../../services/auth.service';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
@@ -36,8 +39,28 @@ export default function SignInScreen({ navigation }: AuthScreenProps<'SignIn'>) 
   const { signIn } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();
-  const { tx } = useAuthTexts();
+  const { tx, locale } = useAuthTexts();
   const [loading, setLoading] = useState(false);
+
+  /** Account approvato senza password: codice via email e creazione della password nell'app. */
+  const startCreatePassword = async (rawEmail: string) => {
+    const email = AuthService.normalizeEmail(rawEmail);
+    try {
+      setLoading(true);
+      await AuthService.sendSignupCode(email, { locale });
+      navigation.navigate('VerifyEmail', { email });
+    } catch (error) {
+      const text =
+        isAuthFlowError(error) && error.code === 'network'
+          ? tx('auth.signup.networkError')
+          : isAuthFlowError(error) && error.code === 'rate_limit'
+            ? tx('auth.reset.rateLimit')
+            : tx('auth.reset.sendError');
+      Alert.alert(t('common.error'), text);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const signInSchema = React.useMemo(
     () =>
@@ -68,7 +91,11 @@ export default function SignInScreen({ navigation }: AuthScreenProps<'SignIn'>) 
       if (code === 'invalid_credentials' || /invalid login credentials/i.test(message)) {
         text = tx('auth.signin.invalidCredentials');
       } else if (code === 'email_not_confirmed' || /email not confirmed/i.test(message)) {
-        text = tx('auth.signin.emailNotConfirmed');
+        Alert.alert(t('common.error'), tx('auth.signin.emailNotConfirmed'), [
+          { text: t('common.cancel'), style: 'cancel' },
+          { text: tx('auth.signin.createPassword'), onPress: () => void startCreatePassword(data.email) },
+        ]);
+        return;
       } else if (error?.name === 'AuthRetryableFetchError' || /network request failed/i.test(message)) {
         text = tx('auth.signup.networkError');
       }

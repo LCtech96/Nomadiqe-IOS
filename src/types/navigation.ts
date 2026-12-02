@@ -98,7 +98,7 @@ export type ProfileStackParamList = {
   BookingDetail: { bookingId: string };
   /** Utenti bloccati (screens/profile/BlockedUsersScreen) */
   BlockedUsers: undefined;
-  /** Jolly: richieste e prenotazioni dei servizi, sola lettura (screens/jolly) */
+  /** Jolly: dashboard nativa (servizi, richieste, prenotazioni, collaborazioni, link, pagamenti) (screens/jolly) */
   JollyDashboard: undefined;
 
   // ── Collaborazioni native (screens/collaborations) ─────────────────────────

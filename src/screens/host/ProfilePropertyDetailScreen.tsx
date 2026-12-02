@@ -1,24 +1,66 @@
 /**
  * Scheda struttura nella tab Profilo (ProfileStack 'ProfilePropertyDetail', params { propertyId }).
- * SEGNAPOSTO della fondazione: la rotta è registrata, l'implementazione (wrapper di
- * screens/property/PropertyDetailScreen con proxy di navigazione) arriva dall'area host-property.
+ *
+ * Sostituisce ogni "apri la struttura sul sito" dell'app: "Vedi la struttura" da una prenotazione,
+ * KOL&BED senza la tab Esplora, "Anteprima pubblica" dell'host, notifiche push di tipo struttura.
+ * È la stessa schermata di Esplora (screens/property/PropertyDetailScreen) con un proxy di
+ * navigazione che traduce le sue rotte in quelle dello stack del profilo:
+ *   UserProfile         → ViewUserProfile
+ *   BookingRequest      → ProfileBookingRequest
+ *   PropertyDetail      → ProfilePropertyDetail
+ *   replace('ExploreMap') (indietro senza schermata precedente) → goBack, altrimenti Profile
+ * Se PropertyDetailScreen iniziasse a navigare verso altre rotte solo di Esplora, vanno aggiunte qui.
  */
 
-import React from 'react';
-import { View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import React, { useMemo } from 'react';
 
-import type { ProfileScreenProps } from '../../types/navigation';
-import { EmptyState, ScreenHeader, bookingStyles, useBookingPalette } from '../bookings/bookingUi';
+import PropertyDetailScreen from '../property/PropertyDetailScreen';
+import type { ExploreScreenProps, ProfileScreenProps } from '../../types/navigation';
 
-export default function ProfilePropertyDetailScreen({ navigation }: ProfileScreenProps<'ProfilePropertyDetail'>) {
-  const p = useBookingPalette();
+type ExploreDetailProps = ExploreScreenProps<'PropertyDetail'>;
+type Params = Record<string, unknown> | undefined;
+
+function stringParam(params: Params, key: string): string {
+  const v = params?.[key];
+  return typeof v === 'string' ? v : '';
+}
+
+export default function ProfilePropertyDetailScreen({ navigation, route }: ProfileScreenProps<'ProfilePropertyDetail'>) {
+  const proxy = useMemo(() => {
+    const forward = navigation.navigate as unknown as (name: string, params?: Params) => void;
+
+    const navigate = (name: string, params?: Params) => {
+      switch (name) {
+        case 'UserProfile':
+          navigation.navigate('ViewUserProfile', { userId: stringParam(params, 'userId') });
+          return;
+        case 'BookingRequest':
+          navigation.navigate('ProfileBookingRequest', { propertyId: stringParam(params, 'propertyId') });
+          return;
+        case 'PropertyDetail':
+          navigation.push('ProfilePropertyDetail', { propertyId: stringParam(params, 'propertyId') });
+          return;
+        default:
+          forward(name, params);
+      }
+    };
+
+    const replace = (name: string, params?: Params) => {
+      if (name === 'ExploreMap') {
+        if (navigation.canGoBack()) navigation.goBack();
+        else navigation.navigate('Profile');
+        return;
+      }
+      navigate(name, params);
+    };
+
+    return { ...navigation, navigate, replace } as unknown as ExploreDetailProps['navigation'];
+  }, [navigation]);
+
   return (
-    <SafeAreaView style={[bookingStyles.container, { backgroundColor: p.bg }]} edges={['top']}>
-      <ScreenHeader title="Struttura" onBack={() => navigation.goBack()} />
-      <View style={bookingStyles.centered}>
-        <EmptyState icon="construct-outline" text="In arrivo" hint="Questa sezione sarà presto disponibile nell'app." />
-      </View>
-    </SafeAreaView>
+    <PropertyDetailScreen
+      navigation={proxy}
+      route={route as unknown as ExploreDetailProps['route']}
+    />
   );
 }

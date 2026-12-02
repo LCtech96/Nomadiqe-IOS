@@ -17,12 +17,14 @@
  *  - MessagesList / NewConversation / Conversation → /api/messages del sito (messages senza grant per l'app)
  *  - Notifications → /api/notifications/inbox del sito (notifications senza grant per l'app)
  *  - HostStructure / HostStructureView / EditStructure / NewPropertyOnboarding → lettura di properties +
- *    scritture via /api/properties/* (forma ridotta: video, calendario e iCal → "Gestisci dal sito")
+ *    scritture via /api/properties/* e /api/calendar/sync/* (calendario, iCal Airbnb/Booking e
+ *    posizione nell'app; video assente perché disattivato anche sul sito)
  *
  * Fase 2:
  *  - MyBookings / HostBookings / BookingDetail → bookings (RLS) + /api/messages (richieste) +
  *    /api/bookings/accept|reject (services/bookings.service.ts)
- *  - JollyDashboard → /api/service-requests/mine e /api/jolly/inbox in sola lettura
+ *  - JollyDashboard → dashboard jolly nativa: /api/jolly/services, /api/service-requests/mine,
+ *    /api/jolly/inbox (services/jollyServices.service.ts)
  *  - BlockedUsers → /api/moderation/blocked (utenti bloccati)
  *
  * Pannello admin nativo (solo email admin, constants/admin.ts):

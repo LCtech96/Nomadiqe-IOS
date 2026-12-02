@@ -410,11 +410,6 @@ let linkGuestInFlight: Promise<number> | null = null;
 // ──────────────────────────────────────────────────────────────────────────
 
 export class BookingsService {
-  /** Link della dashboard jolly sul sito (gestione servizi). */
-  static jollyWebsiteUrl(): string {
-    return `${config.website.baseUrl}/dashboard/jolly`;
-  }
-
   /** Pagina pubblica della struttura sul sito. */
   static propertyWebsiteUrl(propertyId: string): string {
     return `${config.website.baseUrl}/properties/${encodeURIComponent(propertyId)}`;

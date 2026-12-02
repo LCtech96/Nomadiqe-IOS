@@ -9,12 +9,17 @@
  *   1. non loggato → Auth (o GuestStack da deep link struttura)
  *   2. loggato, profilo in caricamento → splash
  *   3. loggato, profilo NON caricato (rete/server) → schermata errore con "Riprova" (mai l'onboarding)
- *   4. link_only_path valorizzato → LinkOnlyStack (NavigationContainer separato, tipi in
- *      LinkOnlyStackParamList): LinkOnlyHome risolve il percorso in una schermata nativa
- *      (AccountLinkHostProperties, PropertyDetail, …); browser in-app solo per percorsi sconosciuti
- *   5. Termini + Privacy + Regole della community non ancora accettati nell'app da questo
+ *   4. Termini + Privacy + Regole della community non ancora accettati nell'app da questo
  *      account (App Store 1.2) → TermsAcceptanceScreen a schermo intero, una volta per
- *      utente + versione (services/account.service.ts → useTermsAcceptance)
+ *      utente + versione (services/account.service.ts → useTermsAcceptance). Vale anche per gli
+ *      utenti "solo link": vedono contenuti degli utenti (strutture, profili) in modo nativo.
+ *   5. link_only_path valorizzato → LinkOnlyStack (NavigationContainer separato, tipi in
+ *      LinkOnlyStackParamList). LinkOnlyHome risolve il percorso (account.service →
+ *      parseLinkOnlyPath / resolveShareLink) e apre UNA volta la schermata nativa:
+ *      /properties/<id> → PropertyDetail, /profile/<id> → UserProfile, /share/<hostId> →
+ *      AccountLinkHostProperties, /r|/j|/c/<slug> → redirect pubblico del sito seguito e poi
+ *      come sopra. Browser in-app (WebBrowser, mai Safari) solo per /services/<id> (nessuna
+ *      schermata nativa pubblica dei servizi jolly) e per i percorsi sconosciuti.
  *   6. ruolo assente o onboarding non completato → Onboarding (traveler e jolly approvato esclusi)
  *   7. altrimenti → Main; tab iniziale Home se consentita dai toggle admin, altrimenti Profilo
  *
@@ -22,11 +27,12 @@
  * il token Expo e il tocco su una notifica apre la schermata collegata tramite navigationRef.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { NavigationContainer, createNavigationContainerRef } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { View, Text, Image, StyleSheet, TouchableOpacity, Alert } from 'react-native';
+import { View, Text, Image, StyleSheet, TouchableOpacity, Alert, ActivityIndicator } from 'react-native';
 import { Linking } from 'react-native';
+import * as WebBrowser from 'expo-web-browser';
 import type {
   ExploreScreenProps,
   LinkOnlyScreenProps,
@@ -42,7 +48,12 @@ import { getInitialMainTab, getLinkOnlyPath, needsOnboarding } from '../constant
 import { theme } from '../theme';
 import { supabase } from '../services/supabase';
 import { usePushNotifications } from '../services/push.service';
-import { useTermsAcceptance } from '../services/account.service';
+import {
+  parseLinkOnlyPath,
+  resolveShareLink,
+  useTermsAcceptance,
+  type LinkOnlyTarget,
+} from '../services/account.service';
 
 // Import navigators
 import { AuthStack } from './AuthStack';
@@ -84,10 +95,15 @@ const STATUS_TEXTS = {
     errorBody: 'Controlla la connessione e riprova. Se il problema continua, esci e accedi di nuovo.',
     retry: 'Riprova',
     logout: 'Esci',
-    linkOnlyTitle: 'Accesso limitato al link condiviso',
+    linkOnlyTitle: 'Accesso dal link condiviso',
     linkOnlyBody:
-      'Il tuo account è stato creato da un link condiviso e per ora può vedere solo quella pagina. Aprila sul sito Nomadiqe per continuare.',
-    openLink: 'Apri sul sito',
+      'Il tuo account è stato creato da un link condiviso: per ora puoi vedere solo questa pagina.',
+    linkOnlyResolving: 'Apertura del link…',
+    openLink: 'Apri',
+    webNote: "Questa pagina si apre in una finestra dentro l'app.",
+    invalidTitle: 'Link non più attivo',
+    invalidBody:
+      "Il link con cui ti sei registrato non è più attivo. Chiedi a chi te l'ha inviato un nuovo link, poi tocca Aggiorna.",
     reload: 'Aggiorna',
     openError: 'Impossibile aprire il link.',
   },
@@ -96,10 +112,14 @@ const STATUS_TEXTS = {
     errorBody: 'Check your connection and try again. If the problem persists, sign out and sign in again.',
     retry: 'Try again',
     logout: 'Sign out',
-    linkOnlyTitle: 'Access limited to a shared link',
-    linkOnlyBody:
-      'Your account was created from a shared link and for now can only view that page. Open it on the Nomadiqe website to continue.',
-    openLink: 'Open on the website',
+    linkOnlyTitle: 'Access from a shared link',
+    linkOnlyBody: 'Your account was created from a shared link: for now you can only view this page.',
+    linkOnlyResolving: 'Opening the link…',
+    openLink: 'Open',
+    webNote: 'This page opens in a window inside the app.',
+    invalidTitle: 'Link no longer active',
+    invalidBody:
+      'The link you signed up with is no longer active. Ask the person who sent it for a new link, then tap Refresh.',
     reload: 'Refresh',
     openError: 'Could not open the link.',
   },
@@ -135,16 +155,20 @@ function StatusScreen({
   onSecondary,
   tertiaryLabel,
   onTertiary,
+  busy,
 }: {
   title: string;
   body: string;
   detail?: string | null;
-  primaryLabel: string;
-  onPrimary: () => void;
+  /** Senza etichetta (o con busy) il bottone principale non compare */
+  primaryLabel?: string;
+  onPrimary?: () => void;
   secondaryLabel?: string;
   onSecondary?: () => void;
   tertiaryLabel?: string;
   onTertiary?: () => void;
+  /** true → indicatore di caricamento al posto del bottone principale */
+  busy?: boolean;
 }) {
   const { isDark } = useTheme();
   const palette = isDark ? theme.colors.dark : theme.colors.light;
@@ -158,9 +182,13 @@ function StatusScreen({
           {detail}
         </Text>
       ) : null}
-      <TouchableOpacity style={statusStyles.primaryButton} onPress={onPrimary} accessibilityRole="button">
-        <Text style={statusStyles.primaryText}>{primaryLabel}</Text>
-      </TouchableOpacity>
+      {busy ? (
+        <ActivityIndicator style={statusStyles.busy} color={theme.colors.primary.blue} />
+      ) : primaryLabel && onPrimary ? (
+        <TouchableOpacity style={statusStyles.primaryButton} onPress={onPrimary} accessibilityRole="button">
+          <Text style={statusStyles.primaryText}>{primaryLabel}</Text>
+        </TouchableOpacity>
+      ) : null}
       {secondaryLabel && onSecondary ? (
         <TouchableOpacity style={statusStyles.secondaryButton} onPress={onSecondary} accessibilityRole="button">
           <Text style={[statusStyles.secondaryText, { color: theme.colors.primary.blue }]}>{secondaryLabel}</Text>
@@ -196,40 +224,137 @@ function ProfileErrorScreen() {
   );
 }
 
-/** Traveler "solo link" (profiles.link_only_path): come LinkOnlyGate del sito, può vedere solo quella pagina. */
-function LinkOnlyScreen({ path }: { path: string }) {
+/** Pagina del sito nel browser in-app (sheet di sistema, l'utente resta nell'app). */
+async function openInAppBrowser(url: string, errorMessage: string): Promise<void> {
+  try {
+    await WebBrowser.openBrowserAsync(url, {
+      presentationStyle: WebBrowser.WebBrowserPresentationStyle.PAGE_SHEET,
+      dismissButtonStyle: 'close',
+    });
+  } catch (_) {
+    Alert.alert(errorMessage);
+  }
+}
+
+/** Destinazioni con una schermata nativa nello stack "solo link". */
+type NativeLinkTarget = Extract<LinkOnlyTarget, { kind: 'property' | 'profile' | 'hostProperties' }>;
+
+function isNativeLinkTarget(target: LinkOnlyTarget): target is NativeLinkTarget {
+  return target.kind === 'property' || target.kind === 'profile' || target.kind === 'hostProperties';
+}
+
+/**
+ * Base degli utenti "solo link" (LinkOnlyStack 'LinkOnlyHome', params { path }), come LinkOnlyGate
+ * del sito: risolve link_only_path e apre UNA volta la schermata nativa con navigate (non replace:
+ * la base resta sotto, così l'indietro della scheda struttura torna qui). Pulsanti: Apri (di nuovo),
+ * Aggiorna (ricarica il profilo: se l'admin toglie il limite si passa all'app completa), Esci.
+ * /services/<id> e i percorsi sconosciuti si aprono solo su richiesta, nel browser in-app.
+ */
+function LinkOnlyHomeScreen({ navigation, route }: LinkOnlyScreenProps<'LinkOnlyHome'>) {
   const { refreshProfile, signOut } = useAuth();
   const texts = useStatusTexts();
-  const url = `${config.website.baseUrl}${path}`;
+  const path = route.params.path;
+  const [target, setTarget] = useState<LinkOnlyTarget | null>(null);
+  const autoOpenedRef = useRef(false);
+
+  // Percorso → destinazione (i link brevi /r, /j, /c seguono il redirect pubblico del sito)
+  useEffect(() => {
+    let cancelled = false;
+    const parsed = parseLinkOnlyPath(path);
+    if (parsed.kind !== 'shareLink') {
+      setTarget(parsed);
+      return;
+    }
+    setTarget(null);
+    resolveShareLink(parsed.path)
+      .catch((): LinkOnlyTarget => ({ kind: 'web', url: `${config.website.baseUrl}${parsed.path}` }))
+      .then((resolved) => {
+        if (!cancelled) setTarget(resolved);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path]);
+
+  const openTarget = useCallback(
+    (t: LinkOnlyTarget) => {
+      switch (t.kind) {
+        case 'property':
+          navigation.navigate('PropertyDetail', { propertyId: t.propertyId });
+          return;
+        case 'profile':
+          navigation.navigate('UserProfile', { userId: t.userId });
+          return;
+        case 'hostProperties':
+          navigation.navigate('AccountLinkHostProperties', {
+            hostId: t.hostId,
+            ...(t.refSlug ? { refSlug: t.refSlug } : {}),
+          });
+          return;
+        case 'service':
+        case 'web':
+          openInAppBrowser(t.url, texts.openError);
+          return;
+        default:
+          return;
+      }
+    },
+    [navigation, texts.openError]
+  );
+
+  // Apertura automatica, una sola volta, delle destinazioni native
+  useEffect(() => {
+    if (!target || autoOpenedRef.current || !isNativeLinkTarget(target)) return;
+    autoOpenedRef.current = true;
+    openTarget(target);
+  }, [target, openTarget]);
+
+  const reload = () => {
+    refreshProfile().catch(() => {});
+  };
+  const logout = () => {
+    safeSignOut(signOut);
+  };
+
+  if (!target) {
+    return (
+      <StatusScreen
+        title={texts.linkOnlyTitle}
+        body={texts.linkOnlyResolving}
+        busy
+        tertiaryLabel={texts.logout}
+        onTertiary={logout}
+      />
+    );
+  }
+
+  if (target.kind === 'invalid') {
+    return (
+      <StatusScreen
+        title={texts.invalidTitle}
+        body={texts.invalidBody}
+        primaryLabel={texts.reload}
+        onPrimary={reload}
+        tertiaryLabel={texts.logout}
+        onTertiary={logout}
+      />
+    );
+  }
+
+  const opensInBrowser = target.kind === 'service' || target.kind === 'web';
   return (
     <StatusScreen
       title={texts.linkOnlyTitle}
       body={texts.linkOnlyBody}
-      detail={url}
+      detail={opensInBrowser ? texts.webNote : null}
       primaryLabel={texts.openLink}
-      onPrimary={() => {
-        Linking.openURL(url).catch(() => Alert.alert(texts.openError));
-      }}
+      onPrimary={() => openTarget(target)}
       secondaryLabel={texts.reload}
-      onSecondary={() => {
-        refreshProfile().catch(() => {});
-      }}
+      onSecondary={reload}
       tertiaryLabel={texts.logout}
-      onTertiary={() => {
-        safeSignOut(signOut);
-      }}
+      onTertiary={logout}
     />
   );
-}
-
-/**
- * Base degli utenti "solo link" (LinkOnlyStack 'LinkOnlyHome', params { path }).
- * SEGNAPOSTO della fondazione: per ora mantiene il comportamento precedente (LinkOnlyScreen).
- * L'area account-profile lo sostituisce con la risoluzione di link_only_path in una schermata
- * nativa (apertura automatica una volta + Apri / Aggiorna / Esci).
- */
-function LinkOnlyHomeScreen({ route }: LinkOnlyScreenProps<'LinkOnlyHome'>) {
-  return <LinkOnlyScreen path={route.params.path} />;
 }
 
 /** Stessi nomi dello stack Esplora: PropertyDetailScreen naviga verso 'UserProfile' e 'BookingRequest'. */
@@ -326,6 +451,13 @@ export function RootNavigator() {
     return <ProfileErrorScreen />;
   }
 
+  // Termini + Privacy + Regole della community da accettare (una volta per utente + versione),
+  // prima dell'accesso "solo link", dell'onboarding e dell'app principale (App Store 1.2: anche gli
+  // utenti "solo link" vedono contenuti degli utenti). accept() sblocca sempre, anche se lo storage fallisce
+  if (user && terms.status === 'required') {
+    return <TermsAcceptanceScreen onAccept={terms.accept} />;
+  }
+
   // Accesso limitato al link condiviso (come LinkOnlyGate del sito): stack locale nativo.
   // key = percorso: se link_only_path cambia (Aggiorna) lo stack riparte dalla nuova base.
   const linkOnlyPath = user ? getLinkOnlyPath(profile) : null;
@@ -335,12 +467,6 @@ export function RootNavigator() {
         <LinkOnlyStack path={linkOnlyPath} />
       </NavigationContainer>
     );
-  }
-
-  // Termini + Privacy + Regole della community da accettare (una volta per utente + versione),
-  // prima dell'onboarding e dell'app principale. accept() sblocca sempre, anche se lo storage fallisce
-  if (user && terms.status === 'required') {
-    return <TermsAcceptanceScreen onAccept={terms.accept} />;
   }
 
   const showOnboarding = !!user && needsOnboarding(profile);
@@ -432,6 +558,10 @@ const statusStyles = StyleSheet.create({
     fontSize: 13,
     textAlign: 'center',
     marginBottom: 12,
+  },
+  busy: {
+    marginTop: 20,
+    marginBottom: 8,
   },
   primaryButton: {
     marginTop: 12,

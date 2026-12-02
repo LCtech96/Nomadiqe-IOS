@@ -5,16 +5,22 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { View, Text, StyleSheet, Linking } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import * as WebBrowser from 'expo-web-browser';
 
 import { config } from '../../constants/config';
 import { useTheme } from '../../contexts/ThemeContext';
 import { theme } from '../../theme';
-import { useAuthTexts } from './authTexts';
 
-/** Apre una pagina del sito (es. /legal/privacy) nel browser di sistema (expo-web-browser non è installato). */
+/**
+ * Apre una pagina del sito (solo documenti legali, es. /legal/privacy) nel browser
+ * in-app (expo-web-browser, come TermsAcceptanceScreen); se non è disponibile, nel
+ * browser di sistema. Nessun flusso dell'app (registrazione, password) passa dal sito.
+ */
 export function openWebsitePage(path: string): void {
   const url = `${config.website.baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
-  Linking.openURL(url).catch((err) => console.warn('[auth] Impossibile aprire', url, err));
+  WebBrowser.openBrowserAsync(url).catch(() => {
+    Linking.openURL(url).catch((err) => console.warn('[auth] Impossibile aprire', url, err));
+  });
 }
 
 /**
@@ -80,32 +86,19 @@ export function AuthStatusHeader({
   );
 }
 
-/**
- * I tre passi dopo la registrazione: email → password sul sito → accesso nell'app.
- * (Supabase Auth v2.198 cancella la password se un account non confermato viene
- * confermato via magic link/OTP: per questo la password si crea solo dal link
- * /auth/verify-email?ct=... del sito.)
- */
-export function WebsitePasswordSteps({ email }: { email: string }) {
+/** Riquadro informativo (icona + testo piccolo), es. note sotto i moduli. */
+export function AuthInfoNote({
+  text,
+  icon = 'information-circle-outline',
+}: {
+  text: string;
+  icon?: keyof typeof Ionicons.glyphMap;
+}) {
   const colors = useAuthColors();
-  const { tx } = useAuthTexts();
-  const steps = [tx('auth.verify.step1'), tx('auth.verify.step2'), tx('auth.verify.step3')];
-
   return (
-    <View>
-      <Text style={[styles.sentTo, { color: colors.secondary }]}>{tx('auth.verify.sentTo')}</Text>
-      <Text style={[styles.email, { color: theme.colors.primary.blue }]}>{email}</Text>
-      <View style={[styles.stepsCard, { backgroundColor: colors.card }]}>
-        {steps.map((step, i) => (
-          <View key={i} style={[styles.stepRow, i < steps.length - 1 && styles.stepRowSpacing]}>
-            <View style={styles.stepBadge}>
-              <Text style={styles.stepBadgeText}>{i + 1}</Text>
-            </View>
-            <Text style={[styles.stepText, { color: colors.text }]}>{step}</Text>
-          </View>
-        ))}
-      </View>
-      <Text style={[styles.note, { color: colors.tertiary }]}>{tx('auth.verify.note')}</Text>
+    <View style={[styles.infoNote, { backgroundColor: colors.card }]}>
+      <Ionicons name={icon} size={20} color={colors.secondary} style={styles.infoNoteIcon} />
+      <Text style={[styles.infoNoteText, { color: colors.secondary }]}>{text}</Text>
     </View>
   );
 }
@@ -128,50 +121,18 @@ const styles = StyleSheet.create({
     ...theme.typography.body,
     textAlign: 'center',
   },
-  sentTo: {
-    ...theme.typography.body,
-    textAlign: 'center',
-    marginBottom: theme.spacing.xs,
-  },
-  email: {
-    ...theme.typography.headline,
-    textAlign: 'center',
-    marginBottom: theme.spacing.xl,
-  },
-  stepsCard: {
-    borderRadius: theme.borderRadius.card,
-    padding: theme.spacing.cardPadding,
-    marginBottom: theme.spacing.md,
-  },
-  stepRow: {
+  infoNote: {
     flexDirection: 'row',
     alignItems: 'flex-start',
+    borderRadius: theme.borderRadius.card,
+    padding: theme.spacing.md,
   },
-  stepRowSpacing: {
-    marginBottom: theme.spacing.md,
-  },
-  stepBadge: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: theme.colors.primary.blue,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: theme.spacing.md,
+  infoNoteIcon: {
+    marginRight: theme.spacing.sm,
     marginTop: 1,
   },
-  stepBadgeText: {
+  infoNoteText: {
     ...theme.typography.footnote,
-    color: '#FFFFFF',
-    fontWeight: '700',
-  },
-  stepText: {
-    ...theme.typography.callout,
     flex: 1,
-  },
-  note: {
-    ...theme.typography.footnote,
-    textAlign: 'center',
-    marginBottom: theme.spacing.xl,
   },
 });

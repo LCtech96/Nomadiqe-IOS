@@ -586,10 +586,15 @@ function parseQuery(path: string): Record<string, string> {
 
 /**
  * Destinazione nell'app dei dati di una notifica ({ url } e/o { type, related_id, ... }),
- * con la stessa logica della campanella (NotificationsScreen) e dei payload del sito:
+ * usata sia dalle push sia dalla campanella (NotificationsScreen), con i payload del sito:
  *  - messaggi: type 'message', related_id = mittente (trigger send_message_notification)
- *  - collaborazioni: url /collaborations/<id>, type *collab* o jolly_booking_*
+ *  - collaborazioni: url /collaborations/<id> (lib/collab-notify.ts, request-unified),
+ *    data.collab_id / request_id, related_id solo per i tipi della tabella unificata;
+ *    /collaborations e /dashboard/collaboration-contracts → lista; altri tipi *collab* → Dashboard
+ *  - /dashboard/*: prenotazioni host, struttura, dashboard o prenotazione jolly, altrimenti Dashboard
  *  - prenotazioni: booking_id oppure type *booking* con related_id
+ *  - /profile[?stripe=setup] → profilo dell'utente; /profile/<uuid> → profilo pubblico
+ *  - /admin-panel[...] → pannello admin nativo; /kol-bed → tab KOL&BED
  */
 export function resolvePushTarget(data: Record<string, unknown> | null | undefined): PushTarget {
   const d = data ?? {};
@@ -623,14 +628,31 @@ export function resolvePushTarget(data: Record<string, unknown> | null | undefin
   }
 
   // Collaborazioni (incluse le prenotazioni di servizi jolly, che sono collaborazioni)
-  if (
-    seg[0] === 'collaborations' ||
-    seg[0] === 'dashboard' ||
-    type.includes('collab') ||
-    type.startsWith('jolly_booking')
-  ) {
-    return { kind: 'collaboration', webUrl };
+  const isCollabType = type.includes('collab') || type.startsWith('jolly_booking');
+  const collaborationId =
+    (seg[0] === 'collaborations' ? safeId(seg[1]) : null) ??
+    safeId(str(d.collab_id)) ??
+    (type === 'unified_collab_request' ? safeId(str(d.request_id)) : null) ??
+    (isUnifiedCollabType(type) ? safeId(relatedId) : null);
+  if (collaborationId) return { kind: 'collaboration', collaborationId };
+  if (seg[0] === 'collaborations') return { kind: 'collaborations' };
+
+  // Pagine della dashboard del sito
+  if (seg[0] === 'dashboard') {
+    if (seg[1] === 'collaboration-contracts') return { kind: 'collaborations' };
+    if (seg[1] === 'host' && seg[2] === 'booking-requests') return { kind: 'hostBookings' };
+    if (seg[1] === 'host' && seg[2] === 'properties') {
+      const propertyId = seg[3] && seg[3] !== 'new' ? safeId(seg[3]) : null;
+      return { kind: 'hostStructure', propertyId };
+    }
+    if (seg[1] === 'jolly') {
+      const transactionId = seg[2] === 'bookings' ? safeId(seg[3]) : null;
+      return transactionId ? { kind: 'jollyBooking', transactionId } : { kind: 'jollyDashboard' };
+    }
+    return { kind: 'dashboard', collab: isCollabType };
   }
+  // Notifiche di collaborazione senza un url riconosciuto (mai il sito)
+  if (isCollabType) return { kind: 'dashboard', collab: true };
 
   // Prenotazioni di soggiorni
   const bookingId = safeId(
@@ -640,12 +662,25 @@ export function resolvePushTarget(data: Record<string, unknown> | null | undefin
       (seg[0] === 'bookings' ? seg[1] ?? null : null)
   );
   if (bookingId) return { kind: 'booking', bookingId };
+  if (seg[0] === 'bookings' && !seg[1]) return { kind: 'myBookings' };
 
   if (seg[0] === 'posts' && safeId(seg[1])) return { kind: 'post', postId: safeId(seg[1])! };
-  if (seg[0] === 'profile' && safeId(seg[1])) return { kind: 'profile', userId: safeId(seg[1])! };
+  if (seg[0] === 'profile') {
+    if (!seg[1]) return { kind: 'ownProfile' }; // anche /profile?stripe=setup
+    const userId = uuidOf(seg[1]);
+    if (userId) return { kind: 'profile', userId };
+  }
   if (seg[0] === 'properties' && safeId(seg[1])) {
     return { kind: 'property', propertyId: safeId(seg[1])! };
   }
+
+  // Pannello admin del sito → pannello nativo (le schermate controllano da sole il ruolo admin)
+  if (seg[0] === 'admin-panel') {
+    const section = seg[1] === 'collaborations' ? 'collaborations' : seg[1] === 'chat' ? 'chat' : 'home';
+    return { kind: 'admin', userId: uuidOf(query.userId), section };
+  }
+  if (seg[0] === 'kol-bed') return { kind: 'kolbed' };
+  if (seg[0] === 'notifications') return { kind: 'notifications' };
 
   const related = safeId(relatedId);
   if (related) {
@@ -660,7 +695,10 @@ export function resolvePushTarget(data: Record<string, unknown> | null | undefin
   return { kind: 'notifications' };
 }
 
-/** Apre una pagina del sito nel browser di sistema (SFSafariViewController). */
+/**
+ * Ultima risorsa (target 'web'): pagina del sito senza schermata nativa, nel browser in-app
+ * (SFSafariViewController). Le destinazioni con una schermata nativa non passano mai di qui.
+ */
 async function openWebsite(url: string): Promise<void> {
   try {
     await WebBrowser.openBrowserAsync(url);
@@ -682,60 +720,136 @@ async function fetchDisplayName(userId: string): Promise<string | null> {
 
 type RootNavigationRef = NavigationContainerRefWithCurrent<RootStackParamList>;
 
-/** Naviga a una schermata annidata nel tab indicato; `initial: false` lascia sotto la radice del tab. */
-function navigateInTab(
-  ref: RootNavigationRef,
-  tab: 'ProfileTab' | 'ExploreTab',
-  screen: string,
-  params?: object
+/**
+ * Navigazione minima per aprire una destinazione: il ref del NavigationContainer (push) oppure
+ * la `navigation` di una schermata (campanella): l'azione 'Main' risale fino allo stack radice.
+ */
+export interface AppTargetNavigator {
+  dispatch(action: NavigationAction): void;
+}
+
+/** Schermata dello stack del profilo; `initial: false` lascia sotto la radice del tab (Indietro → Profilo). */
+function navigateInProfile<K extends keyof ProfileStackParamList>(
+  nav: AppTargetNavigator,
+  screen: K,
+  params?: ProfileStackParamList[K]
 ): void {
-  ref.dispatch(
+  nav.dispatch(
     CommonActions.navigate({
       name: 'Main',
-      params: { screen: tab, params: { screen, params, initial: false } },
+      params: { screen: 'ProfileTab', params: { screen, params, initial: false } },
     })
   );
 }
 
-async function openPushTarget(
+/** Schermata dello stack Esplora (stessa regola di navigateInProfile). */
+function navigateInExplore<K extends keyof ExploreStackParamList>(
+  nav: AppTargetNavigator,
+  screen: K,
+  params?: ExploreStackParamList[K]
+): void {
+  nav.dispatch(
+    CommonActions.navigate({
+      name: 'Main',
+      params: { screen: 'ExploreTab', params: { screen, params, initial: false } },
+    })
+  );
+}
+
+/** Radice della tab Profilo (profilo dell'utente): `pop` torna alla schermata esistente invece di aggiungerne una. */
+function openProfileRoot(nav: AppTargetNavigator): void {
+  nav.dispatch(
+    CommonActions.navigate({
+      name: 'Main',
+      params: { screen: 'ProfileTab', params: { screen: 'Profile', pop: true } },
+    })
+  );
+}
+
+/**
+ * Apre nell'app la destinazione di una notifica (push o campanella).
+ * Ogni destinazione ha una schermata nativa; solo 'web' (percorso del sito senza equivalente)
+ * usa il browser in-app come ultima risorsa.
+ */
+export async function openAppTarget(
   target: PushTarget,
-  ref: RootNavigationRef,
+  nav: AppTargetNavigator,
   permissions: FeatureAccess
 ): Promise<void> {
   switch (target.kind) {
     case 'conversation': {
       const name = target.recipientName ?? (await fetchDisplayName(target.recipientId)) ?? 'Conversazione';
-      navigateInTab(ref, 'ProfileTab', 'Conversation', {
+      navigateInProfile(nav, 'Conversation', {
         recipientId: target.recipientId,
         recipientName: name,
       });
       return;
     }
     case 'messages':
-      navigateInTab(ref, 'ProfileTab', 'MessagesList');
+      navigateInProfile(nav, 'MessagesList');
       return;
     case 'booking':
-      navigateInTab(ref, 'ProfileTab', 'BookingDetail', { bookingId: target.bookingId });
+      navigateInProfile(nav, 'BookingDetail', { bookingId: target.bookingId });
+      return;
+    case 'myBookings':
+      navigateInProfile(nav, 'MyBookings');
       return;
     case 'collaboration':
-      if (permissions.dashboard) navigateInTab(ref, 'ProfileTab', 'Dashboard');
-      else await openWebsite(target.webUrl ?? `${config.website.baseUrl}/dashboard`);
+      navigateInProfile(nav, COLLAB_DETAIL_ROUTE, collabDetailParams(target.collaborationId));
       return;
-    case 'post':
-      navigateInTab(ref, 'ProfileTab', 'PostDetail', { postId: target.postId });
+    case 'collaborations':
+      navigateInProfile(nav, 'CollabList');
       return;
-    case 'profile':
-      navigateInTab(ref, 'ProfileTab', 'ViewUserProfile', { userId: target.userId });
+    case 'dashboard':
+      // Dashboard nascosta per l'utente (toggle admin): collaborazioni → lista, altro → profilo
+      if (permissions.dashboard) navigateInProfile(nav, 'Dashboard');
+      else if (target.collab) navigateInProfile(nav, 'CollabList');
+      else openProfileRoot(nav);
       return;
-    case 'property':
-      if (permissions.explore) {
-        navigateInTab(ref, 'ExploreTab', 'PropertyDetail', { propertyId: target.propertyId });
+    case 'hostBookings':
+      navigateInProfile(nav, 'HostBookings');
+      return;
+    case 'hostStructure':
+      if (target.propertyId) navigateInProfile(nav, 'HostStructureView', { propertyId: target.propertyId });
+      else navigateInProfile(nav, 'HostStructure', {});
+      return;
+    case 'jollyDashboard':
+      navigateInProfile(nav, 'JollyDashboard');
+      return;
+    case 'jollyBooking':
+      navigateInProfile(nav, 'JollyBookingDetail', { transactionId: target.transactionId });
+      return;
+    case 'ownProfile':
+      openProfileRoot(nav);
+      return;
+    case 'admin':
+      if (target.userId) navigateInProfile(nav, 'AdminUserDetail', { userId: target.userId });
+      else if (target.section === 'collaborations') navigateInProfile(nav, 'AdminCollaborations');
+      else if (target.section === 'chat') navigateInProfile(nav, 'AdminChat');
+      else navigateInProfile(nav, 'AdminHome');
+      return;
+    case 'kolbed':
+      if (permissions.kolBed) {
+        nav.dispatch(CommonActions.navigate({ name: 'Main', params: { screen: 'KOLBEDTab' } }));
+      } else if (permissions.dashboard) {
+        navigateInProfile(nav, 'Dashboard');
       } else {
-        await openWebsite(`${config.website.baseUrl}/properties/${encodeURIComponent(target.propertyId)}`);
+        navigateInProfile(nav, 'CollabList');
       }
       return;
+    case 'post':
+      navigateInProfile(nav, 'PostDetail', { postId: target.postId });
+      return;
+    case 'profile':
+      navigateInProfile(nav, 'ViewUserProfile', { userId: target.userId });
+      return;
+    case 'property':
+      // Senza Esplora (di solito host): scheda struttura nella tab Profilo, mai il sito
+      if (permissions.explore) navigateInExplore(nav, 'PropertyDetail', { propertyId: target.propertyId });
+      else navigateInProfile(nav, 'ProfilePropertyDetail', { propertyId: target.propertyId });
+      return;
     case 'notifications':
-      navigateInTab(ref, 'ProfileTab', 'Notifications');
+      navigateInProfile(nav, 'Notifications');
       return;
     case 'web':
       await openWebsite(target.url);
@@ -841,7 +955,7 @@ export function usePushNotifications({
       Notifications.clearLastNotificationResponseAsync().catch(() => {});
       const data = response.notification.request.content.data as Record<string, unknown> | undefined;
       const target = resolvePushTarget(data);
-      openPushTarget(target, navigationRef, permissionsRef.current).catch((err) =>
+      openAppTarget(target, navigationRef, permissionsRef.current).catch((err) =>
         log('apertura notifica non riuscita', err)
       );
     }, 350);

@@ -7,8 +7,9 @@
  *   ne ha più di una attiva → scelta nel modale)
  * - creator → host: POST /api/kol-bed/creator-request (la RLS non consente al creator l'insert).
  *   L'API non ha campi per struttura / voli: finiscono nel messaggio insieme alle note.
- * - Fase 2: selezione "Esperienze Jolly dell'host" (i Jolly collaboratori di un host non sono
- *   leggibili dal client in produzione).
+ * - Stesso modulo del sito (dialog creator → host di app/kol-bed/page.tsx): nessuna selezione di
+ *   "Esperienze Jolly dell'host", perché il sito non ha né il campo né un'API che elenchi i Jolly
+ *   collaboratori di un host. Dopo l'invio la richiesta compare in "Le mie collaborazioni" (Dashboard).
  */
 
 import React, { useEffect, useState, useCallback } from 'react';
@@ -307,7 +308,6 @@ export function CollaborationRequestSheet({
                   <Text style={[styles.label, { color: textColor }]}>{t('kolbed.collabCoverFlights')}</Text>
                   <Switch value={coverFlights} onValueChange={setCoverFlights} />
                 </View>
-                {/* Fase 2: "Esperienze Jolly dell'host" (Jolly collaboratori non leggibili dal client) */}
 
                 <Text style={[styles.sectionLabel, { color: secondary, marginTop: theme.spacing.md }]}>
                   {t('kolbed.collabCalendarTitle')}

@@ -23,12 +23,10 @@ import {
   ActivityIndicator,
   Image,
   Dimensions,
-  Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
-import * as WebBrowser from 'expo-web-browser';
 
 import { Button, Avatar, Badge, LanguagePickerModal, BioText } from '../../components/ui';
 import { useAuth } from '../../contexts/AuthContext';
@@ -43,7 +41,6 @@ import type { Property } from '../../types/property';
 import type { Post } from '../../types/post';
 import { useFocusEffect } from '@react-navigation/native';
 import type { ProfileScreenProps } from '../../types/navigation';
-import { config } from '../../constants/config';
 import { isAdminEmail } from '../../constants/admin';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -357,21 +354,13 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
             )}
           </View>
 
-          {/* Creator: follower per social e lingue parlate (modifica sul sito, stessa pagina dell'onboarding) */}
+          {/* Creator: follower per social e lingue parlate (schermata nativa, stesse regole dell'onboarding) */}
           {profile.role === 'creator' && (
             <View style={styles.gridRow}>
               <GridCard
                 icon="people-circle-outline"
                 label="Aggiorna follower e lingue"
-                onPress={() => {
-                  const url = `${config.website.baseUrl}/onboarding?edit_step=social&return_to=%2Fprofile`;
-                  WebBrowser.openBrowserAsync(url, {
-                    presentationStyle: WebBrowser.WebBrowserPresentationStyle.FULL_SCREEN,
-                    dismissButtonStyle: 'close',
-                  })
-                    .then(() => refreshProfile())
-                    .catch(() => Linking.openURL(url).catch(() => {}));
-                }}
+                onPress={() => navigation.navigate('AccountCreatorSocialEdit')}
               />
               <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />
             </View>

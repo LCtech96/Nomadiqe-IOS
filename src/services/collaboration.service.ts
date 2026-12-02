@@ -24,7 +24,6 @@
 
 import { supabase } from './supabase';
 import { apiGet, apiPost } from './api';
-import { config } from '../constants/config';
 import type { UserProfile } from '../types';
 
 /** Stati della tabella unificata collaboration_requests (lib/collab-funnel.ts del sito). */
@@ -327,33 +326,6 @@ export function parseCollabDate(value: string | null | undefined): Date | null {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-/**
- * Prossima azione per la riga della lista (porting di nextActionLabel di
- * components/collaborations/collab-list-client.tsx del sito).
- */
-export function collabNextActionLabel(item: CollaborationItem): string {
-  const isInitiator = item.viewer.role === 'initiator';
-  const status = item.status ?? 'pending';
-  if (status === 'pending') return isInitiator ? 'In attesa della controparte' : 'Accetta o rifiuta';
-  if (status === 'negotiation' || status === 'approved') return 'Rivedi e firma';
-  if (status === 'contract_pending' && (item.current_step === 3 || item.current_step === 4)) {
-    const viewerIsCreator = item.counterpart_role === 'host';
-    if (item.current_step === 3 && viewerIsCreator) return 'Carica i biglietti';
-    if (item.current_step === 4 && !viewerIsCreator) return 'Carica il calendario';
-    return 'In attesa della controparte';
-  }
-  if (status === 'contract_pending') {
-    const signed = isInitiator ? !!item.initiator_accepted_at : !!item.target_accepted_at;
-    return signed ? 'In attesa della controparte' : 'Firma il contratto';
-  }
-  if (status === 'active') {
-    const rated = isInitiator ? !!item.rating_by_initiator : !!item.rating_by_target;
-    if (item.execution_completed_at && !rated) return 'Invia rating';
-    return 'In esecuzione';
-  }
-  return 'Apri';
-}
-
 /** Posizione dello step corrente nella lista degli step ("Step X di N"). */
 export function collabStepPosition(currentStep: number | null | undefined, guarantee: boolean): {
   index: number;
@@ -497,15 +469,6 @@ export class CollaborationService {
   /** Collaborazione ancora aperta (non rifiutata/annullata/scaduta/completata). */
   static isOpen(status: CollaborationStatus | null | undefined): boolean {
     return !CLOSED_STATUSES.includes((status ?? 'pending') as CollaborationStatus);
-  }
-
-  /**
-   * @deprecated Le collaborazioni si gestiscono nell'app (ProfileStack 'CollabList' / 'CollabDetail').
-   * Resta solo finché DashboardScreen non passa alle schermate native; poi va eliminato.
-   */
-  static websiteUrl(id?: string | null): string {
-    const base = `${config.website.baseUrl}/collaborations`;
-    return id ? `${base}/${encodeURIComponent(id)}` : base;
   }
 
   /**

@@ -1,15 +1,15 @@
 /**
  * Booking Detail Screen
  * Dettaglio di una prenotazione (riga di `bookings`, visibile via RLS al viaggiatore e all'host).
- * Azioni: scrivere all'host / all'ospite (Conversation) e aprire la pagina della struttura sul sito.
+ * Azioni: scrivere all'host / all'ospite (Conversation) e aprire la scheda della struttura
+ * nell'app (ProfilePropertyDetail, stessa schermata di Esplora).
  * Modifiche e cancellazioni non hanno un'API: si concordano con l'host nei messaggi.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, ActivityIndicator, Image, Alert } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, ActivityIndicator, Image } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import * as WebBrowser from 'expo-web-browser';
 
 import { Button } from '../../components/ui';
 import { useAuth } from '../../contexts/AuthContext';
@@ -98,9 +98,7 @@ export default function BookingDetailScreen({ navigation, route }: ProfileScreen
   const counterpartName = counterpart?.full_name || counterpart?.username || (isTraveler ? 'Host' : 'Ospite');
 
   const openProperty = () => {
-    WebBrowser.openBrowserAsync(BookingsService.propertyWebsiteUrl(booking.property_id)).catch(() =>
-      Alert.alert('Errore', 'Impossibile aprire la pagina della struttura.')
-    );
+    navigation.navigate('ProfilePropertyDetail', { propertyId: booking.property_id });
   };
 
   return (

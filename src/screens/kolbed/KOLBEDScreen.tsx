@@ -9,8 +9,8 @@
  *   creator_status non esiste in produzione.
  * - nicchie creator non caricate (creator_niches non ha grant per il client).
  * - le richieste di collaborazione passano dalle API del sito (vedi CollaborationRequestSheet).
- * - il dettaglio struttura si apre nella tab Esplora (ExploreStack 'PropertyDetail') solo se è
- *   abilitata (permissions.explore); altrimenti si apre la pagina della struttura sul sito.
+ * - il dettaglio struttura si apre sempre nell'app: nella tab Esplora (ExploreStack 'PropertyDetail')
+ *   se è abilitata (permissions.explore), altrimenti nella tab Profilo ('ProfilePropertyDetail').
  * - limite giornaliero degli swipe (host, creator e jolly con account Base, contati dal server):
  *   ogni swipe passa da POST /api/kol-bed/swipe (vedi kolbedSwipeLimit.ts). Al limite solo un
  *   messaggio neutro, senza promuovere né collegare l'account a pagamento (Apple 3.1.1).
@@ -45,7 +45,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
-import * as WebBrowser from 'expo-web-browser';
+import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 
 import { Card, Avatar, Badge, BioText } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
@@ -60,7 +60,6 @@ import { KolbedSwipeStack } from './KolbedSwipeStack';
 import { KolbedCreatorCard } from './KolbedCreatorCard';
 import { CollaborationRequestSheet } from './CollaborationRequestSheet';
 import { isSiteAdminEmail } from '../../constants/permissions';
-import { config } from '../../constants/config';
 import { visiblePropertyImages } from '../../services/explore.service';
 import {
   buildKolbedDeck,
@@ -88,6 +87,7 @@ import {
 import type { UserProfile } from '../../types';
 import type { UserRole } from '../../types/user';
 import type { Property } from '../../types/property';
+import type { MainTabParamList } from '../../types/navigation';
 
 // ──────────────────────────────────────────────────────────────────────────
 // Types & constants
@@ -465,19 +465,18 @@ export default function KOLBEDScreen() {
 
   // ── Actions ────────────────────────────────────────────────────────────
   /**
-   * La tab Esplora è montata solo se permissions.explore (MainTabs): in quel caso il dettaglio
-   * si apre in ExploreStack 'PropertyDetail', altrimenti la pagina della struttura sul sito.
+   * Scheda struttura sempre nell'app. KOLBEDTab è una schermata diretta del navigatore delle tab
+   * (useNavigation = tab navigator, non serve getParent). La tab Esplora è montata solo se
+   * permissions.explore (MainTabs): in quel caso ExploreStack 'PropertyDetail', altrimenti la
+   * stessa scheda nella tab Profilo (ProfileStack 'ProfilePropertyDetail').
    */
   const openPropertyDetail = (propertyId: string) => {
+    const tabNav = navigation as unknown as BottomTabNavigationProp<MainTabParamList>;
     if (permissions.explore) {
-      (navigation.getParent() as { navigate: (tab: string, params?: { screen: string; params: { propertyId: string } }) => void })
-        ?.navigate('ExploreTab', { screen: 'PropertyDetail', params: { propertyId } });
+      tabNav.navigate('ExploreTab', { screen: 'PropertyDetail', params: { propertyId }, initial: false });
       return;
     }
-    const url = `${config.website.baseUrl}/properties/${encodeURIComponent(propertyId)}`;
-    WebBrowser.openBrowserAsync(url).catch(() =>
-      Alert.alert(t('common.error'), 'Impossibile aprire la pagina della struttura.')
-    );
+    tabNav.navigate('ProfileTab', { screen: 'ProfilePropertyDetail', params: { propertyId }, initial: false });
   };
 
   const handleSwipeLeft = (p: UserProfile) => {

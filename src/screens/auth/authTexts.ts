@@ -1,6 +1,6 @@
 /**
- * Testi delle schermate di autenticazione (registrazione con waitlist, verifica
- * email sul sito, recupero password con codice OTP).
+ * Testi delle schermate di autenticazione (registrazione con waitlist, creazione
+ * della password nell'app con codice via email, recupero password con codice OTP).
  *
  * Le chiavi stanno sotto `auth.*` del sistema i18n (contexts/I18nContext): se
  * vengono aggiunte a constants/translations.ts hanno la precedenza; altrimenti si
@@ -14,9 +14,10 @@ const it = {
   // Accedi
   'auth.signin.subtitle': 'Bentornato su Nomadiqe',
   'auth.signin.invalidCredentials':
-    'Email o password non corretti. Se non hai ancora creato la password, usa il link che ti abbiamo inviato via email oppure "Password dimenticata?".',
+    'Email o password non corretti. Se non hai ancora creato la password, tocca "Registrati" e inserisci la tua email: ti invieremo un codice per crearla qui nell\'app. Altrimenti usa "Password dimenticata?".',
   'auth.signin.emailNotConfirmed':
-    'Il tuo account non è ancora attivo: apri il link che ti abbiamo inviato via email e crea la password sul sito.',
+    'Il tuo account non è ancora attivo: crea la tua password nell\'app con il codice che ti inviamo via email.',
+  'auth.signin.createPassword': 'Crea la password',
 
   // Registrati (passo email)
   'auth.signup.subtitle':
@@ -28,14 +29,14 @@ const it = {
   'auth.signup.existingTitle': 'Hai già un account',
   'auth.signup.existingMessage': 'L\'email {{email}} è già registrata su Nomadiqe. Accedi con email e password.',
   'auth.signup.existingNoPassword':
-    'Non hai ancora creato la password? Ti inviamo di nuovo il link per crearla sul sito.',
+    'Non hai ancora creato la password? Ti inviamo un codice via email per crearla qui nell\'app.',
   'auth.signup.alreadyRegisteredTitle': 'Account già esistente',
   'auth.signup.alreadyRegisteredResent':
-    'Questa email ha già un account. Ti abbiamo inviato di nuovo il link per creare la password sul sito.',
+    'Questa email ha già un account. Se non hai ancora creato la password, ti abbiamo inviato un codice per crearla nell\'app.',
   'auth.signup.alreadyRegisteredNotResent':
     'Questa email ha già un account. Accedi con la tua password oppure usa "Password dimenticata?".',
   'auth.signup.emailNotSent':
-    'Account creato, ma non siamo riusciti a inviare l\'email. Tocca "Invia di nuovo il link" tra qualche istante.',
+    'Account creato, ma non siamo riusciti a inviare l\'email con il codice. Tocca "Invia di nuovo il codice" tra un minuto.',
   'auth.signup.pendingTitle': 'Richiesta in valutazione',
   'auth.signup.pendingMessage':
     'Abbiamo già ricevuto la tua richiesta di accesso per {{email}}. Ti scriveremo via email (controlla anche lo spam) appena sarà approvata: a quel punto torna qui e completa la registrazione.',
@@ -82,17 +83,24 @@ const it = {
   'auth.waitlist.doneNext':
     'Quando sarai approvato, torna qui, tocca "Registrati" e inserisci la stessa email per completare la registrazione.',
 
-  // Verifica email (password creata sul sito)
-  'auth.verify.title': 'Controlla la tua email',
-  'auth.verify.sentTo': 'Ti abbiamo inviato il link per attivare l\'account a',
-  'auth.verify.step1': 'Apri l\'email di Nomadiqe (se non la trovi, controlla lo spam).',
-  'auth.verify.step2': 'Tocca il link: si apre il sito nomadiqe.com, dove crei la tua password. Il link vale 7 giorni.',
-  'auth.verify.step3': 'Torna nell\'app e accedi con la tua email e la password appena creata.',
-  'auth.verify.note': 'Per sicurezza la password si crea solo dal link nell\'email, non nell\'app.',
-  'auth.verify.goToSignIn': 'Ho creato la password: accedi',
-  'auth.verify.resend': 'Invia di nuovo il link',
-  'auth.verify.resendSuccess': 'Ti abbiamo inviato un nuovo link. Controlla la posta (anche lo spam).',
-  'auth.verify.resendError': 'Non è stato possibile inviare l\'email. Riprova tra qualche minuto.',
+  // Creazione della password nell'app (codice via email, schermata VerifyEmail)
+  'auth.create.title': 'Crea la tua password',
+  'auth.create.subtitle':
+    'Abbiamo inviato un codice a 6 cifre a {{email}}. Inseriscilo qui sotto e scegli la tua password (controlla anche lo spam).',
+  'auth.create.codeVerified': 'Codice verificato: scegli la tua password',
+  'auth.create.submit': 'Crea password e accedi',
+  'auth.create.codeResent': 'Richiesta inviata',
+  'auth.create.codeResentMessage':
+    'Se il tuo account deve ancora creare la password, riceverai un nuovo codice a {{email}} entro pochi minuti. Il codice precedente non è più valido.',
+  'auth.create.note':
+    'Il codice arriva solo agli account approvati che non hanno ancora una password. Se hai già una password, accedi oppure usa "Password dimenticata?".',
+  'auth.create.successTitle': 'Account attivato',
+  'auth.create.successSignedIn': 'La tua password è stata creata e hai effettuato l\'accesso. Benvenuto su Nomadiqe!',
+  'auth.create.successSignIn': 'La tua password è stata creata. Ora accedi con la tua email e la nuova password.',
+  'auth.create.error': 'Non è stato possibile creare la password. Riprova.',
+  'auth.create.sendCode': 'Crea la password con un codice',
+  'auth.create.haveAccount': 'Hai già una password?',
+  'auth.create.missingEmail': 'Email mancante: torna indietro e inserisci la tua email.',
 
   // Recupero password (codice OTP)
   'auth.reset.subtitle': 'Inserisci l\'email del tuo account: ti invieremo un codice di verifica a 6 cifre.',
@@ -127,9 +135,10 @@ export type AuthTextKey = keyof typeof it;
 const en: Record<AuthTextKey, string> = {
   'auth.signin.subtitle': 'Welcome back to Nomadiqe',
   'auth.signin.invalidCredentials':
-    'Wrong email or password. If you have not created your password yet, use the link we emailed you or "Forgot password?".',
+    'Wrong email or password. If you have not created your password yet, tap "Sign Up" and enter your email: we will send you a code to create it right here in the app. Otherwise use "Forgot password?".',
   'auth.signin.emailNotConfirmed':
-    'Your account is not active yet: open the link we emailed you and create your password on the website.',
+    'Your account is not active yet: create your password in the app with the code we email you.',
+  'auth.signin.createPassword': 'Create password',
 
   'auth.signup.subtitle':
     'Nomadiqe is in invite-only beta. Enter your email: if it is already approved you complete the registration, otherwise you request access.',
@@ -140,14 +149,14 @@ const en: Record<AuthTextKey, string> = {
   'auth.signup.existingTitle': 'You already have an account',
   'auth.signup.existingMessage': '{{email}} is already registered on Nomadiqe. Sign in with your email and password.',
   'auth.signup.existingNoPassword':
-    'Haven\'t created your password yet? We can send you the link to create it on the website again.',
+    'Haven\'t created your password yet? We will email you a code to create it right here in the app.',
   'auth.signup.alreadyRegisteredTitle': 'Account already exists',
   'auth.signup.alreadyRegisteredResent':
-    'This email already has an account. We sent you the link to create your password on the website again.',
+    'This email already has an account. If you have not created your password yet, we sent you a code to create it in the app.',
   'auth.signup.alreadyRegisteredNotResent':
     'This email already has an account. Sign in with your password or use "Forgot password?".',
   'auth.signup.emailNotSent':
-    'Account created, but we could not send the email. Tap "Resend link" in a moment.',
+    'Account created, but we could not send the email with the code. Tap "Resend code" in a minute.',
   'auth.signup.pendingTitle': 'Request under review',
   'auth.signup.pendingMessage':
     'We already received your access request for {{email}}. We will email you (check spam too) as soon as it is approved: then come back here and complete the registration.',
@@ -191,16 +200,23 @@ const en: Record<AuthTextKey, string> = {
   'auth.waitlist.doneNext':
     'Once approved, come back here, tap "Sign Up" and enter the same email to complete the registration.',
 
-  'auth.verify.title': 'Check your email',
-  'auth.verify.sentTo': 'We sent the link to activate your account to',
-  'auth.verify.step1': 'Open the email from Nomadiqe (if you can\'t find it, check spam).',
-  'auth.verify.step2': 'Tap the link: the nomadiqe.com website opens and you create your password there. The link is valid for 7 days.',
-  'auth.verify.step3': 'Come back to the app and sign in with your email and the password you just created.',
-  'auth.verify.note': 'For security, the password can only be created from the link in the email, not in the app.',
-  'auth.verify.goToSignIn': 'I created my password: sign in',
-  'auth.verify.resend': 'Resend link',
-  'auth.verify.resendSuccess': 'We sent you a new link. Check your inbox (and spam).',
-  'auth.verify.resendError': 'We could not send the email. Try again in a few minutes.',
+  'auth.create.title': 'Create your password',
+  'auth.create.subtitle':
+    'We sent a 6-digit code to {{email}}. Enter it below and choose your password (check spam too).',
+  'auth.create.codeVerified': 'Code verified: choose your password',
+  'auth.create.submit': 'Create password and sign in',
+  'auth.create.codeResent': 'Request sent',
+  'auth.create.codeResentMessage':
+    'If your account still needs a password, you will receive a new code at {{email}} within a few minutes. The previous code is no longer valid.',
+  'auth.create.note':
+    'The code is only sent to approved accounts that do not have a password yet. If you already have a password, sign in or use "Forgot password?".',
+  'auth.create.successTitle': 'Account activated',
+  'auth.create.successSignedIn': 'Your password has been created and you are now signed in. Welcome to Nomadiqe!',
+  'auth.create.successSignIn': 'Your password has been created. Now sign in with your email and the new password.',
+  'auth.create.error': 'We could not create the password. Please try again.',
+  'auth.create.sendCode': 'Create your password with a code',
+  'auth.create.haveAccount': 'Already have a password?',
+  'auth.create.missingEmail': 'Email missing: go back and enter your email.',
 
   'auth.reset.subtitle': 'Enter your account email: we will send you a 6-digit verification code.',
   'auth.reset.sendCode': 'Send code',

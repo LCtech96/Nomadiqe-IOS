@@ -178,13 +178,23 @@ export class OnboardingService {
     await apiPost('/api/onboarding/creator/state', body);
   }
 
-  /** Sostituisce tutti gli account social dell'utente (PUT /api/social-accounts, come l'onboarding creator del sito). */
+  /**
+   * Sostituisce tutti gli account social dell'utente (PUT /api/social-accounts, come l'onboarding
+   * creator del sito). follower_count (intero ≥ 0) viene inviato se presente; senza, il server
+   * conserva il valore salvato.
+   */
   static async replaceSocialAccounts(accounts: SocialAccountInput[]): Promise<void> {
     await apiFetch('/api/social-accounts', {
       method: 'PUT',
       body: {
         accounts: accounts
-          .map((a) => ({ platform: a.platform.trim(), username: a.username.trim() }))
+          .map((a) => ({
+            platform: a.platform.trim(),
+            username: a.username.trim(),
+            ...(Number.isSafeInteger(a.follower_count) && (a.follower_count as number) >= 0
+              ? { follower_count: a.follower_count }
+              : {}),
+          }))
           .filter((a) => a.platform && a.username),
       },
     });

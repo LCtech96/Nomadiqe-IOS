@@ -1,10 +1,11 @@
 /**
  * Auth Stack Navigation
- * Stack per autenticazione, con gli stessi flussi del sito:
+ * Stack per autenticazione, tutto nell'app (nessun passaggio dal sito):
  *  - SignIn: email + password (supabase.auth.signInWithPassword)
- *  - SignUp: waitlist / register-approved (la password si crea sul sito dal link email)
- *  - VerifyEmail: istruzioni per creare la password sul sito, poi accesso nell'app
+ *  - SignUp: waitlist / register-approved (delivery 'code': codice a 6 cifre via email)
+ *  - VerifyEmail: "Crea la tua password": codice + nuova password, poi accesso nell'app
  *  - ForgotPassword: codice OTP a 6 cifre + nuova password (nessun deep link)
+ * Le pagine legali si aprono nel browser in-app.
  */
 
 import React from 'react';

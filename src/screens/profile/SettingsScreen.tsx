@@ -1,22 +1,26 @@
 /**
  * Settings Screen
- * Menu impostazioni: assistenza (email + FAQ sul sito), tema, privacy e sicurezza
- * (utenti bloccati), note legali e eliminazione dell'account.
+ * Menu impostazioni: assistenza (email + FAQ), tema, privacy e sicurezza (utenti bloccati),
+ * note legali, abbonamento ed eliminazione dell'account.
  *
  * Fase 1 (backend di produzione): tolti i ticket di assistenza in-app (support_tickets*)
  * e "Invita host / Invita creator" (invitations): tabelle che in produzione non esistono.
- * L'assistenza è un contatto testuale aperto con Linking (mail / browser).
+ * L'assistenza è un contatto testuale: email con mailto:, FAQ e note legali (pagine del sito)
+ * nel browser in-app (WebBrowser), senza uscire dall'app.
  *
  * Fase 2 (App Store):
  *  - 5.1.1(v) "Elimina account": conferma in due passaggi nell'app (conseguenze → digita
  *    ELIMINA), poi AccountService.deleteMyAccount (services/account.service.ts): cancella il
- *    token push di questa installazione dal server, RPC delete_user_account e uscita. Con un
- *    abbonamento attivo o Stripe Connect collegato l'eliminazione si blocca con un
- *    messaggio e il link al sito / all'assistenza.
+ *    token push di questa installazione dal server, RPC delete_user_account e uscita.
+ *    Blocchi (resolveAccountDeletionBlockers): Account Pro non disdetto → "Gestisci abbonamento"
+ *    apre la schermata nativa AccountSubscription (disdetta a fine periodo; un Pro già disdetto
+ *    non blocca più); piano annuale → richiesta di disdetta all'assistenza (il sito non ha
+ *    un'API per disdirlo); Stripe Connect collegato → assistenza.
  *  - 1.2 "Utenti bloccati" (BlockedUsers) e link a Termini, Privacy e Regole della community
  *    (stessi indirizzi della schermata di accettazione, LEGAL_URLS di account.service).
- *  - 3.1.1 nessun acquisto né link all'acquisto di piani a pagamento (Account Pro):
- *    qui l'abbonamento compare solo come motivo di blocco dell'eliminazione.
+ *  - 3.1.1 nessun acquisto, prezzo o link all'acquisto di piani a pagamento: la riga
+ *    "Abbonamento" compare solo a chi ha già un piano (pro / annuale) e permette solo di
+ *    vederlo e disdirlo.
  */
 
 import React, { useRef, useState } from 'react';
@@ -35,6 +39,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import * as WebBrowser from 'expo-web-browser';
 
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
@@ -46,8 +51,11 @@ import {
   ACCOUNT_DELETE_CONFIRM_WORD,
   AccountService,
   LEGAL_URLS,
-  getAccountDeletionBlockers,
+  getSubscriptionSummary,
+  hasManageableSubscription,
+  resolveAccountDeletionBlockers,
   type AccountDeletionBlocker,
+  type SubscriptionKind,
 } from '../../services/account.service';
 import type { ProfileScreenProps } from '../../types/navigation';
 
@@ -83,6 +91,8 @@ const SETTINGS_TEXTS = {
     communityRules: 'Regole della community',
     allLegal: 'Tutte le note legali',
     sectionAccount: 'Account',
+    subscription: 'Abbonamento',
+    subscriptionHint: 'Vedi il tuo piano e disdici l\'abbonamento.',
     deleteAccount: 'Elimina account',
     deleteAccountHint: 'Elimina definitivamente il tuo account e i dati collegati.',
     checking: 'Verifica dell\'account in corso…',
@@ -113,11 +123,16 @@ const SETTINGS_TEXTS = {
     deletedTitle: 'Account eliminato',
     deletedMessage: 'Il tuo account e i dati collegati sono stati eliminati. Grazie per aver usato Nomadiqe.',
     blockedTitle: 'Prima di eliminare l\'account',
-    blockedSubscription:
-      'Hai un abbonamento attivo (Account Pro o piano annuale). Disdicilo dal tuo profilo sul sito nomadiqe.com, così non riceverai altri addebiti; poi torna qui per eliminare l\'account.',
+    blockedSubscriptionPro:
+      'Hai un Account Pro attivo. Disdicilo da Impostazioni → Abbonamento: resterà attivo fino a fine periodo e non ti verrà più addebitato, poi potrai eliminare l\'account.',
+    blockedSubscriptionAnnual:
+      'Hai un piano annuale attivo: per disdirlo scrivi all\'assistenza, così non verrà rinnovato. Dopo la disdetta potrai eliminare l\'account.',
+    blockedSubscriptionOther:
+      'Hai un abbonamento attivo: scrivi all\'assistenza per disdirlo, così non riceverai altri addebiti. Poi potrai eliminare l\'account.',
     blockedPayouts:
       'Hai un account Stripe collegato per ricevere i pagamenti. Per chiudere eventuali pagamenti in sospeso e scollegare Stripe scrivi all\'assistenza: ti aiutiamo a completare l\'eliminazione.',
-    openWebsite: 'Gestisci abbonamento sul sito',
+    manageSubscription: 'Gestisci abbonamento',
+    requestSubscriptionCancel: 'Richiedi la disdetta',
     writeSupport: 'Scrivi all\'assistenza',
   },
   en: {
@@ -129,6 +144,8 @@ const SETTINGS_TEXTS = {
     communityRules: 'Community rules',
     allLegal: 'All legal notices',
     sectionAccount: 'Account',
+    subscription: 'Subscription',
+    subscriptionHint: 'See your plan and cancel your subscription.',
     deleteAccount: 'Delete account',
     deleteAccountHint: 'Permanently delete your account and the related data.',
     checking: 'Checking your account…',
@@ -157,11 +174,16 @@ const SETTINGS_TEXTS = {
     deletedTitle: 'Account deleted',
     deletedMessage: 'Your account and the related data have been deleted. Thank you for using Nomadiqe.',
     blockedTitle: 'Before deleting your account',
-    blockedSubscription:
-      'You have an active subscription (Pro Account or yearly plan). Cancel it from your profile on nomadiqe.com so you are not charged again, then come back here to delete your account.',
+    blockedSubscriptionPro:
+      'You have an active Pro account. Cancel it from Settings → Subscription: it stays active until the end of the period and you will not be charged again, then you can delete your account.',
+    blockedSubscriptionAnnual:
+      'You have an active yearly plan: to cancel it write to support, so it is not renewed. After the cancellation you can delete your account.',
+    blockedSubscriptionOther:
+      'You have an active subscription: write to support to cancel it, so you are not charged again. Then you can delete your account.',
     blockedPayouts:
       'You have a Stripe account connected to receive payments. To settle any pending payouts and disconnect Stripe, write to support: we will help you complete the deletion.',
-    openWebsite: 'Manage subscription on the website',
+    manageSubscription: 'Manage subscription',
+    requestSubscriptionCancel: 'Request cancellation',
     writeSupport: 'Write to support',
   },
 } as const;
@@ -184,6 +206,8 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
   // Eliminazione account
   const [deleteStep, setDeleteStep] = useState<DeleteStep>('closed');
   const [blockers, setBlockers] = useState<AccountDeletionBlocker[]>([]);
+  /** Tipo di piano al momento della verifica (testo e azione del blocco abbonamento) */
+  const [blockedSubscriptionKind, setBlockedSubscriptionKind] = useState<SubscriptionKind>('none');
   const [confirmText, setConfirmText] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -204,10 +228,25 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
     ? theme.colors.dark.secondaryBackground
     : theme.colors.light.background;
 
+  const showOpenError = () => {
+    Alert.alert(t('common.error'), `${supportTexts.openError} ${SUPPORT_EMAIL}`);
+  };
+
+  /**
+   * Pagine del sito (FAQ, note legali) nel browser in-app: l'utente resta nell'app.
+   * mailto: e gli altri schemi passano da Linking (app Mail).
+   */
   const openSupportLink = (url: string) => {
-    Linking.openURL(url).catch(() => {
-      Alert.alert(t('common.error'), `${supportTexts.openError} ${SUPPORT_EMAIL}`);
-    });
+    if (/^https?:\/\//i.test(url)) {
+      WebBrowser.openBrowserAsync(url, {
+        presentationStyle: WebBrowser.WebBrowserPresentationStyle.PAGE_SHEET,
+        dismissButtonStyle: 'close',
+      }).catch(() => {
+        Linking.openURL(url).catch(showOpenError);
+      });
+      return;
+    }
+    Linking.openURL(url).catch(showOpenError);
   };
 
   // ---------------------------------------------------------------------------
@@ -221,7 +260,10 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
     setDeleteError(null);
   };
 
-  /** Apre il flusso: ricarica il profilo per avere lo stato aggiornato di abbonamento/Stripe. */
+  /**
+   * Apre il flusso: ricarica il profilo per avere lo stato aggiornato di abbonamento/Stripe e,
+   * per l'Account Pro, verifica se è già stato disdetto (allora non blocca).
+   */
   const startDeleteFlow = async () => {
     const seq = ++deleteFlowSeqRef.current;
     setConfirmText('');
@@ -235,9 +277,17 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
       Alert.alert(t('common.error'), texts.checkError);
       return;
     }
-    const found = getAccountDeletionBlockers(current);
+    const found = await resolveAccountDeletionBlockers(current);
+    if (seq !== deleteFlowSeqRef.current) return;
     setBlockers(found);
+    setBlockedSubscriptionKind(getSubscriptionSummary(current).kind);
     setDeleteStep(found.length > 0 ? 'blocked' : 'info');
+  };
+
+  /** Dal blocco dell'eliminazione alla schermata nativa dell'abbonamento. */
+  const goToSubscription = () => {
+    closeDeleteFlow();
+    navigation.navigate('AccountSubscription');
   };
 
   const confirmMatches = confirmText.trim() === ACCOUNT_DELETE_CONFIRM_WORD;
@@ -311,22 +361,40 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
 
       case 'blocked': {
         const hasSubscription = blockers.includes('subscription');
+        // Account Pro: disdetta nativa; piano annuale (o non riconosciuto): richiesta all'assistenza
+        const isProSubscription = hasSubscription && blockedSubscriptionKind === 'pro';
+        const subscriptionText = isProSubscription
+          ? texts.blockedSubscriptionPro
+          : blockedSubscriptionKind === 'annual'
+            ? texts.blockedSubscriptionAnnual
+            : texts.blockedSubscriptionOther;
         return (
           <>
             <Ionicons name="alert-circle" size={40} color={theme.colors.warning} style={styles.modalIcon} />
             <Text style={[styles.modalTitle, { color: textColor }]}>{texts.blockedTitle}</Text>
             {hasSubscription ? (
-              <Text style={[styles.modalBody, { color: secondaryColor }]}>{texts.blockedSubscription}</Text>
+              <Text style={[styles.modalBody, { color: secondaryColor }]}>{subscriptionText}</Text>
             ) : null}
             {blockers.includes('payouts') ? (
               <Text style={[styles.modalBody, { color: secondaryColor }]}>{texts.blockedPayouts}</Text>
             ) : null}
-            {hasSubscription ? (
+            {isProSubscription ? (
+              <Button onPress={goToSubscription} style={styles.modalButton}>
+                {texts.manageSubscription}
+              </Button>
+            ) : hasSubscription ? (
               <Button
-                onPress={() => openSupportLink(AccountService.websiteManageUrl(profile?.role))}
+                onPress={() =>
+                  openSupportLink(
+                    AccountService.supportSubscriptionMailto(
+                      profile?.username,
+                      blockedSubscriptionKind === 'annual' ? 'annual' : 'other'
+                    )
+                  )
+                }
                 style={styles.modalButton}
               >
-                {texts.openWebsite}
+                {texts.requestSubscriptionCancel}
               </Button>
             ) : null}
             <Button
@@ -488,9 +556,16 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
           {renderLinkRow('library-outline', texts.allLegal, () => openSupportLink(LEGAL_URLS.all), { external: true })}
         </View>
 
-        {/* Account (App Store 5.1.1(v): eliminazione nell'app) */}
+        {/* Account: abbonamento (solo chi ha già un piano; mai acquisti, App Store 3.1.1) ed
+            eliminazione nell'app (App Store 5.1.1(v)) */}
         <View style={[styles.section, { borderTopColor: separatorColor }]}>
           {renderSectionTitle(texts.sectionAccount)}
+          {hasManageableSubscription(profile) ? (
+            <>
+              {renderLinkRow('card-outline', texts.subscription, () => navigation.navigate('AccountSubscription'))}
+              <Text style={[styles.rowHint, { color: secondaryColor }]}>{texts.subscriptionHint}</Text>
+            </>
+          ) : null}
           {renderLinkRow('trash-outline', texts.deleteAccount, startDeleteFlow, { destructive: true })}
           <Text style={[styles.rowHint, { color: secondaryColor }]}>{texts.deleteAccountHint}</Text>
         </View>

@@ -8,24 +8,31 @@
  *   title ← name, base_price_per_night ← price_per_night, type ← property_type, host_id ← owner_id.
  *   In produzione NON esistono: host_id, offer_type, status, type, structure_type,
  *   base_price_per_night, video_uploads, sconti, impostazioni KOL&BED, *_ical_import_url.
- * - Scritture SOLO tramite API del sito (Bearer Supabase, services/api.ts):
- *   creazione  → POST /api/properties/create (OnboardingService.createProperty)
+ * - Scritture SOLO tramite API del sito (Bearer Supabase, services/api.ts; ogni route verifica
+ *   lato server che l'utente sia il proprietario):
+ *   creazione  → POST /api/properties/create (OnboardingService.createProperty; accetta anche
+ *                location_data, structure_kind, shared_zones, rooms, pet_*)
  *   modifica   → POST /api/properties/update (invia TUTTI i campi correnti: la route
  *                azzera quelli non inviati, es. rooms, pet_allowed, cleaning_fee)
+ *   posizione  → POST /api/properties/update-location (pin sulla mappa)
  *   eliminazione → DELETE /api/properties/delete?id=
  *   foto       → upload Cloudinary (OnboardingService.uploadImage) + `images` via /update
  *                (il server rimette media_approval_status = 'pending' → moderazione admin)
- *   link iCal  → PATCH /api/properties/[id]/calendar-sync
- * - Calendario e prezzi per data (Fase 2, tabella `property_daily_pricing`, come il calendario
+ *   link iCal  → PATCH /api/properties/[id]/calendar-sync (URL export di Airbnb / Booking.com)
+ *   sync iCal  → POST /api/calendar/sync/[id] (il server scarica i calendari esterni e chiude
+ *                le date occupate in property_daily_pricing; non riapre le date liberate)
+ *   link da condividere → POST /api/host/referral-links (ospite diretto o creator con %),
+ *                GET /api/host/search-creators; il link è `${sito}/r/<slug>` (da dare ad altri)
+ * - Calendario e prezzi per data (tabella `property_daily_pricing`, come il calendario
  *   host del sito):
  *   lettura   → GET  /api/properties/daily-pricing?propertyId=&from=&to= (pubblica); se la route
  *               non risponde, lettura diretta della tabella (SELECT pubblica)
  *   scrittura → POST /api/properties/daily-pricing (solo proprietario, il server scrive con il
  *               client admin). MAI scritture dirette su property_daily_pricing dal client.
  *   export    → feed iCal pubblico /api/calendar/ical/<id>.ics (date chiuse / riservate KOL&BED)
- * - Fase 2: `property_media`, bucket "properties", RPC *_property_media e l'edge function
- *   sync-property-calendar non esistono (o non sono verificate) in produzione;
- *   `property_availability` è in sola lettura (colonne: date, available, price_override).
+ * - Non esistono in produzione: `property_media`, bucket "properties", RPC *_property_media
+ *   (moderazione foto = properties.media_approval_status) e upload video (HOST_VIDEO_UPLOAD_ENABLED
+ *   = false sul sito). `property_availability` è in sola lettura (date, available, price_override).
  *   I metodi relativi restano per compatibilità ma non toccano il database.
  */
 
@@ -47,8 +54,10 @@ const MAX_VIDEOS_PER_MONTH = config.propertyMedia.maxVideosPerMonthPerProperty;
 /** Lato lungo massimo delle foto caricate (limite corpo richiesta delle API del sito) */
 const PHOTO_MAX_SIDE = 2000;
 
-/** Messaggio per le funzioni non ancora disponibili nell'app (Fase 2) */
-const FASE2_MESSAGE = 'Funzione non ancora disponibile nell\'app: gestiscila dal sito Nomadiqe.';
+/** Messaggio per le funzioni che non esistono in produzione (video, property_media, ...) */
+const FASE2_MESSAGE = 'Funzione non disponibile.';
+/** Timeout della sincronizzazione iCal: il server scarica i calendari e salva una data alla volta */
+const CALENDAR_SYNC_TIMEOUT_MS = 90000;
 
 /**
  * Riga di `property_availability` vista dall'app. In produzione la tabella ha solo
@@ -121,6 +130,16 @@ export interface PropertyMediaRow {
   created_at: string;
 }
 
+/** Struttura intera o camere con spazi in comune (properties.structure_kind, lib/property-kind.ts del sito). */
+export type StructureKind = 'entire' | 'rooms_shared';
+
+/** Camera con i suoi posti letto (properties.rooms, come il form del sito: { name, beds, type }). */
+export interface PropertyRoom {
+  name: string;
+  beds?: number;
+  type?: string;
+}
+
 /**
  * Struttura con le colonne di produzione oltre ai campi legacy di `Property`
  * (riempiti da normalizeProperty).
@@ -135,7 +154,7 @@ export type ProductionProperty = Property & {
   pet_allowed?: boolean | null;
   pet_price?: number | null;
   cleaning_frequency_days?: number | null;
-  rooms?: Array<{ name: string; beds?: number; type?: string }> | null;
+  rooms?: PropertyRoom[] | null;
   shared_zones?: string[] | null;
   structure_kind?: string | null;
   airbnb_ical_url?: string | null;
@@ -146,22 +165,116 @@ export type ProductionProperty = Property & {
 export interface PropertyUpdateChanges {
   name?: string;
   description?: string | null;
+  /** Enum del DB (apartment | house | b&b | hotel | villa | other) */
+  property_type?: string;
+  structure_kind?: StructureKind;
+  /** Zone in comune (solo con rooms_shared: con 'entire' vengono svuotate, come il sito) */
+  shared_zones?: string[];
+  rooms?: PropertyRoom[];
   address?: string;
   city?: string;
   country?: string;
+  /** Codice IATA di 3 lettere o null (il server salva null se non valido) */
+  nearest_airport_iata?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  /**
+   * Campi da AGGIORNARE in location_data (street, street_number, city, region, postal_code,
+   * country): si uniscono a quelli già salvati, riletti dal server al momento del salvataggio.
+   * latitude/longitude di location_data seguono sempre le colonne inviate.
+   */
+  location_data?: Record<string, unknown>;
   price_per_night?: number;
   max_guests?: number;
   bedrooms?: number | null;
   bathrooms?: number | null;
   amenities?: string[];
   is_active?: boolean;
+  pet_allowed?: boolean;
+  pet_price?: number | null;
+  cleaning_fee?: number | null;
+  cleaning_frequency_days?: number | null;
   images?: string[];
+}
+
+/**
+ * Payload di creazione dal wizard host: CreatePropertyPayload più i campi che
+ * /api/properties/create accetta già (location_data, struttura, camere, animali, pulizie).
+ */
+export type HostCreatePropertyPayload = CreatePropertyPayload & {
+  structure_kind?: StructureKind;
+  shared_zones?: string[];
+  rooms?: PropertyRoom[];
+  pet_allowed?: boolean;
+  pet_price?: number | null;
+  cleaning_fee?: number | null;
+  cleaning_frequency_days?: number | null;
+  nearest_airport_iata?: string | null;
+  location_data?: Record<string, unknown>;
+};
+
+/** Creator trovato da GET /api/host/search-creators (link referral). */
+export interface ReferralCreator {
+  id: string;
+  username: string | null;
+  full_name: string | null;
+  avatar_url: string | null;
 }
 
 function toNumberOrNull(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
   const n = typeof value === 'number' ? value : parseFloat(String(value));
   return Number.isFinite(n) ? n : null;
+}
+
+/** Struttura intera / camere in comune: valore salvato, altrimenti dedotto dal tipo (resolveStructureKind del sito). */
+export function resolveStructureKind(p: { structure_kind?: string | null; property_type?: string | null } | null | undefined): StructureKind {
+  if (p?.structure_kind === 'entire' || p?.structure_kind === 'rooms_shared') return p.structure_kind;
+  return p?.property_type === 'b&b' || p?.property_type === 'hotel' ? 'rooms_shared' : 'entire';
+}
+
+/**
+ * "Via Roma 10" → { street: 'Via Roma', street_number: '10' }. Stessa regola del form del sito
+ * (numeri come "23/A", "15 bis"); senza numero finale street_number è ''.
+ */
+export function parseStreetAddress(address: string | null | undefined): { street: string; street_number: string } {
+  const value = String(address ?? '').trim();
+  const match = value.match(/\s+(\d+[/-]?[A-Za-z]?(\s+(bis|ter|quater))?)$/i);
+  if (!match || match.index === undefined) return { street: value, street_number: '' };
+  return { street: value.substring(0, match.index).trim(), street_number: match[1].trim() };
+}
+
+/** Totale posti letto (somma di rooms[].beds). */
+export function bedsFromRooms(rooms: readonly PropertyRoom[] | null | undefined): number {
+  if (!Array.isArray(rooms)) return 0;
+  return rooms.reduce((sum, room) => {
+    const beds = toNumberOrNull(room?.beds);
+    return sum + (beds !== null && beds > 0 ? Math.round(beds) : 0);
+  }, 0);
+}
+
+/** Coordinate utilizzabili per la mappa (né null né 0,0). */
+export function hasValidCoordinates(lat: unknown, lng: unknown): boolean {
+  const la = toNumberOrNull(lat);
+  const lo = toNumberOrNull(lng);
+  return la !== null && lo !== null && Math.abs(la) <= 90 && Math.abs(lo) <= 180 && !(la === 0 && lo === 0);
+}
+
+/**
+ * Link iCal plausibile (vuoto = nessun link). Come il dialog del sito ma accetta anche gli URL
+ * di Booking.com che contengono "ical" senza ".ics". Il server non valida gli URL.
+ */
+export function isLikelyIcalUrl(value: string | null | undefined): boolean {
+  const v = String(value ?? '').trim();
+  if (!v) return true;
+  if (!/^https?:\/\//i.test(v)) return false;
+  const lower = v.toLowerCase();
+  return lower.includes('.ics') || lower.includes('ical');
+}
+
+/** Testo di ricerca sicuro per /api/host/search-creators (il server lo inserisce in un filtro .or()). */
+export function sanitizeCreatorQuery(q: string): string {
+  return q.replace(/[,()%*\\]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 /** Nome da mostrare: `name` (aggiornato dal sito) con fallback su `title`. */
@@ -212,7 +325,7 @@ export class PropertiesService {
    * Crea una struttura con POST /api/properties/create (solo ruolo host; dopo l'onboarding
    * il sito richiede anche l'accesso dashboard). Errori: ApiError con il messaggio del server.
    */
-  static async createProperty(payload: CreatePropertyPayload): Promise<ProductionProperty> {
+  static async createProperty(payload: HostCreatePropertyPayload): Promise<ProductionProperty> {
     const created = await OnboardingService.createProperty(payload);
     return normalizeProperty(created as Record<string, unknown>);
   }
@@ -231,35 +344,56 @@ export class PropertiesService {
       throw new Error(`Puoi caricare al massimo ${MAX_PHOTOS} foto per struttura.`);
     }
 
+    /** Valore di `changes` se presente (anche null), altrimenti quello salvato */
+    const pick = <K extends keyof PropertyUpdateChanges>(key: K, saved: unknown): unknown =>
+      changes[key] !== undefined ? changes[key] : saved;
+
+    const savedKind =
+      row.structure_kind === 'entire' || row.structure_kind === 'rooms_shared' ? (row.structure_kind as StructureKind) : null;
+    const finalKind: StructureKind | null = changes.structure_kind ?? savedKind;
+    const savedZones = Array.isArray(row.shared_zones) ? row.shared_zones : [];
+
     const payload: Record<string, unknown> = {
       propertyId,
       name: changes.name ?? row.name ?? row.title ?? '',
-      description: changes.description !== undefined ? changes.description : (row.description ?? null),
-      property_type: row.property_type ?? 'other',
+      description: pick('description', row.description ?? null),
+      property_type: changes.property_type ?? row.property_type ?? 'other',
       address: changes.address ?? row.address ?? '',
       city: changes.city ?? row.city ?? '',
       country: changes.country ?? row.country ?? '',
-      nearest_airport_iata: row.nearest_airport_iata ?? null,
-      latitude: row.latitude ?? null,
-      longitude: row.longitude ?? null,
+      nearest_airport_iata: pick('nearest_airport_iata', row.nearest_airport_iata ?? null),
+      latitude: pick('latitude', row.latitude ?? null),
+      longitude: pick('longitude', row.longitude ?? null),
       price_per_night: changes.price_per_night ?? toNumberOrNull(row.price_per_night) ?? 0,
       max_guests: changes.max_guests ?? (Number(row.max_guests) || 1),
-      bedrooms: changes.bedrooms !== undefined ? changes.bedrooms : (row.bedrooms ?? null),
-      bathrooms: changes.bathrooms !== undefined ? changes.bathrooms : (row.bathrooms ?? null),
+      bedrooms: pick('bedrooms', row.bedrooms ?? null),
+      bathrooms: pick('bathrooms', row.bathrooms ?? null),
       amenities: changes.amenities ?? (Array.isArray(row.amenities) ? row.amenities : []),
       is_active: changes.is_active ?? (row.is_active === false ? false : true),
       video_url: row.video_url ?? null,
-      pet_allowed: row.pet_allowed ?? false,
-      pet_price: row.pet_price ?? null,
-      cleaning_fee: row.cleaning_fee ?? null,
-      cleaning_frequency_days: row.cleaning_frequency_days ?? null,
-      rooms: Array.isArray(row.rooms) ? row.rooms : [],
-      shared_zones: Array.isArray(row.shared_zones) ? row.shared_zones : [],
+      pet_allowed: changes.pet_allowed ?? (row.pet_allowed === true),
+      pet_price: pick('pet_price', row.pet_price ?? null),
+      cleaning_fee: pick('cleaning_fee', row.cleaning_fee ?? null),
+      cleaning_frequency_days: pick('cleaning_frequency_days', row.cleaning_frequency_days ?? null),
+      rooms: changes.rooms ?? (Array.isArray(row.rooms) ? row.rooms : []),
+      // Struttura intera → nessuna zona in comune (come il form del sito)
+      shared_zones: finalKind === 'entire' ? [] : (changes.shared_zones ?? savedZones),
     };
-    if (row.location_data && typeof row.location_data === 'object') payload.location_data = row.location_data;
-    if (row.structure_kind === 'entire' || row.structure_kind === 'rooms_shared') {
-      payload.structure_kind = row.structure_kind;
+    const savedLocation =
+      row.location_data && typeof row.location_data === 'object' && !Array.isArray(row.location_data)
+        ? (row.location_data as Record<string, unknown>)
+        : null;
+    if (changes.location_data) {
+      const merged: Record<string, unknown> = { ...(savedLocation ?? {}), ...changes.location_data };
+      if (payload.latitude != null && payload.longitude != null) {
+        merged.latitude = payload.latitude;
+        merged.longitude = payload.longitude;
+      }
+      payload.location_data = merged;
+    } else if (savedLocation) {
+      payload.location_data = savedLocation;
     }
+    if (finalKind) payload.structure_kind = finalKind;
     // La route rifiuta (400) se mancano nome, indirizzo, città, paese o ospiti: meglio un
     // messaggio chiaro prima di caricare/riordinare le foto di una bozza incompleta.
     const missing = (['name', 'address', 'city', 'country'] as const).filter(
@@ -504,14 +638,14 @@ export class PropertiesService {
   }
 
   /**
-   * Fase 2: RPC approve_property_media assente in produzione (si modera dal sito).
+   * RPC approve_property_media assente in produzione (moderazione dal pannello admin, /api/admin/*).
    */
   static async approvePropertyMedia(_mediaId: string, _reviewedBy?: string): Promise<void> {
     throw new Error(FASE2_MESSAGE);
   }
 
   /**
-   * Fase 2: RPC reject_property_media assente in produzione (si modera dal sito).
+   * RPC reject_property_media assente in produzione (moderazione dal pannello admin, /api/admin/*).
    */
   static async rejectPropertyMedia(_mediaId: string, _reviewedBy?: string): Promise<void> {
     throw new Error(FASE2_MESSAGE);
@@ -520,7 +654,7 @@ export class PropertiesService {
   /**
    * Disponibilità per un periodo (sola lettura, usata dal calendario della richiesta di
    * collaborazione). Unisce `property_availability` (available=false → occupied) e il
-   * calendario host `property_daily_pricing` che l'host gestisce dal sito o dall'app:
+   * calendario host `property_daily_pricing` (gestito dall'app o dal sito con le stesse API):
    * closed → closed, kolbed → collab_available, price_cents → price_override (euro).
    * Lancia solo se falliscono entrambe le letture.
    */
@@ -661,7 +795,7 @@ export class PropertiesService {
       if (isApiError(err) && (routeMissing || notEnabled)) {
         throw new ApiError(
           err.status,
-          'Il salvataggio del calendario dall\'app non è ancora attivo. Riprova più tardi o usa il sito Nomadiqe.',
+          'Il salvataggio del calendario non è ancora attivo. Riprova più tardi.',
           DAILY_PRICING_NOT_ENABLED,
           err.data
         );
@@ -743,16 +877,79 @@ export class PropertiesService {
   }
 
   /**
-   * Fase 2: l'edge function sync-property-calendar non è verificata in produzione:
-   * nessuna chiamata, la sincronizzazione si avvia dal sito.
+   * Importa ora le date occupate dai link iCal salvati (POST /api/calendar/sync/[id], solo
+   * proprietario). Il server scarica i calendari di Airbnb / Booking.com e chiude quelle date
+   * nel calendario Nomadiqe (non riapre le date che si liberano). Non lancia: in errore
+   * { ok: false, error } con il messaggio del server (es. 400 "Nessun URL iCal configurato…").
    */
-  static async triggerCalendarSync(_propertyId: string): Promise<{ ok: boolean; error?: string }> {
-    return { ok: false, error: FASE2_MESSAGE };
+  static async triggerCalendarSync(propertyId: string): Promise<{ ok: boolean; blockedCount?: number; error?: string }> {
+    try {
+      const res = await apiPost<{ success?: boolean; blockedCount?: unknown }>(
+        `/api/calendar/sync/${encodeURIComponent(propertyId)}`,
+        undefined,
+        { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS }
+      );
+      const count = toNumberOrNull(res?.blockedCount);
+      return { ok: true, blockedCount: count !== null && count > 0 ? Math.round(count) : 0 };
+    } catch (err) {
+      if (isApiError(err) && err.status === 0 && err.code === 'timeout') {
+        return {
+          ok: false,
+          error: 'La sincronizzazione sta richiedendo più tempo del previsto. Riprova tra qualche minuto.',
+        };
+      }
+      const msg = (err as { message?: unknown })?.message;
+      return { ok: false, error: typeof msg === 'string' && msg.trim() ? msg.trim() : 'Sincronizzazione non riuscita.' };
+    }
   }
 
-  /** Pagina di gestione della struttura sul sito (foto, video, calendario, iCal). */
-  static websiteManageUrl(propertyId?: string | null): string {
-    const base = config.website.baseUrl;
-    return propertyId ? `${base}/properties/${encodeURIComponent(propertyId)}/manage` : `${base}/dashboard/host`;
+  /**
+   * Sposta il pin della struttura (POST /api/properties/update-location, solo proprietario):
+   * aggiorna latitude/longitude e le coordinate in location_data.
+   */
+  static async updatePropertyLocation(propertyId: string, latitude: number, longitude: number): Promise<void> {
+    if (!hasValidCoordinates(latitude, longitude)) throw new Error('Posizione non valida.');
+    await apiPost('/api/properties/update-location', { propertyId, latitude, longitude });
+  }
+
+  /**
+   * Crea un link da condividere per la struttura (POST /api/host/referral-links, solo host
+   * proprietario): 'direct_guest' = link personale per un ospite, 'creator' = link referral con
+   * la % del creator (minimo deciso dal server). Restituisce l'URL pubblico `${sito}/r/<slug>`.
+   */
+  static async createPropertyShareLink(input: {
+    propertyId: string;
+    kind: 'direct_guest' | 'creator';
+    creatorId?: string;
+    commissionPercent?: number;
+  }): Promise<string> {
+    const body: Record<string, unknown> = { kind: input.kind, property_id: input.propertyId, quantity: 1 };
+    if (input.kind === 'creator') {
+      body.creator_id = input.creatorId ?? null;
+      body.commission_percent = input.commissionPercent ?? 0;
+    }
+    const res = await apiPost<{ links?: Array<{ slug?: unknown }> }>('/api/host/referral-links', body);
+    const slug = res?.links?.[0]?.slug;
+    if (typeof slug !== 'string' || !slug.trim()) throw new Error('Link non creato. Riprova.');
+    return `${config.website.baseUrl}/r/${encodeURIComponent(slug.trim())}`;
+  }
+
+  /**
+   * Creator per username o nome (GET /api/host/search-creators, riservata agli host).
+   * Almeno 2 caratteri; i caratteri speciali dei filtri vengono tolti (sanitizeCreatorQuery).
+   */
+  static async searchReferralCreators(q: string, signal?: AbortSignal): Promise<ReferralCreator[]> {
+    const query = sanitizeCreatorQuery(q);
+    if (query.length < 2) return [];
+    const res = await apiGet<{ creators?: unknown }>('/api/host/search-creators', { q: query }, { signal });
+    const list = Array.isArray(res?.creators) ? (res.creators as Array<Record<string, unknown>>) : [];
+    return list
+      .filter((c) => typeof c?.id === 'string')
+      .map((c) => ({
+        id: c.id as string,
+        username: typeof c.username === 'string' ? c.username : null,
+        full_name: typeof c.full_name === 'string' ? c.full_name : null,
+        avatar_url: typeof c.avatar_url === 'string' ? c.avatar_url : null,
+      }));
   }
 }

@@ -1,21 +1,24 @@
 /**
  * Host Structure Screen ("La mia struttura")
  *
- * Fase 1 (backend di produzione) — forma ridotta:
- * - elenco e selezione delle strutture dell'host (lettura diretta di `properties`, owner_id)
- * - riepilogo con le colonne di produzione + "Modifica dati struttura"
- *   (EditStructure → POST /api/properties/update)
+ * Tutto nell'app (versione nativa di /properties/<id>/manage e /calendar del sito):
+ * - elenco e selezione delle strutture dell'host (lettura diretta di `properties`, owner_id),
+ *   con pull-to-refresh
+ * - riepilogo con le colonne di produzione (ospiti, camere, bagni, posti letto, tipo) +
+ *   "Modifica dati struttura" (EditStructure → POST /api/properties/update)
+ * - "Posizione sulla mappa" (HostPropertyLocation → POST /api/properties/update-location)
+ * - "Anteprima pubblica" (ProfilePropertyDetail: la scheda come la vedono gli ospiti) e
+ *   "Link per ospiti e creator" (HostPropertyLinks: link pubblico, link personale, referral)
  * - foto: upload su Cloudinary tramite il sito + `images` salvate con /api/properties/update;
  *   rimozione e copertina allo stesso modo. Con foto nuove il server rimette la struttura
  *   in attesa di approvazione admin (media_approval_status = 'pending').
  * - elimina struttura → DELETE /api/properties/delete
  * - "Calendario e prezzi" (HostPricingCalendar): stato e prezzo per data dei prossimi 6 mesi
  *   (GET/POST /api/properties/daily-pricing, mai scritture dirette su property_daily_pricing)
- *   e link del feed iCal. Visibile solo con permissions.calendar (toggle admin "Calendario",
- *   come la pagina /calendar del sito).
- * Fase 2: video (HOST_VIDEO_UPLOAD_ENABLED = false sul sito, nessun bucket video) e import
- * iCal Airbnb/Booking con sincronizzazione (edge function non verificata): per ora c'è solo
- * il link "Gestisci dal sito" verso /properties/<id>/manage.
+ *   e link del feed iCal; sotto, HostCalendarSyncCard per importare le date occupate da Airbnb /
+ *   Booking.com (PATCH /api/properties/[id]/calendar-sync + POST /api/calendar/sync/[id]).
+ *   Visibili solo con permissions.calendar (toggle admin "Calendario", come /calendar del sito).
+ * Video: non presente perché l'upload è disattivato anche sul sito (HOST_VIDEO_UPLOAD_ENABLED = false).
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
@@ -28,7 +31,7 @@ import {
   Image,
   Alert,
   ActivityIndicator,
-  Linking,
+  RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -42,11 +45,14 @@ import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
 import {
   PropertiesService,
+  bedsFromRooms,
   propertyDisplayName,
   type ProductionProperty,
 } from '../../services/properties.service';
+import { propertyTypeLabel, structureKindLabel } from '../../services/explore.service';
 import type { ProfileScreenProps } from '../../types/navigation';
 import { HostPricingCalendar } from './HostPricingCalendar';
+import { HostCalendarSyncCard } from './HostCalendarSyncCard';
 
 /** Foto scelta dalla galleria, non ancora caricata */
 interface PickedPhoto {
@@ -78,34 +84,54 @@ export default function HostStructureScreen({
   const [property, setProperty] = useState<ProductionProperty | null>(null);
   const [properties, setProperties] = useState<ProductionProperty[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [updatingPhotos, setUpdatingPhotos] = useState(false);
   const [selectedPhotos, setSelectedPhotos] = useState<PickedPhoto[]>([]);
+  /** Cambia dopo una sincronizzazione iCal: rimonta il calendario per rileggere le date */
+  const [calendarVersion, setCalendarVersion] = useState(0);
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
   const secondary = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
   const cardBg = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)';
 
-  const load = useCallback(async () => {
-    if (!user?.id) return;
-    setLoading(true);
-    try {
-      const list = await PropertiesService.getPropertiesByHost(user.id);
-      setProperties(list);
-    } catch (e) {
-      console.warn('[host-structure] strutture non caricate:', (e as Error)?.message);
-      Alert.alert('Errore', 'Impossibile caricare le strutture.');
-    } finally {
-      setLoading(false);
-    }
-  }, [user?.id]);
+  /** Carica le strutture; `silent` = senza spinner a tutto schermo (refresh, dopo un salvataggio). */
+  const load = useCallback(
+    async (silent = false) => {
+      if (!user?.id) return;
+      if (!silent) setLoading(true);
+      try {
+        const list = await PropertiesService.getPropertiesByHost(user.id);
+        setProperties(list);
+        setLoadError(false);
+      } catch (e) {
+        // Con strutture già caricate resta visibile l'ultimo elenco con un avviso (vedi render)
+        console.warn('[host-structure] strutture non caricate:', (e as Error)?.message);
+        setLoadError(true);
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [user?.id]
+  );
 
   useFocusEffect(
     useCallback(() => {
+      // Lo spinner a tutto schermo compare solo se non ci sono ancora strutture (vedi render)
       load();
     }, [load])
   );
+
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await load(true);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [load]);
 
   // Struttura selezionata: quella richiesta, altrimenti la corrente (se esiste ancora) o la prima
   useEffect(() => {
@@ -126,12 +152,6 @@ export default function HostStructureScreen({
     if (!updated) return;
     setProperties((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
     setProperty(updated);
-  };
-
-  const openOnWebsite = () => {
-    Linking.openURL(PropertiesService.websiteManageUrl(property?.id)).catch(() =>
-      Alert.alert(t('common.error'), 'Impossibile aprire il sito.')
-    );
   };
 
   const handleDeleteStructure = () => {
@@ -183,6 +203,8 @@ export default function HostStructureScreen({
       allowsMultipleSelection: true,
       allowsEditing: false,
       quality: 0.8,
+      // File compatibile (niente HEIC grezzo / iCloud); poi preparePhoto converte in JPEG
+      preferredAssetRepresentationMode: ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible,
     });
     if (result.canceled || !result.assets?.length) return;
     const picked: PickedPhoto[] = result.assets.slice(0, maxPhotos - currentTotal).map((a) => ({
@@ -280,25 +302,42 @@ export default function HostStructureScreen({
           <Text style={[styles.headerTitle, { color: textColor }]}>{t('profile.myStructure')}</Text>
           <View style={styles.headerRight} />
         </View>
-        <View style={styles.emptyState}>
-          <Text style={[styles.emptyTitle, { color: textColor }]}>{t('propertyOnboarding.noStructure')}</Text>
-          <Text style={[styles.emptyHint, { color: secondary }]}>
-            {t('propertyOnboarding.addStructureHint')}
-          </Text>
-          <Button onPress={() => navigation.navigate('NewPropertyOnboarding')} style={styles.addBtn} disabled={!canAddProperty}>
-            {t('propertyOnboarding.addStructure')}
-          </Button>
-        </View>
+        {loadError ? (
+          <View style={styles.emptyState}>
+            <Ionicons name="cloud-offline-outline" size={44} color={secondary} />
+            <Text style={[styles.emptyHint, styles.errorText, { color: textColor }]}>
+              Impossibile caricare le strutture. Controlla la connessione e riprova.
+            </Text>
+            <Button variant="outline" onPress={() => load()} style={styles.addBtn}>
+              Riprova
+            </Button>
+          </View>
+        ) : (
+          <View style={styles.emptyState}>
+            <Text style={[styles.emptyTitle, { color: textColor }]}>{t('propertyOnboarding.noStructure')}</Text>
+            <Text style={[styles.emptyHint, { color: secondary }]}>
+              {t('propertyOnboarding.addStructureHint')}
+            </Text>
+            <Button onPress={() => navigation.navigate('NewPropertyOnboarding')} style={styles.addBtn} disabled={!canAddProperty}>
+              {t('propertyOnboarding.addStructure')}
+            </Button>
+          </View>
+        )}
       </SafeAreaView>
     );
   }
 
   const price = property?.price_per_night ?? property?.base_price_per_night ?? 0;
+  const beds = bedsFromRooms(property?.rooms);
+  const formatCount = (n: number) => (Number.isInteger(n) ? String(n) : String(n).replace('.', ','));
   const details = [
     property?.max_guests ? `${property.max_guests} ospiti` : null,
     property?.bedrooms != null ? `${property.bedrooms} camere` : null,
-    property?.bathrooms != null ? `${property.bathrooms} bagni` : null,
+    beds > 0 ? `${beds} ${beds === 1 ? 'posto letto' : 'posti letto'}` : null,
+    property?.bathrooms != null ? `${formatCount(Number(property.bathrooms))} bagni` : null,
   ].filter(Boolean);
+  const typeLabel = propertyTypeLabel(property?.property_type);
+  const kindLabel = property ? structureKindLabel(property) : null;
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: bg }]} edges={['top']}>
@@ -312,7 +351,25 @@ export default function HostStructureScreen({
         <View style={styles.headerRight} />
       </View>
 
-      <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        // Link iCal in fondo alla pagina: la tastiera non deve coprirli (iOS)
+        automaticallyAdjustKeyboardInsets
+        refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={handleRefresh} tintColor={theme.colors.primary.blue} />
+        }
+      >
+        {loadError && (
+          <View style={[styles.infoCard, styles.errorCard]}>
+            <Ionicons name="cloud-offline-outline" size={18} color={theme.colors.error} />
+            <Text style={[styles.infoText, { color: textColor }]}>
+              Impossibile aggiornare le strutture. Trascina verso il basso per riprovare.
+            </Text>
+          </View>
+        )}
+
         {/* Selettore strutture: distingue e permette di passare da una all'altra */}
         <View style={styles.structuresSection}>
           <Text style={[styles.sectionTitle, { color: textColor }]}>{t('propertyOnboarding.yourStructures')}</Text>
@@ -371,6 +428,11 @@ export default function HostStructureScreen({
             {details.length > 0 && (
               <Text style={[styles.summaryDetails, { color: textColor }]}>{details.join(' · ')}</Text>
             )}
+            {(typeLabel || kindLabel) && (
+              <Text style={[styles.summaryKind, { color: secondary }]}>
+                {[typeLabel, kindLabel].filter(Boolean).join(' · ')}
+              </Text>
+            )}
             <View style={styles.summaryBadges}>
               <View style={[styles.statusBadge, { backgroundColor: property.is_active === false ? '#8e8e93' : '#34C759' }]}>
                 <Text style={styles.statusBadgeText}>{property.is_active === false ? 'Non attiva' : 'Attiva'}</Text>
@@ -391,23 +453,41 @@ export default function HostStructureScreen({
           >
             <Ionicons name="create-outline" size={22} color={theme.colors.primary.blue} />
             <Text style={[styles.editDataText, { color: theme.colors.primary.blue }]}>
-              Modifica dati struttura (nome, indirizzo, ospiti, camere, servizi, prezzo)
+              Modifica dati struttura (nome, indirizzo, camere e posti letto, servizi, prezzo)
             </Text>
             <Ionicons name="chevron-forward" size={20} color={secondary} />
           </TouchableOpacity>
         )}
 
         {property?.id && (
-          <TouchableOpacity
-            style={[styles.editDataRow, { backgroundColor: cardBg }]}
-            onPress={() => navigation.navigate('HostStructureView', { propertyId: property.id })}
-          >
-            <Ionicons name="eye-outline" size={22} color={theme.colors.primary.blue} />
-            <Text style={[styles.editDataText, { color: theme.colors.primary.blue }]}>
-              Anteprima e link di condivisione
-            </Text>
-            <Ionicons name="chevron-forward" size={20} color={secondary} />
-          </TouchableOpacity>
+          <View style={styles.rowGroup}>
+            <TouchableOpacity
+              style={[styles.groupRow, { backgroundColor: cardBg }]}
+              onPress={() => navigation.navigate('HostPropertyLocation', { propertyId: property.id })}
+            >
+              <Ionicons name="map-outline" size={22} color={theme.colors.primary.blue} />
+              <Text style={[styles.editDataText, { color: theme.colors.primary.blue }]}>Posizione sulla mappa</Text>
+              <Ionicons name="chevron-forward" size={20} color={secondary} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.groupRow, { backgroundColor: cardBg }]}
+              onPress={() => navigation.navigate('ProfilePropertyDetail', { propertyId: property.id })}
+            >
+              <Ionicons name="eye-outline" size={22} color={theme.colors.primary.blue} />
+              <Text style={[styles.editDataText, { color: theme.colors.primary.blue }]}>
+                Anteprima pubblica (come la vedono gli ospiti)
+              </Text>
+              <Ionicons name="chevron-forward" size={20} color={secondary} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.groupRow, { backgroundColor: cardBg }]}
+              onPress={() => navigation.navigate('HostPropertyLinks', { propertyId: property.id })}
+            >
+              <Ionicons name="link-outline" size={22} color={theme.colors.primary.blue} />
+              <Text style={[styles.editDataText, { color: theme.colors.primary.blue }]}>Link per ospiti e creator</Text>
+              <Ionicons name="chevron-forward" size={20} color={secondary} />
+            </TouchableOpacity>
+          </View>
         )}
 
         {/* Foto struttura (max 50): Cloudinary + /api/properties/update */}
@@ -499,30 +579,34 @@ export default function HostStructureScreen({
           </Text>
         </View>
 
-        {/* Calendario e prezzi per data (API del sito) + link iCal */}
+        {/* Calendario e prezzi per data (API del sito) + link iCal + import da Airbnb / Booking */}
         {property?.id && canUseCalendar && (
-          <HostPricingCalendar
-            key={property.id}
-            propertyId={property.id}
-            basePricePerNight={Number(price) || 0}
-          />
+          <>
+            <HostPricingCalendar
+              key={`${property.id}-${calendarVersion}`}
+              propertyId={property.id}
+              basePricePerNight={Number(price) || 0}
+            />
+            <HostCalendarSyncCard
+              propertyId={property.id}
+              airbnbUrl={property.airbnb_ical_url}
+              bookingUrl={property.booking_ical_url}
+              onSaved={() => load(true)}
+              onSynced={() => setCalendarVersion((v) => v + 1)}
+            />
+          </>
         )}
 
-        {/* Fase 2: video e import iCal da Airbnb/Booking → dal sito */}
-        <View style={[styles.websiteCard, { backgroundColor: cardBg }]}>
-          <Text style={[styles.sectionTitle, { color: textColor }]}>
-            {canUseCalendar ? 'Video e sincronizzazione calendari' : 'Video, calendario e prezzi per data'}
-          </Text>
-          <Text style={[styles.websiteHint, { color: secondary }]}>
-            {canUseCalendar
-              ? 'Video e importazione dei calendari di Airbnb e Booking.com si gestiscono per ora dal sito Nomadiqe.'
-              : 'Video, disponibilità, prezzi per data e sincronizzazione con Airbnb e Booking.com si gestiscono per ora dal sito Nomadiqe.'}
-          </Text>
-          <TouchableOpacity style={styles.websiteLink} onPress={openOnWebsite} disabled={!property?.id}>
-            <Ionicons name="open-outline" size={20} color={theme.colors.primary.blue} />
-            <Text style={[styles.websiteLinkText, { color: theme.colors.primary.blue }]}>Gestisci dal sito</Text>
-          </TouchableOpacity>
-        </View>
+        {/* Senza il toggle "Calendario" (come /calendar del sito, che lo richiede) */}
+        {property?.id && !canUseCalendar && (
+          <View style={[styles.infoCard, { backgroundColor: cardBg }]}>
+            <Ionicons name="calendar-outline" size={20} color={secondary} />
+            <Text style={[styles.infoText, { color: secondary }]}>
+              Il calendario con prezzi per data e la sincronizzazione con Airbnb e Booking.com non sono ancora
+              attivi per il tuo account.
+            </Text>
+          </View>
+        )}
 
         {property?.id && (
           <TouchableOpacity style={[styles.editDataRow, { backgroundColor: cardBg }]} onPress={handleDeleteStructure}>
@@ -680,8 +764,28 @@ const styles = StyleSheet.create({
   cancelMediaBtnText: { ...theme.typography.headline, fontWeight: '600' },
   pendingHint: { ...theme.typography.caption1, marginTop: 8 },
   photoThumb: { width: 100, height: 80, borderRadius: 8, marginRight: 8 },
-  websiteCard: { borderRadius: 12, padding: theme.spacing.md, marginBottom: theme.spacing.lg },
-  websiteHint: { ...theme.typography.caption1, marginTop: 6 },
-  websiteLink: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 12, paddingVertical: 6 },
-  websiteLinkText: { ...theme.typography.subheadline, fontWeight: '600' },
+  summaryKind: { ...theme.typography.caption1, marginBottom: 8 },
+  rowGroup: { gap: 8, marginBottom: theme.spacing.lg },
+  groupRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: theme.spacing.md,
+    borderRadius: 10,
+    gap: 10,
+  },
+  infoCard: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    borderRadius: 12,
+    padding: theme.spacing.md,
+    marginBottom: theme.spacing.lg,
+  },
+  errorCard: {
+    borderWidth: 1,
+    borderColor: `${theme.colors.error}55`,
+    backgroundColor: `${theme.colors.error}14`,
+  },
+  infoText: { ...theme.typography.caption1, flex: 1 },
+  errorText: { marginTop: 12 },
 });

@@ -16,10 +16,20 @@ export interface SignInData {
 }
 
 // ---------------------------------------------------------------------------
-// Registrazione (come il sito): waitlist → approvazione → link email → password sul sito.
-// Niente supabase.auth.signUp né OAuth con redirect nell'app: Supabase Auth v2.198
-// cancella la password se un account non confermato viene confermato con magic
-// link/OTP, e un redirect con token nell'URL permetterebbe il login CSRF.
+// Registrazione: waitlist → approvazione → codice a 6 cifre via email → password
+// creata NELL'APP (nessun passaggio dal sito).
+//  - POST /api/auth/register-approved { delivery: 'code' } crea l'account (senza
+//    password) e invia il codice; POST /api/auth/signup-code lo reinvia.
+//  - Il codice (OTP "recovery" di Supabase, inviato solo alla casella dell'account)
+//    si verifica con verifyOtp({ type: 'email' }) su un client isolato, poi
+//    updateUser({ password }) e accesso (PasswordResetSession in modalità 'signup').
+// Niente supabase.auth.signUp né OAuth con redirect nell'app: con signUp chiunque
+// potrebbe pre-registrare l'email di un altro con una password propria (per questo
+// Supabase Auth v2.198 cancella la password quando un account non confermato viene
+// confermato via OTP: qui l'account non ha ancora una password, quindi non si perde
+// nulla), e un redirect con token nell'URL permetterebbe il login CSRF.
+// Il link /auth/verify-email?ct=... del sito continua a funzionare per chi
+// si registra dal sito.
 // ---------------------------------------------------------------------------
 
 /** Ruoli richiedibili nella waitlist (app/api/waitlist/submit: validRoles). */
@@ -68,9 +78,12 @@ export interface WaitlistSubmitResult {
 
 /** Esito di POST /api/auth/register-approved */
 export type RegisterApprovedResult =
-  /** Account creato: email con il link per creare la password inviata */
+  /** Account creato: email con il codice per creare la password inviata */
   | { status: 'email_sent' }
-  /** Account già esistente (409): `resent` = link per creare la password rinviato */
+  /**
+   * Account già esistente (409): `resent` = richiesta di un nuovo codice accettata
+   * (il codice arriva solo se l'account non ha ancora una password).
+   */
   | { status: 'already_registered'; resent: boolean }
   /** Account creato ma email non partita (502): `resent` = secondo tentativo riuscito */
   | { status: 'created_email_failed'; resent: boolean }
@@ -144,8 +157,76 @@ function websiteLocale(locale?: string | null): string | undefined {
 /** Formato del codice OTP inviato da Supabase: 6 cifre di default (il progetto può configurarne fino a 10). */
 const OTP_CODE_REGEX = /^\d{6,10}$/;
 
+/** Timeout di ogni chiamata best-effort dopo la creazione della password. */
+const SIGNUP_FOLLOWUP_TIMEOUT_MS = 10000;
+
 /**
- * Sessione di recupero password: il codice OTP viene verificato su un client
+ * Passi di "prima verifica" dopo che l'utente approvato ha creato la password
+ * nell'app, come handleFirstVerificationComplete di /auth/verify-email del sito:
+ *  1. POST /api/auth/email-verification { action: 'complete-first' }
+ *  2. ruolo della waitlist approvata → POST /api/onboarding/set-role (solo se il
+ *     profilo non ha ancora un ruolo; il server ricontrolla l'approvazione e
+ *     applica i toggle di default), così RootNavigator apre l'onboarding giusto
+ *  3. POST /api/booking/link-guest (prenotazioni pagate come ospite con la stessa email)
+ * Usa l'access token della sessione appena ottenuta (prima del setSession sul client
+ * dell'app, così l'onboarding parte con il ruolo già impostato). Non lancia mai:
+ * se un passo fallisce l'utente sceglie il ruolo nell'onboarding (RoleSelection).
+ */
+async function completeApprovedSignup(accessToken: string, email: string): Promise<void> {
+  // auth: false + header esplicito: la sessione non è ancora sul client dell'app
+  const opts: { auth: boolean; headers: Record<string, string>; timeoutMs: number } = {
+    auth: false,
+    headers: { Authorization: `Bearer ${accessToken}` },
+    timeoutMs: SIGNUP_FOLLOWUP_TIMEOUT_MS,
+  };
+
+  const completeFirst = apiPost('/api/auth/email-verification', { action: 'complete-first' }, opts).catch((err) =>
+    console.warn('[auth] complete-first non riuscita:', (err as Error)?.message)
+  );
+
+  const applyWaitlistRole = (async () => {
+    try {
+      const wl = await apiGet<{ role?: unknown; status?: unknown }>(
+        '/api/waitlist/role',
+        { email },
+        { auth: false, timeoutMs: SIGNUP_FOLLOWUP_TIMEOUT_MS }
+      );
+      const status = typeof wl?.status === 'string' ? wl.status.trim().toLowerCase() : '';
+      const role = typeof wl?.role === 'string' ? wl.role.trim().toLowerCase() : '';
+      if (status !== 'approved' || !isWaitlistRole(role)) return;
+
+      let currentRole: string | null = null;
+      try {
+        const profile = await apiGet<{ role?: unknown }>('/api/profile/me', undefined, opts);
+        currentRole = typeof profile?.role === 'string' && profile.role.trim() ? profile.role : null;
+      } catch (err) {
+        // 404 = profilo non ancora creato: lo crea set-role
+        if (!(isApiError(err) && err.status === 404)) throw err;
+      }
+      if (currentRole) return;
+      await apiPost('/api/onboarding/set-role', { role }, opts);
+    } catch (err) {
+      console.warn('[auth] ruolo della waitlist non impostato:', (err as Error)?.message);
+    }
+  })();
+
+  const linkGuest = apiPost('/api/booking/link-guest', {}, opts).catch((err) =>
+    console.warn('[auth] link-guest non riuscita:', (err as Error)?.message)
+  );
+
+  await Promise.all([completeFirst, applyWaitlistRole, linkGuest]);
+}
+
+/**
+ * - 'reset': recupero password (ForgotPassword)
+ * - 'signup': prima password di un account approvato (VerifyEmail): dopo il
+ *   salvataggio esegue anche i passi di prima verifica (completeApprovedSignup)
+ */
+export type PasswordSessionMode = 'reset' | 'signup';
+
+/**
+ * Sessione "codice + nuova password" (recupero password e creazione della prima
+ * password): il codice OTP viene verificato su un client
  * Supabase ISOLATO (sessione solo in memoria, nessun refresh automatico).
  * Così la sessione dell'app non cambia finché la nuova password non è salvata:
  * altrimenti onAuthStateChange farebbe uscire subito dalle schermate di Auth
@@ -155,14 +236,20 @@ const OTP_CODE_REGEX = /^\d{6,10}$/;
 export class PasswordResetSession {
   private client: SupabaseClient | null;
   readonly email: string;
+  readonly mode: PasswordSessionMode;
 
-  private constructor(email: string, client: SupabaseClient) {
+  private constructor(email: string, client: SupabaseClient, mode: PasswordSessionMode) {
     this.email = email;
     this.client = client;
+    this.mode = mode;
   }
 
-  /** supabase.auth.verifyOtp({ email, token, type: 'email' }) come /auth/reset-password-verify del sito */
-  static async verify(email: string, code: string): Promise<PasswordResetSession> {
+  /**
+   * supabase.auth.verifyOtp({ email, token, type: 'email' }) come /auth/reset-password-verify
+   * del sito. Il tipo 'email' accetta sia il codice di signInWithOtp (recupero password)
+   * sia quello di /api/auth/signup-code (OTP "recovery" generato dal server).
+   */
+  static async verify(email: string, code: string, mode: PasswordSessionMode = 'reset'): Promise<PasswordResetSession> {
     const normalizedEmail = AuthService.normalizeEmail(email);
     const token = code.replace(/\s+/g, '');
     if (!OTP_CODE_REGEX.test(token)) throw new AuthFlowError('invalid_code');
@@ -184,7 +271,7 @@ export class PasswordResetSession {
       throw new AuthFlowError('invalid_code', error.message);
     }
     if (!data.session) throw new AuthFlowError('invalid_code');
-    return new PasswordResetSession(normalizedEmail, client);
+    return new PasswordResetSession(normalizedEmail, client, mode);
   }
 
   get isActive(): boolean {
@@ -195,6 +282,8 @@ export class PasswordResetSession {
    * supabase.auth.updateUser({ password }) e poi accesso nell'app con la stessa
    * sessione (setSession sul client principale). `signedIn: false` se la
    * password è salvata ma l'accesso automatico non è riuscito: l'utente accede a mano.
+   * In modalità 'signup', prima dell'accesso, esegue i passi di prima verifica
+   * (completeApprovedSignup: complete-first, ruolo della waitlist, link-guest).
    */
   async setNewPassword(password: string): Promise<{ signedIn: boolean }> {
     const client = this.client;
@@ -228,6 +317,10 @@ export class PasswordResetSession {
       const { data } = await client.auth.getSession();
       const session = data.session;
       if (session) {
+        if (this.mode === 'signup') {
+          // Best effort, non lancia: ruolo e verifica pronti prima che RootNavigator carichi il profilo
+          await completeApprovedSignup(session.access_token, this.email);
+        }
         const { error: setErr } = await supabase.auth.setSession({
           access_token: session.access_token,
           refresh_token: session.refresh_token,
@@ -331,27 +424,42 @@ export class AuthService {
   }
 
   /**
-   * Email approvata → crea l'account: POST /api/auth/register-approved { email, role? }.
-   * Il sito invia un'email con il link /auth/verify-email?ct=... dove l'utente crea
-   * la password; poi accede nell'app con email e password. Gestisce come il sito
-   * i casi 409 (account già esistente) e 502 (email non partita): rinvia il link.
+   * Email approvata → crea l'account:
+   * POST /api/auth/register-approved { email, role?, delivery: 'code', locale? }.
+   * Il sito invia un'email con un codice a 6 cifre: l'utente lo inserisce nell'app
+   * (VerifyEmail) insieme alla nuova password. Gestisce come il sito i casi 409
+   * (account già esistente) e 502 (email non partita): chiede un nuovo codice.
    */
-  static async registerApprovedEmail(email: string, role?: string | null): Promise<RegisterApprovedResult> {
+  static async registerApprovedEmail(
+    email: string,
+    role?: string | null,
+    options: { locale?: string | null } = {}
+  ): Promise<RegisterApprovedResult> {
     const normalizedEmail = AuthService.normalizeEmail(email);
     const roleNorm = typeof role === 'string' && role.trim() ? role.trim().toLowerCase() : undefined;
+    const locale = websiteLocale(options.locale);
     try {
-      await apiPost('/api/auth/register-approved', { email: normalizedEmail, ...(roleNorm ? { role: roleNorm } : {}) }, { auth: false });
+      await apiPost(
+        '/api/auth/register-approved',
+        {
+          email: normalizedEmail,
+          ...(roleNorm ? { role: roleNorm } : {}),
+          delivery: 'code',
+          ...(locale ? { locale } : {}),
+        },
+        { auth: false }
+      );
       return { status: 'email_sent' };
     } catch (err) {
       if (!isApiError(err)) throw err;
       if (err.status === 403) return { status: 'not_approved' };
       if (err.status === 409) {
-        const resent = await AuthService.trySendSignUpEmail(normalizedEmail, roleNorm);
+        const resent = await AuthService.trySendSignupCode(normalizedEmail, locale);
         return { status: 'already_registered', resent };
       }
       const userCreated = !!(err.data && typeof err.data === 'object' && (err.data as { userCreated?: unknown }).userCreated);
       if (err.status === 502 && userCreated) {
-        const resent = await AuthService.trySendSignUpEmail(normalizedEmail, roleNorm);
+        const resent = await AuthService.trySendSignupCode(normalizedEmail, locale);
         return { status: 'created_email_failed', resent };
       }
       throw err;
@@ -359,7 +467,63 @@ export class AuthService {
   }
 
   /**
-   * (Re)invia l'email con il link per creare la password sul sito:
+   * (Re)invia il codice a 6 cifre per creare la password nell'app:
+   * POST /api/auth/signup-code { email, locale? } (route pubblica del sito).
+   * Il server risponde sempre 200 (non rivela lo stato dell'account): il codice
+   * arriva solo se l'account è approvato e non ha ancora una password, e al massimo
+   * una volta al minuto. Fino a 3 tentativi solo per errori di rete/5xx.
+   * Errori: AuthFlowError 'network' | 'rate_limit' | 'unknown'.
+   */
+  static async sendSignupCode(email: string, options: { locale?: string | null } = {}): Promise<void> {
+    const normalizedEmail = AuthService.normalizeEmail(email);
+    const locale = websiteLocale(options.locale);
+    const body = { email: normalizedEmail, ...(locale ? { locale } : {}) };
+
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await apiPost('/api/auth/signup-code', body, { auth: false });
+        return;
+      } catch (err) {
+        lastError = err;
+        const retryable = isApiError(err) && (err.status === 0 || err.status >= 500);
+        if (!retryable || attempt === 3) break;
+        await new Promise<void>((resolve) => setTimeout(() => resolve(), attempt * 500));
+      }
+    }
+    if (isApiError(lastError)) {
+      if (lastError.status === 0) throw new AuthFlowError('network', lastError.message);
+      if (lastError.status === 429) throw new AuthFlowError('rate_limit', lastError.message);
+      throw new AuthFlowError('unknown', lastError.message);
+    }
+    if (isNetworkError(lastError)) throw new AuthFlowError('network', errorInfo(lastError).message);
+    throw new AuthFlowError('unknown', errorInfo(lastError).message);
+  }
+
+  private static async trySendSignupCode(email: string, locale?: string | null): Promise<boolean> {
+    try {
+      await AuthService.sendSignupCode(email, { locale });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Creazione della password, passo 2: verifica il codice ricevuto via email
+   * (verifyOtp type 'email' su un client isolato, come il recupero password).
+   * Poi `session.setNewPassword(password)` salva la password, completa la prima
+   * verifica (ruolo della waitlist, ecc.) ed esegue l'accesso.
+   * Da chiamare solo insieme alla password (come ForgotPassword): la verifica
+   * conferma l'account, quindi va seguita subito da updateUser.
+   */
+  static verifySignupCode(email: string, code: string): Promise<PasswordResetSession> {
+    return PasswordResetSession.verify(email, code, 'signup');
+  }
+
+  /**
+   * @deprecated Il flusso dell'app usa il codice (sendSignupCode). Resta per compatibilità:
+   * (re)invia l'email con il link per creare la password SUL SITO
    * POST /api/auth/send-verification-email { email, registrationRole?, locale? }.
    * Il link porta a /auth/verify-email?ct=... (nessun magic link Supabase).
    * Fino a 3 tentativi solo per errori di rete/5xx, come app/auth/signup del sito.
@@ -393,20 +557,11 @@ export class AuthService {
     throw lastError;
   }
 
-  private static async trySendSignUpEmail(email: string, role?: string | null): Promise<boolean> {
-    try {
-      await AuthService.sendSignUpEmail(email, { role });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   /**
-   * @deprecated Alias di sendSignUpEmail: non usa più supabase.auth.resend('signup').
+   * @deprecated Alias di sendSignupCode (codice per creare la password nell'app).
    */
   static async resendVerificationEmail(email: string) {
-    await AuthService.sendSignUpEmail(email);
+    await AuthService.sendSignupCode(email);
   }
 
   /**

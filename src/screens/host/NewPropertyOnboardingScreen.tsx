@@ -2,15 +2,19 @@
  * New Property Onboarding Screen
  * Wizard per aggiungere una struttura (host già registrato).
  *
- * Fase 1 (backend di produzione): passi attivi tipo struttura → info base (con indirizzo)
- * → servizi → foto → prezzo. I dati restano in memoria (PropertyOnboardingContext) e la
- * struttura viene creata UNA sola volta alla fine con POST /api/properties/create
+ * Passi (STEP_SEQUENCE): tipo struttura → info base (nome, descrizione, indirizzo, capienza)
+ * → servizi → camere e posti letto (struttura intera / camere in comune, zone in comune, camere,
+ * animali) → foto → prezzo. I dati restano in memoria (PropertyOnboardingContext + stato locale)
+ * e la struttura viene creata UNA sola volta alla fine con POST /api/properties/create
  * (PropertiesService.createProperty: solo ruolo host; il sito può richiedere l'accesso
- * dashboard). Le foto vanno su Cloudinary tramite il sito (/api/upload/cloudinary) e con
- * foto il server mette la struttura in approvazione admin.
- * Fase 2: impostazioni collaborazione, chi ospitare, programma KOL&BED, supplemento weekend
- * e posti letto non hanno colonne/campi in produzione: i passi 5, 6, 8 restano nel codice
- * ma non sono raggiungibili (STEP_SEQUENCE).
+ * dashboard), con gli stessi campi del form del sito (app/dashboard/host/properties/new):
+ * address = via e civico, location_data { street, street_number, city, country, coordinate },
+ * structure_kind, shared_zones, rooms, pet_allowed, pet_price.
+ * Le foto vanno su Cloudinary tramite il sito (/api/upload/cloudinary) e con foto il server mette
+ * la struttura in approvazione admin.
+ * Prezzi diversi per singole date o per il weekend si impostano poi dal calendario della struttura
+ * (HostPricingCalendar). Modalità di collaborazione, "chi ospitare" e programma KOL&BED non sono
+ * campi della struttura (non esistono né nel database né sul sito): non fanno parte del wizard.
  */
 
 import React, { useState, useEffect } from 'react';
@@ -24,6 +28,7 @@ import {
   ActivityIndicator,
   TextInput,
   Image,
+  Switch,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -35,7 +40,11 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useI18n } from '../../contexts/I18nContext';
 import { usePropertyOnboarding, PropertyOnboardingProvider } from '../../contexts/PropertyOnboardingContext';
 import { theme } from '../../theme';
-import { PropertiesService } from '../../services/properties.service';
+import {
+  PropertiesService,
+  parseStreetAddress,
+  type StructureKind,
+} from '../../services/properties.service';
 import { OnboardingService } from '../../services/onboarding.service';
 import {
   STRUCTURE_TYPES,
@@ -47,12 +56,27 @@ import {
   type AmenityKey,
 } from '../../constants/propertyOnboarding';
 import type { ProfileScreenProps } from '../../types/navigation';
+import {
+  RoomsEditor,
+  SharedZonesPicker,
+  StructureKindPicker,
+  draftsToRooms,
+  parseOptionalAmount,
+  roomsAreValid,
+  useHostFieldColors,
+  type RoomDraft,
+} from './HostPropertyFields';
 
 /**
- * Passi raggiungibili, in ordine. Fase 2: 5 (modalità collaborazione), 6 (chi ospitare) e
- * 8 (programma KOL&BED) non hanno campi in produzione e sono esclusi.
+ * Passi raggiungibili, in ordine (il contesto accetta i numeri 1–8): 1 tipo, 2 info base,
+ * 3 servizi, 5 camere e posti letto, 4 foto, 7 prezzo.
  */
-const STEP_SEQUENCE = [1, 2, 3, 4, 7] as const;
+const STEP_SEQUENCE = [1, 2, 3, 5, 4, 7] as const;
+
+const DESCRIPTION_MAX = 1000; // PROPERTY_DESCRIPTION_MAX del sito
+
+/** Tipi dell'app che sono camere con spazi in comune (default del passo camere). */
+const ROOMS_SHARED_TYPES = new Set<string>(['bnb', 'hotel', 'pensione', 'ryokan', 'riad', 'minsu', 'kezhan']);
 
 // Map structure type to icon name (Ionicons)
 const STRUCTURE_ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
@@ -95,12 +119,18 @@ function NewPropertyOnboardingScreenInner({
   const { user } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();
-  const { state, setStep, setStructureType, setPropertyTitle, setAddress, setLocation, setBasicInfo, toggleAmenity, setImages, setCoverIndex, setCollaborationMode, setWhoToHost, setBasePriceWeekday, setKolbedProgram, reset } = usePropertyOnboarding();
+  const fieldColors = useHostFieldColors();
+  const { state, setStep, setStructureType, setPropertyTitle, setAddress, setLocation, setBasicInfo, toggleAmenity, setImages, setCoverIndex, setBasePriceWeekday, reset } = usePropertyOnboarding();
 
   const [loading, setLoading] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
-  const [paidMin, setPaidMin] = useState(state.paidCollabMin?.toString() ?? '');
-  const [paidMax, setPaidMax] = useState(state.paidCollabMax?.toString() ?? '');
+  // Campi non presenti nel contesto condiviso con l'onboarding host
+  const [description, setDescription] = useState('');
+  const [kindOverride, setKindOverride] = useState<StructureKind | null>(null);
+  const [sharedZones, setSharedZones] = useState<string[]>([]);
+  const [rooms, setRooms] = useState<RoomDraft[]>([]);
+  const [petAllowed, setPetAllowed] = useState(false);
+  const [petPrice, setPetPrice] = useState('');
 
   // Il sito salva il nome del paese ("Italia"), non il codice: default del contesto 'IT' → 'Italia'
   useEffect(() => {
@@ -112,6 +142,11 @@ function NewPropertyOnboardingScreenInner({
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
   const secondary = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
   const cardBg = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)';
+
+  // Struttura intera / camere in comune: dedotta dal tipo finché l'host non sceglie
+  const defaultKind: StructureKind =
+    state.structureType && ROOMS_SHARED_TYPES.has(state.structureType) ? 'rooms_shared' : 'entire';
+  const structureKind: StructureKind = kindOverride ?? defaultKind;
 
   // Posizione del passo corrente nella sequenza attiva (passo fuori sequenza → primo)
   const stepIndex = Math.max(0, (STEP_SEQUENCE as readonly number[]).indexOf(state.step));
@@ -142,6 +177,8 @@ function NewPropertyOnboardingScreenInner({
       allowsMultipleSelection: true,
       allowsEditing: false,
       quality: 0.8,
+      // File compatibile (niente HEIC grezzo / iCloud); poi uploadPropertyPhoto converte in JPEG
+      preferredAssetRepresentationMode: ImagePicker.UIImagePickerPreferredAssetRepresentationMode.Compatible,
     });
     if (result.canceled || !result.assets?.length) return;
     const slotsLeft = maxPhotosStep4 - state.images.length;
@@ -188,10 +225,10 @@ function NewPropertyOnboardingScreenInner({
   const handleFinish = async () => {
     if (!user?.id || loading) return;
     const name = state.propertyTitle.trim() || t('propertyOnboarding.myStructure');
-    const street = state.address.trim();
+    const streetAddress = state.address.trim();
     const city = state.city.trim();
     const country = state.country.trim();
-    if (!street || !city || !country) {
+    if (!streetAddress || !city || !country) {
       Alert.alert(
         t('common.error'),
         t('propertyOnboarding.missingLocation', { defaultValue: 'Inserisci indirizzo, città e paese della struttura.' })
@@ -199,12 +236,25 @@ function NewPropertyOnboardingScreenInner({
       setStep(2);
       return;
     }
+    if (!roomsAreValid(rooms)) {
+      Alert.alert(t('common.error'), 'Dai un nome a ogni camera (o rimuovi quelle che non servono).');
+      setStep(5);
+      return;
+    }
+    const petPriceValue = parseOptionalAmount(petPrice);
+    if (petAllowed && petPriceValue === undefined) {
+      Alert.alert(t('common.error'), 'Inserisci un supplemento per animale valido (es. 20) oppure lascia il campo vuoto.');
+      setStep(5);
+      return;
+    }
     setLoading(true);
     try {
       // Coordinate per la mappa (best-effort, come l'onboarding host): indirizzo completo, poi città + paese
       const coords =
-        (await OnboardingService.geocode([street, city, country].join(', '))) ??
+        (await OnboardingService.geocode([streetAddress, city, country].join(', '))) ??
         (await OnboardingService.geocode(`${city}, ${country}`));
+      const latitude = coords?.latitude ?? null;
+      const longitude = coords?.longitude ?? null;
 
       // Copertina come prima immagine
       const images = [...state.images];
@@ -213,19 +263,36 @@ function NewPropertyOnboardingScreenInner({
         images.unshift(cover);
       }
 
+      const { street, street_number } = parseStreetAddress(streetAddress);
       const created = await PropertiesService.createProperty({
         name,
+        description: description.trim() || undefined,
         property_type: structureTypeToApiPropertyType(state.structureType),
-        address: [street, city, country].join(', '),
+        structure_kind: structureKind,
+        shared_zones: structureKind === 'rooms_shared' ? sharedZones : [],
+        // Come il form del sito: via e civico in address, il resto in city / country / location_data
+        address: streetAddress,
         city,
         country,
-        latitude: coords?.latitude ?? null,
-        longitude: coords?.longitude ?? null,
+        latitude,
+        longitude,
+        location_data: {
+          address: street,
+          street,
+          street_number: street_number || null,
+          city,
+          country,
+          latitude,
+          longitude,
+        },
         price_per_night: state.basePriceWeekday,
         max_guests: state.guests,
         bedrooms: state.bedrooms,
         bathrooms: state.bathrooms,
         amenities: amenitiesToDbValues(state.amenities),
+        rooms: draftsToRooms(rooms),
+        pet_allowed: petAllowed,
+        pet_price: petAllowed ? (petPriceValue ?? null) : null,
         images,
       });
       reset();
@@ -247,10 +314,9 @@ function NewPropertyOnboardingScreenInner({
           (state.city?.trim()?.length ?? 0) >= 2 &&
           (state.country?.trim()?.length ?? 0) >= 2
         );
-      case 5: return !!state.collaborationMode;
-      case 6: return !!state.whoToHost;
+      case 5:
+        return roomsAreValid(rooms) && (!petAllowed || parseOptionalAmount(petPrice) !== undefined);
       case 7: return state.basePriceWeekday > 0;
-      case 8: return !!state.kolbedProgram && (state.kolbedProgram !== 'paid_collab' || (paidMin && paidMax && parseFloat(paidMin) <= parseFloat(paidMax)));
       default: return true;
     }
   };
@@ -296,6 +362,21 @@ function NewPropertyOnboardingScreenInner({
               onChangeText={setPropertyTitle}
               maxLength={80}
             />
+            <View style={styles.labelRow}>
+              <Text style={[styles.inputLabel, { color: textColor }]}>Descrizione (facoltativa)</Text>
+              <Text style={[styles.counter, { color: secondary }]}>
+                {description.length}/{DESCRIPTION_MAX}
+              </Text>
+            </View>
+            <TextInput
+              style={[styles.textInput, styles.textInputMultiline, { backgroundColor: cardBg, color: textColor }]}
+              placeholder="Racconta la struttura: spazi, atmosfera, cosa c'è nei dintorni"
+              placeholderTextColor={secondary}
+              value={description}
+              onChangeText={setDescription}
+              maxLength={DESCRIPTION_MAX}
+              multiline
+            />
             <Text style={[styles.inputLabel, { color: textColor }]}>
               {t('propertyOnboarding.step2Address', { defaultValue: 'Indirizzo (via e numero civico)' })}
             </Text>
@@ -325,7 +406,6 @@ function NewPropertyOnboardingScreenInner({
             />
             <StepperRow label={t('propertyOnboarding.guests')} value={state.guests} onChange={(v) => setBasicInfo({ guests: v })} min={1} max={20} textColor={textColor} secondary={secondary} />
             <StepperRow label={t('propertyOnboarding.bedrooms')} value={state.bedrooms} onChange={(v) => setBasicInfo({ bedrooms: v })} min={0} max={20} textColor={textColor} secondary={secondary} />
-            {/* Fase 2: posti letto (non accettati da /api/properties/create) */}
             <StepperRow label={t('propertyOnboarding.bathrooms')} value={state.bathrooms} onChange={(v) => setBasicInfo({ bathrooms: v })} min={1} max={20} textColor={textColor} secondary={secondary} />
           </View>
         );
@@ -405,52 +485,61 @@ function NewPropertyOnboardingScreenInner({
 
       case 5:
         return (
-          <View style={styles.stepContent}>
-            <Text style={[styles.stepTitle, { color: textColor }]}>{t('propertyOnboarding.step5Title')}</Text>
-            <Text style={[styles.stepSubtitle, { color: secondary }]}>{t('propertyOnboarding.step5Subtitle')} <Text style={styles.link}>{t('propertyOnboarding.step5LearnMore')}</Text></Text>
-            <TouchableOpacity style={[styles.optionCard, { backgroundColor: state.collaborationMode === 'approve_first_5' ? cardBg : 'transparent', borderWidth: 2, borderColor: state.collaborationMode === 'approve_first_5' ? theme.colors.primary.blue : (isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.1)') }]} onPress={() => setCollaborationMode('approve_first_5')}>
-              <View style={styles.optionCardContent}>
-                <Text style={[styles.optionTitle, { color: textColor }]}>{t('propertyOnboarding.step5Option1Title')}</Text>
-                <View style={styles.recommendedBadge}><Text style={styles.recommendedText}>{t('propertyOnboarding.step5Option1Badge')}</Text></View>
-                <Text style={[styles.optionDesc, { color: secondary }]}>{t('propertyOnboarding.step5Option1Desc')}</Text>
-              </View>
-              <Ionicons name="calendar" size={32} color={theme.colors.primary.blue} />
-            </TouchableOpacity>
-            <TouchableOpacity style={[styles.optionCard, { backgroundColor: state.collaborationMode === 'instant' ? cardBg : 'transparent', borderWidth: 2, borderColor: state.collaborationMode === 'instant' ? theme.colors.primary.blue : (isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.1)') }]} onPress={() => setCollaborationMode('instant')}>
-              <View style={styles.optionCardContent}>
-                <Text style={[styles.optionTitle, { color: textColor }]}>{t('propertyOnboarding.step5Option2Title')}</Text>
-                <Text style={[styles.optionDesc, { color: secondary }]}>{t('propertyOnboarding.step5Option2Desc')}</Text>
-              </View>
-              <Ionicons name="flash" size={32} color={theme.colors.primary.blue} />
-            </TouchableOpacity>
-          </View>
-        );
+          <ScrollView style={styles.stepScroll} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+            <Text style={[styles.stepTitle, { color: textColor }]}>Camere e posti letto</Text>
+            <Text style={[styles.stepSubtitle, { color: secondary }]}>
+              Indica com'è la struttura e quante persone può far dormire. Potrai modificarlo in seguito.
+            </Text>
 
-      case 6:
-        return (
-          <View style={styles.stepContent}>
-            <Text style={[styles.stepTitle, { color: textColor }]}>{t('propertyOnboarding.step6Title')}</Text>
-            <Text style={[styles.stepSubtitle, { color: secondary }]}>{t('propertyOnboarding.step6Subtitle')} <Text style={styles.link}>{t('propertyOnboarding.step5LearnMore')}</Text></Text>
-            <TouchableOpacity style={[styles.optionCard, { backgroundColor: state.whoToHost === 'any_creator' ? cardBg : 'transparent', borderWidth: 2, borderColor: state.whoToHost === 'any_creator' ? theme.colors.primary.blue : (isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.1)') }]} onPress={() => setWhoToHost('any_creator')}>
-              <View style={styles.optionCardContent}>
-                <Text style={[styles.optionTitle, { color: textColor }]}>{t('propertyOnboarding.step6Option1Title')}</Text>
-                <Text style={[styles.optionDesc, { color: secondary }]}>{t('propertyOnboarding.step6Option1Desc')}</Text>
-              </View>
-            </TouchableOpacity>
-            <TouchableOpacity style={[styles.optionCard, { backgroundColor: state.whoToHost === 'verified_creator' ? cardBg : 'transparent', borderWidth: 2, borderColor: state.whoToHost === 'verified_creator' ? theme.colors.primary.blue : (isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.1)') }]} onPress={() => setWhoToHost('verified_creator')}>
-              <View style={styles.optionCardContent}>
-                <Text style={[styles.optionTitle, { color: textColor }]}>{t('propertyOnboarding.step6Option2Title')}</Text>
-                <Text style={[styles.optionDesc, { color: secondary }]}>{t('propertyOnboarding.step6Option2Desc')}</Text>
-              </View>
-            </TouchableOpacity>
-          </View>
+            <Text style={[styles.sectionLabel, { color: textColor }]}>Com'è la struttura?</Text>
+            <StructureKindPicker value={structureKind} onChange={setKindOverride} colors={fieldColors} />
+
+            {structureKind === 'rooms_shared' && (
+              <>
+                <Text style={[styles.sectionLabel, { color: textColor }]}>Zone in comune</Text>
+                <Text style={[styles.stepHint, styles.hintTight, { color: secondary }]}>
+                  Indica le aree in comune con altri ospiti o camere.
+                </Text>
+                <SharedZonesPicker value={sharedZones} onChange={setSharedZones} colors={fieldColors} />
+              </>
+            )}
+
+            <Text style={[styles.sectionLabel, { color: textColor }]}>Camere</Text>
+            <Text style={[styles.stepHint, styles.hintTight, { color: secondary }]}>
+              Aggiungi le camere con il numero di posti letto (facoltativo). Utile per ville, hotel o B&B.
+            </Text>
+            <RoomsEditor rooms={rooms} onChange={setRooms} colors={fieldColors} />
+
+            <Text style={[styles.sectionLabel, { color: textColor }]}>Animali domestici</Text>
+            <View style={[styles.switchRow, { backgroundColor: cardBg }]}>
+              <Ionicons name="paw-outline" size={20} color={theme.colors.primary.blue} />
+              <Text style={[styles.switchLabel, { color: textColor }]}>Animali ammessi</Text>
+              <Switch value={petAllowed} onValueChange={setPetAllowed} />
+            </View>
+            {petAllowed && (
+              <>
+                <Text style={[styles.inputLabel, { color: textColor }]}>Supplemento per animale (€, facoltativo)</Text>
+                <TextInput
+                  style={[styles.textInput, { backgroundColor: cardBg, color: textColor }]}
+                  placeholder="Es. 20"
+                  placeholderTextColor={secondary}
+                  value={petPrice}
+                  onChangeText={(v) => setPetPrice(v.replace(/[^0-9,.]/g, ''))}
+                  keyboardType="decimal-pad"
+                />
+              </>
+            )}
+            <View style={{ height: 32 }} />
+          </ScrollView>
         );
 
       case 7:
         return (
           <View style={styles.stepContent}>
-            <Text style={[styles.stepTitle, { color: textColor }]}>{t('propertyOnboarding.step7Title')}</Text>
-            <Text style={[styles.stepSubtitle, { color: secondary }]}>{t('propertyOnboarding.step7Tip')}</Text>
+            <Text style={[styles.stepTitle, { color: textColor }]}>Imposta il prezzo base a notte</Text>
+            <Text style={[styles.stepSubtitle, { color: secondary }]}>
+              Consiglio: 69 €. Potrai impostare prezzi diversi per singole date o per il weekend dal calendario della struttura.
+            </Text>
             <View style={styles.priceInputWrap}>
               <Text style={[styles.priceCurrency, { color: textColor }]}>€</Text>
               <TextInput
@@ -463,38 +552,7 @@ function NewPropertyOnboardingScreenInner({
               />
             </View>
             <Text style={[styles.guestPriceLine, { color: secondary }]}>{t('propertyOnboarding.step7GuestPrice')}: €{Math.round(state.basePriceWeekday * 1.14)}</Text>
-            {/* Fase 2: supplemento weekend (nessuna colonna in produzione) */}
-            <Button variant="outline" onPress={() => {}} style={styles.showSimilarBtn}>{t('propertyOnboarding.step7ShowSimilar')}</Button>
-            <Text style={[styles.link, { color: theme.colors.primary.blue }]}>{t('propertyOnboarding.step7LearnMorePrices')}</Text>
           </View>
-        );
-
-      case 8:
-        return (
-          <ScrollView style={styles.stepScroll} showsVerticalScrollIndicator={false}>
-            <Text style={[styles.stepTitle, { color: textColor }]}>{t('propertyOnboarding.step8Title')}</Text>
-            <Text style={[styles.stepSubtitle, { color: secondary }]}>{t('propertyOnboarding.step8Subtitle')}</Text>
-            <TouchableOpacity style={[styles.programCard, { backgroundColor: state.kolbedProgram === 'kolbed_100' ? cardBg : 'transparent', borderWidth: 2, borderColor: state.kolbedProgram === 'kolbed_100' ? theme.colors.primary.blue : (isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.1)') }]} onPress={() => setKolbedProgram('kolbed_100')}>
-              <Text style={[styles.programTitle, { color: textColor }]}>{t('propertyOnboarding.programKolbed100Title')}</Text>
-              <Text style={[styles.programDesc, { color: secondary }]}>{t('propertyOnboarding.programKolbed100Desc')}</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={[styles.programCard, { backgroundColor: state.kolbedProgram === 'gigo_50' ? cardBg : 'transparent', borderWidth: 2, borderColor: state.kolbedProgram === 'gigo_50' ? theme.colors.primary.blue : (isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.1)') }]} onPress={() => setKolbedProgram('gigo_50')}>
-              <Text style={[styles.programTitle, { color: textColor }]}>{t('propertyOnboarding.programGigo50Title')}</Text>
-              <Text style={[styles.programDesc, { color: secondary }]}>{t('propertyOnboarding.programGigo50Desc')}</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={[styles.programCard, { backgroundColor: state.kolbedProgram === 'paid_collab' ? cardBg : 'transparent', borderWidth: 2, borderColor: state.kolbedProgram === 'paid_collab' ? theme.colors.primary.blue : (isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.1)') }]} onPress={() => setKolbedProgram('paid_collab')}>
-              <Text style={[styles.programTitle, { color: textColor }]}>{t('propertyOnboarding.programPaidTitle')}</Text>
-              <Text style={[styles.programDesc, { color: secondary }]}>{t('propertyOnboarding.programPaidDesc')}</Text>
-              {state.kolbedProgram === 'paid_collab' && (
-                <View style={styles.budgetRow}>
-                  <TextInput style={[styles.budgetInput, { backgroundColor: cardBg, color: textColor }]} placeholder="Min €" placeholderTextColor={secondary} value={paidMin} onChangeText={setPaidMin} keyboardType="decimal-pad" />
-                  <Text style={[styles.budgetSep, { color: secondary }]}>–</Text>
-                  <TextInput style={[styles.budgetInput, { backgroundColor: cardBg, color: textColor }]} placeholder="Max €" placeholderTextColor={secondary} value={paidMax} onChangeText={setPaidMax} keyboardType="decimal-pad" />
-                </View>
-              )}
-            </TouchableOpacity>
-            <View style={{ height: 24 }} />
-          </ScrollView>
         );
 
       default:
@@ -505,14 +563,15 @@ function NewPropertyOnboardingScreenInner({
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: bg }]} edges={['top']}>
       <View style={styles.header}>
-        <TouchableOpacity onPress={goBack}>
+        <TouchableOpacity onPress={goBack} accessibilityLabel="Indietro">
           <Ionicons name="arrow-back" size={24} color={textColor} />
         </TouchableOpacity>
         <Text style={[styles.headerTitle, { color: secondary }]}>{stepIndex + 1} / {STEP_SEQUENCE.length}</Text>
         <View style={styles.headerRight} />
       </View>
-      {state.step <= 4 ? (
-        <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+      {/* Passi 1, 2 e 4 nello ScrollView esterno; 3 e 5 hanno il proprio, 7 è corto */}
+      {state.step === 1 || state.step === 2 || state.step === 4 ? (
+        <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
           {renderStep()}
         </ScrollView>
       ) : (
@@ -617,7 +676,7 @@ const styles = StyleSheet.create({
   stepTitle: { ...theme.typography.largeTitle, fontWeight: '700', marginBottom: theme.spacing.sm },
   stepSubtitle: { ...theme.typography.body, marginBottom: theme.spacing.sm },
   stepHint: { ...theme.typography.footnote, marginBottom: theme.spacing.lg },
-  link: { textDecorationLine: 'underline' },
+  hintTight: { marginBottom: theme.spacing.sm },
   typeGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginTop: 8 },
   typeCard: {
     width: '31%',
@@ -633,11 +692,16 @@ const styles = StyleSheet.create({
   stepperBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: 'rgba(128,128,128,0.2)', justifyContent: 'center', alignItems: 'center' },
   stepperValue: { ...theme.typography.title2, fontWeight: '700', minWidth: 32, textAlign: 'center' },
   inputLabel: { ...theme.typography.body, fontWeight: '600', marginTop: theme.spacing.md, marginBottom: 4 },
+  labelRow: { flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between' },
+  counter: { ...theme.typography.caption1, marginBottom: 4 },
   textInput: { borderRadius: 10, paddingHorizontal: 14, paddingVertical: 12, ...theme.typography.body, marginBottom: theme.spacing.sm },
+  textInputMultiline: { minHeight: 96, textAlignVertical: 'top' },
   sectionLabel: { ...theme.typography.headline, fontWeight: '600', marginTop: theme.spacing.xl, marginBottom: theme.spacing.sm },
   amenityGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
   amenityChip: { paddingVertical: 12, paddingHorizontal: 16, borderRadius: 10 },
   amenityChipText: { ...theme.typography.subheadline },
+  switchRow: { flexDirection: 'row', alignItems: 'center', gap: 12, borderRadius: 10, padding: 14 },
+  switchLabel: { ...theme.typography.body, fontWeight: '600', flex: 1 },
   coverWrap: { width: '100%', height: 220, borderRadius: 12, overflow: 'hidden', marginBottom: 12 },
   coverImage: { width: '100%', height: '100%' },
   coverBadge: { position: 'absolute', bottom: 8, left: 8, backgroundColor: 'rgba(0,0,0,0.6)', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 },
@@ -650,29 +714,10 @@ const styles = StyleSheet.create({
   thumbAdd: { width: 80, height: 80, borderRadius: 8, borderWidth: 2, borderStyle: 'dashed', justifyContent: 'center', alignItems: 'center' },
   photoAddBig: { width: '100%', height: 200, borderRadius: 12, borderWidth: 2, borderStyle: 'dashed', justifyContent: 'center', alignItems: 'center', marginTop: 24 },
   photoAddBigText: { ...theme.typography.body, marginTop: 8 },
-  optionCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: theme.spacing.lg,
-    borderRadius: 12,
-    marginBottom: theme.spacing.md,
-  },
-  optionCardContent: { flex: 1 },
-  optionTitle: { ...theme.typography.headline, fontWeight: '600', marginBottom: 4 },
-  optionDesc: { ...theme.typography.subheadline },
-  recommendedBadge: { alignSelf: 'flex-start', backgroundColor: '#34C759', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6, marginBottom: 6 },
-  recommendedText: { color: '#fff', fontSize: 12, fontWeight: '600' },
   priceInputWrap: { flexDirection: 'row', alignItems: 'center', borderBottomWidth: 2, borderBottomColor: theme.colors.primary.blue, marginBottom: 12 },
   priceCurrency: { ...theme.typography.largeTitle, fontWeight: '700', marginRight: 4 },
   priceInput: { flex: 1, ...theme.typography.largeTitle, fontWeight: '700', paddingVertical: 8 },
   guestPriceLine: { ...theme.typography.subheadline, marginBottom: 16 },
-  showSimilarBtn: { marginBottom: 16 },
-  programCard: { padding: theme.spacing.lg, borderRadius: 12, marginBottom: theme.spacing.md },
-  programTitle: { ...theme.typography.headline, fontWeight: '600', marginBottom: 8 },
-  programDesc: { ...theme.typography.subheadline },
-  budgetRow: { flexDirection: 'row', alignItems: 'center', marginTop: 12, gap: 8 },
-  budgetInput: { flex: 1, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 10, ...theme.typography.body },
-  budgetSep: { ...theme.typography.body },
   footer: {
     padding: theme.spacing.screenPadding,
     paddingBottom: theme.spacing.lg,

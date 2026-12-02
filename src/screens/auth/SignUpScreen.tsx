@@ -1,10 +1,12 @@
 /**
  * Sign Up Screen
- * Registrazione come sul sito (niente supabase.auth.signUp, niente password nell'app):
+ * Registrazione con waitlist, tutta nell'app (niente supabase.auth.signUp):
  *  1. email → GET /api/waitlist/check
- *  2a. già approvata e senza account → POST /api/auth/register-approved: il sito invia
- *      un link (/auth/verify-email?ct=...) dove si crea la password; poi si accede nell'app
- *  2b. già registrata → invito ad accedere (o a farsi rinviare il link)
+ *  2a. già approvata e senza account → POST /api/auth/register-approved (delivery 'code'):
+ *      il sito invia un codice a 6 cifre e in VerifyEmail l'utente crea la password
+ *      nell'app (codice + password) ed entra
+ *  2b. già registrata → invito ad accedere (o a creare la password con un codice,
+ *      POST /api/auth/signup-code, se non l'ha ancora fatto)
  *  2c. richiesta già inviata ma non approvata → "in valutazione"
  *  2d. nessuna richiesta → modulo waitlist (POST /api/waitlist/submit: email, cellulare,
  *      ruolo, codice invito facoltativo). Creator/Jolly/Host sono approvati subito
@@ -18,7 +20,8 @@
  *
  * La schermata è montata anche nel GuestStack (PropertyGuestView, SignUp, SignIn,
  * ForgotPassword e VerifyEmail): i pulsanti verso le altre schermate compaiono solo se
- * la rotta esiste nello stack corrente.
+ * la rotta esiste nello stack corrente. Le pagine legali (Termini, Privacy, Regole)
+ * si aprono nel browser in-app.
  */
 
 import React, { useEffect, useState } from 'react';
@@ -41,6 +44,7 @@ import {
   AuthService,
   FAST_TRACK_WAITLIST_ROLES,
   WAITLIST_ROLES,
+  isAuthFlowError,
   type WaitlistRole,
 } from '../../services/auth.service';
 import { isApiError } from '../../services/api';
@@ -49,8 +53,8 @@ import { emailSchema } from '../../utils/validators';
 import type { AuthScreenProps } from '../../types/navigation';
 import { useAuthTexts, type AuthTextKey } from './authTexts';
 import {
+  AuthInfoNote,
   AuthStatusHeader,
-  WebsitePasswordSteps,
   hasRoute,
   openWebsitePage,
   useAuthColors,
@@ -63,7 +67,7 @@ type Step =
   | 'waitlistDone' // richiesta traveler inviata
   | 'pending' // richiesta già presente, non ancora approvata
   | 'existing' // account già registrato
-  | 'registered'; // link inviato (solo se VerifyEmail non è nello stack, es. GuestStack)
+  | 'registered'; // codice inviato (solo se VerifyEmail non è nello stack corrente)
 
 const ROLE_TEXTS: Record<WaitlistRole, { label: AuthTextKey; desc: AuthTextKey; icon: keyof typeof Ionicons.glyphMap }> = {
   traveler: { label: 'auth.waitlist.roleTraveler', desc: 'auth.waitlist.roleTravelerDesc', icon: 'airplane-outline' },
@@ -150,9 +154,18 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
     if (canSignIn) navigation.navigate('SignIn');
   };
 
-  /** register-approved e gestione degli esiti (come app/auth/signup del sito). */
+  /** Messaggio per gli errori di invio del codice (AuthService.sendSignupCode). */
+  const sendCodeErrorText = (error: unknown): string => {
+    if (isAuthFlowError(error)) {
+      if (error.code === 'network') return tx('auth.signup.networkError');
+      if (error.code === 'rate_limit') return tx('auth.reset.rateLimit');
+    }
+    return tx('auth.reset.sendError');
+  };
+
+  /** register-approved e gestione degli esiti (come app/auth/signup del sito, ma con il codice). */
   const registerApproved = async (roleHint: string | null, onNotApproved: Step) => {
-    const result = await AuthService.registerApprovedEmail(normalizedEmail, roleHint);
+    const result = await AuthService.registerApprovedEmail(normalizedEmail, roleHint, { locale });
     switch (result.status) {
       case 'email_sent':
         startResendCooldown();
@@ -243,14 +256,15 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
     }
   };
 
-  const onResendLink = async () => {
+  /** Codice per creare la password nell'app (account approvato senza password). */
+  const onSendCode = async () => {
     try {
       setResending(true);
-      await AuthService.sendSignUpEmail(normalizedEmail, { locale });
+      await AuthService.sendSignupCode(normalizedEmail, { locale });
       startResendCooldown();
       goToVerify();
-    } catch {
-      Alert.alert(t('common.error'), tx('auth.verify.resendError'));
+    } catch (error) {
+      Alert.alert(t('common.error'), sendCodeErrorText(error));
     } finally {
       setResending(false);
     }
@@ -524,14 +538,14 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
         {tx('auth.signup.existingNoPassword')}
       </Text>
       <Button
-        onPress={onResendLink}
+        onPress={onSendCode}
         loading={resending}
         disabled={resending || resendRemaining > 0}
         variant="outline"
         size="lg"
         style={styles.secondaryButton}
       >
-        {resendRemaining > 0 ? tx('auth.resendIn', { seconds: resendRemaining }) : tx('auth.verify.resend')}
+        {resendRemaining > 0 ? tx('auth.resendIn', { seconds: resendRemaining }) : tx('auth.create.sendCode')}
       </Button>
       {canForgot ? (
         <TouchableOpacity onPress={() => navigation.navigate('ForgotPassword')} style={styles.centerLink}>
@@ -544,20 +558,24 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
     </>
   );
 
+  /** Solo se VerifyEmail non è nello stack corrente (oggi è sia nell'AuthStack sia nel GuestStack). */
   const renderRegistered = () => (
     <>
-      <AuthStatusHeader icon="mail" title={tx('auth.verify.title')} />
-      <WebsitePasswordSteps email={normalizedEmail} />
-      <Button
-        onPress={onResendLink}
-        loading={resending}
-        disabled={resending || resendRemaining > 0}
-        variant="outline"
-        size="lg"
-        style={styles.secondaryButton}
-      >
-        {resendRemaining > 0 ? tx('auth.resendIn', { seconds: resendRemaining }) : tx('auth.verify.resend')}
-      </Button>
+      <AuthStatusHeader
+        icon="mail-open-outline"
+        title={tx('auth.create.title')}
+        message={tx('auth.create.subtitle', { email: normalizedEmail })}
+      />
+      <AuthInfoNote text={tx('auth.create.note')} />
+      {canSignIn ? (
+        <Button onPress={goToSignIn} size="lg" style={styles.primaryButton}>
+          {t('auth.backToSignIn')}
+        </Button>
+      ) : (
+        <Button onPress={() => navigation.goBack()} size="lg" style={styles.primaryButton}>
+          {t('common.back')}
+        </Button>
+      )}
     </>
   );
 
