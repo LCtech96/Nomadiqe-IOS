@@ -280,7 +280,11 @@ function LinkOnlyHomeScreen({ navigation, route }: LinkOnlyScreenProps<'LinkOnly
     (t: LinkOnlyTarget) => {
       switch (t.kind) {
         case 'property':
-          navigation.navigate('PropertyDetail', { propertyId: t.propertyId });
+          // refSlug (link /r/<slug>) fino alla richiesta di prenotazione: attribuzione al creator
+          navigation.navigate('PropertyDetail', {
+            propertyId: t.propertyId,
+            ...(t.refSlug ? { refSlug: t.refSlug } : {}),
+          });
           return;
         case 'profile':
           navigation.navigate('UserProfile', { userId: t.userId });
@@ -362,7 +366,10 @@ function LinkOnlyPropertyDetailScreen(props: LinkOnlyScreenProps<'PropertyDetail
   return <PropertyDetailScreen {...(props as unknown as ExploreScreenProps<'PropertyDetail'>)} />;
 }
 
-/** Senza tab: dopo l'invio BookingRequestScreen torna indietro (getParent() è undefined, niente ProfileTab). */
+/**
+ * Senza tab (getParent() undefined): come sul sito, dove LinkOnlyGate blocca /messages e /bookings,
+ * BookingRequestScreen non offre chat né prenotazioni e dice che la risposta dell'host arriva via email.
+ */
 function LinkOnlyBookingRequestScreen(props: LinkOnlyScreenProps<'BookingRequest'>) {
   return <BookingRequestScreen {...(props as unknown as ExploreScreenProps<'BookingRequest'>)} />;
 }

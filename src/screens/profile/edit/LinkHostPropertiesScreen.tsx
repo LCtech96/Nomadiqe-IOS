@@ -6,8 +6,8 @@
  * Dati: GET /api/share/<hostId> (route pubblica, la stessa della pagina del sito): host
  * (nome, username, avatar; 404 se nascosto o inesistente) e strutture attive con foto approvate
  * (o senza stato). Tocco su una struttura → PropertyDetail dello stesso stack.
- * Il refSlug (attribuzione referral) arriva come parametro: la scheda struttura e la richiesta
- * di prenotazione dell'app per ora non lo usano (vedi report dell'area prenotazioni).
+ * Il refSlug (attribuzione referral) arriva come parametro e passa alla scheda struttura e da
+ * lì alla richiesta di prenotazione (bookingReferralSlug), come ?ref_slug= sul sito.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -80,7 +80,7 @@ type LoadState =
   | { status: 'ready'; host: ShareHost; properties: ShareProperty[] };
 
 export default function LinkHostPropertiesScreen({ navigation, route }: LinkOnlyScreenProps<'AccountLinkHostProperties'>) {
-  const { hostId } = route.params;
+  const { hostId, refSlug } = route.params;
   const { user } = useAuth();
   const p = useBookingPalette();
   const [state, setState] = useState<LoadState>({ status: 'loading' });
@@ -126,8 +126,10 @@ export default function LinkHostPropertiesScreen({ navigation, route }: LinkOnly
     load('initial');
   }, [load]);
 
+  // Come /share/<hostId> del sito, che aggiunge ?ref_slug= ai link delle strutture: lo slug
+  // arriva fino alla richiesta di prenotazione (bookingReferralSlug)
   const openProperty = (propertyId: string) => {
-    navigation.navigate('PropertyDetail', { propertyId });
+    navigation.navigate('PropertyDetail', { propertyId, ...(refSlug ? { refSlug } : {}) });
   };
 
   const renderHeader = (host: ShareHost) => {

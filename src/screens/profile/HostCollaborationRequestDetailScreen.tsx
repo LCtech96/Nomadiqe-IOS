@@ -16,5 +16,6 @@ import type { ProfileScreenProps } from '../../types/navigation';
 export default function HostCollaborationRequestDetailScreen({
   route,
 }: ProfileScreenProps<'HostCollaborationRequestDetail'>) {
-  return <CollabDetailView collaborationId={route.params.requestId} />;
+  // key = id: con un altro requestId lo stato del dettaglio riparte da zero (niente dati della precedente)
+  return <CollabDetailView key={route.params.requestId} collaborationId={route.params.requestId} />;
 }

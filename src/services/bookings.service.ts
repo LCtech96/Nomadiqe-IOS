@@ -405,6 +405,12 @@ export function bookingErrorMessage(err: unknown, fallback: string): string {
 /** Serializza link-guest: due chiamate contemporanee creerebbero prenotazioni doppie. */
 let linkGuestInFlight: Promise<number> | null = null;
 
+/** Slug referral accettato (stessa regola degli slug in account.service, max 64 come il server); altrimenti null. */
+function referralSlugOrNull(value: string | null | undefined): string | null {
+  const v = typeof value === 'string' ? value.trim() : '';
+  return /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null;
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Service
 // ──────────────────────────────────────────────────────────────────────────
@@ -452,6 +458,8 @@ export class BookingsService {
     checkOut: string;
     guests: number;
     totalPrice: number;
+    /** Slug del link referral /r/<slug> da cui arriva l'ospite (come ?ref_slug= sul sito); null se assente */
+    referralSlug?: string | null;
   }): Promise<string> {
     const nights = countNights(params.checkIn, params.checkOut);
     const bookingRequestData: BookingRequestData = {
@@ -478,7 +486,9 @@ Clicca su "Accetta" o "Rifiuta" per rispondere alla richiesta.`;
       receiverId: params.ownerId,
       content,
       bookingRequestData,
-      bookingReferralSlug: null,
+      // Il server lo salva sul messaggio; all'accettazione vale solo se il link è attivo, dell'host
+      // e della struttura (app/api/bookings/accept)
+      bookingReferralSlug: referralSlugOrNull(params.referralSlug),
     });
     const messageId = res?.message?.id;
     if (!messageId) throw new Error('Richiesta non inviata: risposta del server non valida.');

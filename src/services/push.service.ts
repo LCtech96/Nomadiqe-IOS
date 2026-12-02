@@ -14,8 +14,8 @@
  *    messaggi → conversazione, prenotazione → BookingDetail, collaborazione → dettaglio nativo
  *    (id da /collaborations/<id>) o lista "Le mie collaborazioni", /dashboard/* → Dashboard,
  *    prenotazioni host, struttura o dashboard jolly, post, profili, strutture, pannello admin,
- *    KOL&BED. Il browser in-app resta solo l'ultima risorsa per i percorsi del sito senza
- *    schermata nativa (es. /communities).
+ *    KOL&BED, Pagamenti (/profile?stripe=setup). I percorsi del sito senza schermata nativa
+ *    (es. /communities) aprono la campanella, mai il sito; il browser in-app solo per legali/FAQ.
  *  - Logout: il token viene cancellato dal server PRIMA che la sessione sia revocata
  *    (installSignOutHook): dopo supabase.auth.signOut() il Bearer non è più valido e la
  *    DELETE fallirebbe, lasciando arrivare sul telefono le notifiche dell'account uscito.
@@ -499,14 +499,25 @@ export type PushTarget =
   | { kind: 'jollyDashboard' }
   | { kind: 'jollyBooking'; transactionId: string }
   | { kind: 'ownProfile' }
+  /** Pagamenti Stripe Connect nativi (/profile?stripe=…); autoStart = "Pagamenti approvati" (stripe=setup) */
+  | { kind: 'payments'; autoStart: boolean }
   | { kind: 'admin'; userId: string | null; section: 'home' | 'collaborations' | 'chat' }
   | { kind: 'kolbed' }
   | { kind: 'post'; postId: string }
   | { kind: 'profile'; userId: string }
   | { kind: 'property'; propertyId: string }
   | { kind: 'notifications' }
-  /** Ultima risorsa: pagina del sito senza schermata nativa (browser in-app) */
+  /** Solo pagine legali / FAQ del sito (browser in-app): mai flussi utente */
   | { kind: 'web'; url: string };
+
+/**
+ * Pagine del sito che possono restare nel browser in-app: documenti legali e FAQ.
+ * Ogni altro percorso senza schermata nativa (es. /communities, /services/<id>, /share/<id>)
+ * NON apre il sito (che chiederebbe un nuovo accesso): la notifica resta nella campanella.
+ */
+function isWebExceptionPath(seg: string[]): boolean {
+  return seg[0] === 'legal' || seg[0] === 'faq';
+}
 
 function str(value: unknown): string | null {
   if (typeof value === 'string') {
@@ -593,7 +604,8 @@ function parseQuery(path: string): Record<string, string> {
  *    /collaborations e /dashboard/collaboration-contracts → lista; altri tipi *collab* → Dashboard
  *  - /dashboard/*: prenotazioni host, struttura, dashboard o prenotazione jolly, altrimenti Dashboard
  *  - prenotazioni: booking_id oppure type *booking* con related_id
- *  - /profile[?stripe=setup] → profilo dell'utente; /profile/<uuid> → profilo pubblico
+ *  - /profile → profilo dell'utente; /profile?stripe=setup → Pagamenti (Stripe); /profile/<uuid> → profilo pubblico
+ *  - altri percorsi del sito senza schermata nativa → campanella (mai il sito); browser in-app solo legali/FAQ
  *  - /admin-panel[...] → pannello admin nativo; /kol-bed → tab KOL&BED
  */
 export function resolvePushTarget(data: Record<string, unknown> | null | undefined): PushTarget {
@@ -666,7 +678,12 @@ export function resolvePushTarget(data: Record<string, unknown> | null | undefin
 
   if (seg[0] === 'posts' && safeId(seg[1])) return { kind: 'post', postId: safeId(seg[1])! };
   if (seg[0] === 'profile') {
-    if (!seg[1]) return { kind: 'ownProfile' }; // anche /profile?stripe=setup
+    if (!seg[1]) {
+      // "Pagamenti approvati – Configura il tuo account Stripe" (/profile?stripe=setup) e ritorni da
+      // Stripe: schermata nativa Pagamenti (con setup la configurazione parte da sola, come il sito)
+      if (query.stripe) return { kind: 'payments', autoStart: query.stripe === 'setup' };
+      return { kind: 'ownProfile' };
+    }
     const userId = uuidOf(seg[1]);
     if (userId) return { kind: 'profile', userId };
   }
@@ -691,13 +708,14 @@ export function resolvePushTarget(data: Record<string, unknown> | null | undefin
     if (type.includes('property')) return { kind: 'property', propertyId: related };
   }
 
-  if (webUrl) return { kind: 'web', url: webUrl };
+  // Percorsi del sito senza schermata nativa: solo legali/FAQ nel browser in-app, il resto mai sul sito
+  if (webUrl && isWebExceptionPath(seg)) return { kind: 'web', url: webUrl };
   return { kind: 'notifications' };
 }
 
 /**
- * Ultima risorsa (target 'web'): pagina del sito senza schermata nativa, nel browser in-app
- * (SFSafariViewController). Le destinazioni con una schermata nativa non passano mai di qui.
+ * Target 'web': solo pagine legali / FAQ del sito, nel browser in-app (SFSafariViewController).
+ * Le destinazioni con una schermata nativa e i flussi utente non passano mai di qui.
  */
 async function openWebsite(url: string): Promise<void> {
   try {
@@ -768,8 +786,7 @@ function openProfileRoot(nav: AppTargetNavigator): void {
 
 /**
  * Apre nell'app la destinazione di una notifica (push o campanella).
- * Ogni destinazione ha una schermata nativa; solo 'web' (percorso del sito senza equivalente)
- * usa il browser in-app come ultima risorsa.
+ * Ogni destinazione ha una schermata nativa; solo 'web' (pagine legali / FAQ) usa il browser in-app.
  */
 export async function openAppTarget(
   target: PushTarget,
@@ -813,14 +830,21 @@ export async function openAppTarget(
       if (target.propertyId) navigateInProfile(nav, 'HostStructureView', { propertyId: target.propertyId });
       else navigateInProfile(nav, 'HostStructure', {});
       return;
+    // Strumenti jolly solo con la Dashboard consentita (come il caso 'dashboard' e la guardia
+    // /dashboard/jolly del sito): jolly in attesa/rifiutato o con la Dashboard spenta → profilo
     case 'jollyDashboard':
-      navigateInProfile(nav, 'JollyDashboard');
+      if (permissions.dashboard) navigateInProfile(nav, 'JollyDashboard');
+      else openProfileRoot(nav);
       return;
     case 'jollyBooking':
-      navigateInProfile(nav, 'JollyBookingDetail', { transactionId: target.transactionId });
+      if (permissions.dashboard) navigateInProfile(nav, 'JollyBookingDetail', { transactionId: target.transactionId });
+      else openProfileRoot(nav);
       return;
     case 'ownProfile':
       openProfileRoot(nav);
+      return;
+    case 'payments':
+      navigateInProfile(nav, 'AccountPayouts', { autoStart: target.autoStart });
       return;
     case 'admin':
       if (target.userId) navigateInProfile(nav, 'AdminUserDetail', { userId: target.userId });

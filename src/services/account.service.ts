@@ -311,8 +311,12 @@ export function parseLinkOnlyPath(path: string): LinkOnlyTarget {
     switch (section) {
       case 'properties': {
         const propertyId = linkId(rawId);
-        if (propertyId) return { kind: 'property', propertyId, ...(refSlug ? { refSlug } : {}) };
-        break;
+        if (!propertyId) break;
+        // Link dell'host con prezzi personalizzati firmati (?sig= con price_per_night / extras,
+        // app/r/[slug]/route.ts): la scheda e la richiesta native mostrerebbero il prezzo standard
+        // senza i costi del link, quindi finché non sono supportati resta la pagina del sito
+        if (query.sig) return { kind: 'web', url: websiteUrl(raw) };
+        return { kind: 'property', propertyId, ...(refSlug ? { refSlug } : {}) };
       }
       case 'profile': {
         const userId = linkId(rawId);

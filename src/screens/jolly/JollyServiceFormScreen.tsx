@@ -25,6 +25,7 @@ import {
   Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { usePreventRemove } from '@react-navigation/native';
 
 import { Button, Input } from '../../components/ui';
 import { theme } from '../../theme';
@@ -454,12 +455,20 @@ export default function JollyServiceFormScreen({ navigation, route }: ProfileScr
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [uploads, setUploads] = useState(0);
-  const dirtyRef = useRef(false);
+  // Stato (non ref): usePreventRemove si rivaluta a ogni render e disattiva lo swipe indietro
+  const [dirty, setDirty] = useState(false);
+  const [allowLeave, setAllowLeave] = useState(false);
+  // Uscita consentita già nello stesso tick (replace subito dopo il salvataggio, prima del re-render)
   const allowLeaveRef = useRef(false);
 
   const patch = useCallback((changes: Partial<FormState>) => {
-    dirtyRef.current = true;
+    setDirty(true);
     setForm((prev) => ({ ...prev, ...changes }));
+  }, []);
+
+  const permitLeave = useCallback(() => {
+    allowLeaveRef.current = true;
+    setAllowLeave(true);
   }, []);
 
   const onBusyChange = useCallback((busy: boolean) => {
@@ -473,7 +482,7 @@ export default function JollyServiceFormScreen({ navigation, route }: ProfileScr
     try {
       const detail = await JollyServicesService.getService(serviceId);
       setForm(stateFromDetail(detail));
-      dirtyRef.current = false;
+      setDirty(false);
     } catch (err) {
       setLoadError(jollyErrorMessage(err, TEXTS.loadError));
     } finally {
@@ -485,25 +494,27 @@ export default function JollyServiceFormScreen({ navigation, route }: ProfileScr
     void load();
   }, [load]);
 
-  // Conferma prima di uscire con modifiche non salvate (anche con lo swipe indietro)
-  useEffect(() => {
-    const unsubscribe = navigation.addListener('beforeRemove', (e) => {
-      if (allowLeaveRef.current || !dirtyRef.current) return;
-      e.preventDefault();
-      Alert.alert(TEXTS.discardTitle, TEXTS.discardBody, [
-        { text: TEXTS.stay, style: 'cancel' },
-        {
-          text: TEXTS.discard,
-          style: 'destructive',
-          onPress: () => {
-            allowLeaveRef.current = true;
-            navigation.dispatch(e.data.action);
-          },
+  // Conferma prima di uscire con modifiche non salvate. usePreventRemove (non 'beforeRemove' +
+  // preventDefault) perché nello stack nativo blocca anche lo swipe indietro PRIMA che la schermata
+  // venga tolta, senza disallineare lo stato nativo e quello di React Navigation.
+  usePreventRemove(dirty && !allowLeave, ({ data }) => {
+    if (allowLeaveRef.current) {
+      // Salvataggio appena riuscito (replace/goBack nello stesso tick): si esce senza chiedere
+      navigation.dispatch(data.action);
+      return;
+    }
+    Alert.alert(TEXTS.discardTitle, TEXTS.discardBody, [
+      { text: TEXTS.stay, style: 'cancel' },
+      {
+        text: TEXTS.discard,
+        style: 'destructive',
+        onPress: () => {
+          permitLeave();
+          navigation.dispatch(data.action);
         },
-      ]);
-    });
-    return unsubscribe;
-  }, [navigation]);
+      },
+    ]);
+  });
 
   const submit = async () => {
     if (saving) return;
@@ -520,13 +531,13 @@ export default function JollyServiceFormScreen({ navigation, route }: ProfileScr
     try {
       if (isEdit && serviceId) {
         const { warning } = await JollyServicesService.updateService(serviceId, built.payload);
-        allowLeaveRef.current = true;
+        permitLeave();
         Alert.alert('Servizio aggiornato', warning || 'Le modifiche sono state salvate.', [
           { text: 'OK', onPress: () => navigation.goBack() },
         ]);
       } else {
         const newId = await JollyServicesService.createService(built.payload);
-        allowLeaveRef.current = true;
+        permitLeave();
         if (form.serviceType && CATALOG_TYPES.has(form.serviceType)) {
           Alert.alert('Servizio creato', 'Ora aggiungi i prodotti al catalogo.');
           navigation.replace('JollyServiceCatalog', { serviceId: newId, title: form.title.trim() });

@@ -61,9 +61,10 @@ export type HomeStackParamList = {
 // Explore Stack
 export type ExploreStackParamList = {
   ExploreMap: undefined;
-  PropertyDetail: { propertyId: string };
-  /** Richiesta di prenotazione (schermata in screens/bookings) */
-  BookingRequest: { propertyId: string };
+  /** refSlug = slug del link referral /r/<slug> (attribuzione al creator), inoltrato alla richiesta */
+  PropertyDetail: { propertyId: string; refSlug?: string };
+  /** Richiesta di prenotazione (schermata in screens/bookings); refSlug → bookingReferralSlug */
+  BookingRequest: { propertyId: string; refSlug?: string };
   UserProfile: { userId: string };
   Filters: undefined;
 };
@@ -144,6 +145,11 @@ export type ProfileStackParamList = {
   AccountCreatorSocialEdit: undefined;
   /** Piano attuale (Account Pro: disdetta a fine periodo; annuale: richiesta all'assistenza). Mai acquisti. */
   AccountSubscription: undefined;
+  /**
+   * Pagamenti (Stripe Connect) di host, creator e jolly: al posto di "Attiva i pagamenti sul sito".
+   * autoStart = notifica "Pagamenti approvati" (/profile?stripe=setup): la configurazione parte da sola.
+   */
+  AccountPayouts: { autoStart?: boolean } | undefined;
 } & AdminStackParamList;
 
 /**
@@ -224,8 +230,9 @@ export type LinkOnlyStackParamList = {
   LinkOnlyHome: { path: string };
   /** Versione nativa di /share/<hostId> (target dei link /r/<slug> senza property_id) */
   AccountLinkHostProperties: { hostId: string; refSlug?: string };
-  PropertyDetail: { propertyId: string };
-  BookingRequest: { propertyId: string };
+  /** refSlug del link /r/<slug>: la scheda lo passa alla richiesta (bookingReferralSlug, come il sito) */
+  PropertyDetail: { propertyId: string; refSlug?: string };
+  BookingRequest: { propertyId: string; refSlug?: string };
   UserProfile: { userId: string };
 };
 

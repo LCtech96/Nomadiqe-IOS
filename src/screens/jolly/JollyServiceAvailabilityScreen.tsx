@@ -113,7 +113,11 @@ export default function JollyServiceAvailabilityScreen({ navigation, route }: Pr
       const pkgs = detail.service.service_type === 'experiences' ? detail.packages.filter((x) => !!x.id) : [];
       setPackages(pkgs);
       setPackageId((prev) => (prev && pkgs.some((x) => x.id === prev) ? prev : null));
-      setBookedRaw(booked);
+      // Le date "occupate" del sito (GET /api/services/[id]/availability) includono le chiuse:
+      // si tolgono qui, una volta, con le chiuse lette nello STESSO caricamento. Così riaprire una
+      // data chiusa non la fa diventare "Prenotato" (le chiuse cambiano, le prenotazioni no).
+      const blockedAtLoad = new Set(blocked.map((e) => e.date));
+      setBookedRaw(booked.filter((d) => !blockedAtLoad.has(d)));
       setEntries(blocked);
       setError(null);
     } catch (err) {
@@ -134,12 +138,12 @@ export default function JollyServiceAvailabilityScreen({ navigation, route }: Pr
   };
 
   const { serviceWide, packageBlocked, booked } = useMemo(() => {
-    const all = new Set(entries.map((e) => e.date));
     return {
       serviceWide: new Set(entries.filter((e) => !e.package_id).map((e) => e.date)),
       packageBlocked: new Set(entries.filter((e) => packageId && e.package_id === packageId).map((e) => e.date)),
-      // Le date "occupate" del sito includono le chiuse: restano solo le prenotazioni approvate
-      booked: new Set(bookedRaw.filter((d) => !all.has(d))),
+      // Solo prenotazioni approvate: le chiuse sono già state tolte in load(), non dalle `entries`
+      // modificate dopo (altrimenti una data riaperta risulterebbe prenotata)
+      booked: new Set(bookedRaw),
     };
   }, [entries, bookedRaw, packageId]);
 

@@ -57,6 +57,8 @@ import { Notice, ScreenHeader, bookingStyles, useBookingPalette } from './bookin
 
 export default function BookingRequestScreen({ navigation, route }: ExploreScreenProps<'BookingRequest'>) {
   const { propertyId } = route.params;
+  /** Slug del link referral /r/<slug>: inviato come bookingReferralSlug (attribuzione al creator, come il sito) */
+  const refSlug = route.params.refSlug ?? null;
   const { user } = useAuth();
   const p = useBookingPalette();
   const viewerId = user?.id ?? null;
@@ -152,6 +154,11 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
 
   /** Navigatore delle tab (lo stack Esplora è dentro la tab ExploreTab). */
   const tabs = () => navigation.getParent<BottomTabNavigationProp<MainTabParamList> | undefined>();
+  /**
+   * Stack "solo link" (nessuna tab): messaggi e prenotazioni non ci sono, come sul sito dove
+   * LinkOnlyGate li blocca. La risposta dell'host arriva via email (notify-request / accept).
+   */
+  const hasTabs = !!tabs();
 
   const goToMyBookings = () => {
     navigation.goBack();
@@ -189,16 +196,25 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
         checkOut,
         guests,
         totalPrice: totalEur,
+        referralSlug: refSlug,
       });
-      Alert.alert(
-        'Richiesta inviata',
-        'La tua richiesta di prenotazione è stata inviata all\'host. Riceverai una risposta nei messaggi.',
-        [
-          { text: 'Apri la chat con l\'host', onPress: () => goToHostChat(ownerId) },
-          { text: 'Le mie prenotazioni', onPress: goToMyBookings },
-          { text: 'OK', style: 'cancel', onPress: () => navigation.goBack() },
-        ]
-      );
+      if (hasTabs) {
+        Alert.alert(
+          'Richiesta inviata',
+          'La tua richiesta di prenotazione è stata inviata all\'host. Riceverai una risposta nei messaggi.',
+          [
+            { text: 'Apri la chat con l\'host', onPress: () => goToHostChat(ownerId) },
+            { text: 'Le mie prenotazioni', onPress: goToMyBookings },
+            { text: 'OK', style: 'cancel', onPress: () => navigation.goBack() },
+          ]
+        );
+      } else {
+        Alert.alert(
+          'Richiesta inviata',
+          'La tua richiesta di prenotazione è stata inviata all\'host. Riceverai la sua risposta via email, con il link per pagare se la accetta.',
+          [{ text: 'OK', onPress: () => navigation.goBack() }]
+        );
+      }
     } catch (err) {
       Alert.alert('Errore', bookingErrorMessage(err, 'Impossibile inviare la richiesta di prenotazione.'));
     } finally {
@@ -383,8 +399,9 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
 
         {/* Come funziona */}
         <Notice icon="chatbubbles-outline" tone="info">
-          La richiesta arriva a {hostName} nei messaggi. Se la accetta, riceverai nei messaggi (e via email) il link
-          per pagare o le istruzioni di pagamento.
+          {hasTabs
+            ? `La richiesta arriva a ${hostName} nei messaggi. Se la accetta, riceverai nei messaggi (e via email) il link per pagare o le istruzioni di pagamento.`
+            : `La richiesta arriva a ${hostName}. Se la accetta, riceverai via email il link per pagare o le istruzioni di pagamento.`}
         </Notice>
 
         {/* Termini */}

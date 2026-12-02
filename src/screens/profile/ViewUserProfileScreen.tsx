@@ -83,6 +83,25 @@ function navigateHereOrInProfileTab(
   tabs?.navigate('ProfileTab', { screen: profileTabScreen, params, initial: false });
 }
 
+/**
+ * true se navigateHereOrInProfileTab può aprire una delle schermate: nello stack corrente o nella
+ * tab Profilo. Falso nello stack "solo link" (nessuna tab), dove il tocco non farebbe nulla.
+ */
+function canNavigateHereOrInProfileTab(navigation: AnyNavigation, candidates: string[]): boolean {
+  const names = routeNamesOf(navigation);
+  if (candidates.some((n) => names.includes(n))) return true;
+  try {
+    return !!navigation.getParent<AnyNavigation>();
+  } catch {
+    return false;
+  }
+}
+
+/** La conversazione con un utente è raggiungibile dallo stack corrente? */
+export function canOpenConversation(navigation: unknown): boolean {
+  return canNavigateHereOrInProfileTab(navigation as AnyNavigation, ['Conversation']);
+}
+
 /** Apre il profilo pubblico di un utente dallo stack corrente. */
 export function openUserProfile(navigation: unknown, userId: string): void {
   navigateHereOrInProfileTab(navigation as AnyNavigation, ['ViewUserProfile', 'UserProfile'], 'ViewUserProfile', {
@@ -410,14 +429,17 @@ export default function ViewUserProfileScreen({ navigation, route }: ProfileScre
                     </>
                   )}
                 </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.actionBtn, styles.actionBtnOutline, { borderColor }]}
-                  onPress={() => openConversation(nav, userId, displayName)}
-                  activeOpacity={0.85}
-                >
-                  <Ionicons name="chatbubble-outline" size={18} color={textColor} />
-                  <Text style={[styles.actionBtnText, { color: textColor }]}>Scrivi</Text>
-                </TouchableOpacity>
+                {/* Nello stack "solo link" i messaggi non ci sono (come sul sito): niente "Scrivi" */}
+                {canOpenConversation(nav) ? (
+                  <TouchableOpacity
+                    style={[styles.actionBtn, styles.actionBtnOutline, { borderColor }]}
+                    onPress={() => openConversation(nav, userId, displayName)}
+                    activeOpacity={0.85}
+                  >
+                    <Ionicons name="chatbubble-outline" size={18} color={textColor} />
+                    <Text style={[styles.actionBtnText, { color: textColor }]}>Scrivi</Text>
+                  </TouchableOpacity>
+                ) : null}
               </View>
             ) : null}
 

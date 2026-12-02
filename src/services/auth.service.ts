@@ -21,7 +21,7 @@ export interface SignInData {
 //  - POST /api/auth/register-approved { delivery: 'code' } crea l'account (senza
 //    password) e invia il codice; POST /api/auth/signup-code lo reinvia.
 //  - Il codice (OTP "recovery" di Supabase, inviato solo alla casella dell'account)
-//    si verifica con verifyOtp({ type: 'email' }) su un client isolato, poi
+//    si verifica con verifyOtp({ type: 'recovery' }) su un client isolato, poi
 //    updateUser({ password }) e accesso (PasswordResetSession in modalità 'signup').
 // Niente supabase.auth.signUp né OAuth con redirect nell'app: con signUp chiunque
 // potrebbe pre-registrare l'email di un altro con una password propria (per questo
@@ -245,9 +245,14 @@ export class PasswordResetSession {
   }
 
   /**
-   * supabase.auth.verifyOtp({ email, token, type: 'email' }) come /auth/reset-password-verify
-   * del sito. Il tipo 'email' accetta sia il codice di signInWithOtp (recupero password)
-   * sia quello di /api/auth/signup-code (OTP "recovery" generato dal server).
+   * supabase.auth.verifyOtp({ email, token, type }) su un client isolato.
+   *  - 'reset': type 'email', come /auth/reset-password-verify del sito (codice di signInWithOtp).
+   *  - 'signup': il codice è l'OTP "recovery" generato dal server
+   *    (admin.generateLink({ type: 'recovery' }) in app/api/auth/_lib/signup-code.ts), quindi
+   *    si verifica con lo STESSO tipo, 'recovery': Supabase controlla proprio quel token,
+   *    conferma l'account non ancora confermato e restituisce la sessione. Solo se il codice
+   *    risulta non valido si riprova una volta con 'email' (accetta anche un codice di
+   *    conferma arrivato da un altro flusso); errori di rete e limiti non vengono ritentati.
    */
   static async verify(email: string, code: string, mode: PasswordSessionMode = 'reset'): Promise<PasswordResetSession> {
     const normalizedEmail = AuthService.normalizeEmail(email);
@@ -263,15 +268,20 @@ export class PasswordResetSession {
       },
     });
 
-    const { data, error } = await client.auth.verifyOtp({ email: normalizedEmail, token, type: 'email' });
-    if (error) {
-      if (isNetworkError(error)) throw new AuthFlowError('network', error.message);
-      if (isRateLimitError(error)) throw new AuthFlowError('rate_limit', error.message);
-      // otp_expired / "Token has expired or is invalid"
-      throw new AuthFlowError('invalid_code', error.message);
+    const types: ('recovery' | 'email')[] = mode === 'signup' ? ['recovery', 'email'] : ['email'];
+    let invalidMessage = '';
+    for (const type of types) {
+      const { data, error } = await client.auth.verifyOtp({ email: normalizedEmail, token, type });
+      if (error) {
+        if (isNetworkError(error)) throw new AuthFlowError('network', error.message);
+        if (isRateLimitError(error)) throw new AuthFlowError('rate_limit', error.message);
+        // otp_expired / "Token has expired or is invalid": si prova il tipo successivo, se c'è
+        invalidMessage = error.message;
+        continue;
+      }
+      if (data.session) return new PasswordResetSession(normalizedEmail, client, mode);
     }
-    if (!data.session) throw new AuthFlowError('invalid_code');
-    return new PasswordResetSession(normalizedEmail, client, mode);
+    throw new AuthFlowError('invalid_code', invalidMessage || undefined);
   }
 
   get isActive(): boolean {
@@ -511,7 +521,7 @@ export class AuthService {
 
   /**
    * Creazione della password, passo 2: verifica il codice ricevuto via email
-   * (verifyOtp type 'email' su un client isolato, come il recupero password).
+   * (verifyOtp type 'recovery' su un client isolato, vedi PasswordResetSession.verify).
    * Poi `session.setNewPassword(password)` salva la password, completa la prima
    * verifica (ruolo della waitlist, ecc.) ed esegue l'accesso.
    * Da chiamare solo insieme alla password (come ForgotPassword): la verifica

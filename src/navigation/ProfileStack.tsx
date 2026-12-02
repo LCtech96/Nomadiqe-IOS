@@ -37,6 +37,7 @@
  *  - ProfilePropertyDetail / ProfileBookingRequest / HostPropertyLocation / HostPropertyLinks
  *    → scheda struttura e strumenti host nella tab Profilo (screens/host)
  *  - AccountCreatorSocialEdit / AccountSubscription → account e piano (screens/profile/edit)
+ *  - AccountPayouts → pagamenti Stripe Connect di host, creator e jolly (screens/profile/edit)
  * KOL&BED (tab senza stack), Dashboard e notifiche push le aprono qui con
  * navigate('ProfileTab', { screen, params, initial: false }).
  */
@@ -90,6 +91,7 @@ import HostPropertyLinksScreen from '../screens/host/HostPropertyLinksScreen';
 // Account e profilo (al posto di /onboarding?edit_step=social e della gestione piano sul sito)
 import CreatorSocialEditScreen from '../screens/profile/edit/CreatorSocialEditScreen';
 import SubscriptionScreen from '../screens/profile/edit/SubscriptionScreen';
+import PayoutsScreen from '../screens/profile/edit/PayoutsScreen';
 
 // Pannello admin nativo (screens/admin): stesse sezioni di /admin-panel del sito.
 // Raggiungibile da Profilo → "Pannello admin" (solo email admin); ogni schermata
@@ -186,6 +188,7 @@ export function ProfileStack() {
       {/* Account e profilo (screens/profile/edit) */}
       <Stack.Screen name="AccountCreatorSocialEdit" component={CreatorSocialEditScreen} />
       <Stack.Screen name="AccountSubscription" component={SubscriptionScreen} />
+      <Stack.Screen name="AccountPayouts" component={PayoutsScreen} />
 
       {/* Pannello admin nativo */}
       <Stack.Screen name="AdminHome" component={AdminHomeScreen} />

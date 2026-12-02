@@ -4,7 +4,8 @@
  * - "Richieste in attesa": GET /api/messages?view=booking-requests, con Accetta / Rifiuta
  *   (POST /api/bookings/accept | /api/bookings/reject).
  *   Accetta con Stripe Connect attivo → il sito invia all'ospite il link di pagamento;
- *   senza Stripe → IBAN facoltativo nel messaggio di conferma (la prenotazione viene creata subito).
+ *   senza Stripe → IBAN facoltativo nel messaggio di conferma (la prenotazione viene creata subito)
+ *   e la card "Pagamenti" (Stripe Connect) per collegare l'account direttamente nell'app.
  *   Rifiuta → motivo facoltativo (inviato via email all'ospite).
  * - "Prenotazioni": righe di `bookings` delle strutture dell'host (RLS proprietario).
  * - "Richieste gestite": ultime 20 accettate/rifiutate.
@@ -29,7 +30,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 
 import { Button } from '../../components/ui';
+import { StripePayoutsCard } from '../../components/payments/StripePayoutsCard';
 import { useAuth } from '../../contexts/AuthContext';
+import type { PayoutStatus } from '../../services/jollyServices.service';
 import { theme } from '../../theme';
 import {
   BookingsService,
@@ -61,7 +64,7 @@ function senderName(r: BookingRequestMessage): string {
 }
 
 export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'HostBookings'>) {
-  const { user, profile } = useAuth();
+  const { user, profile, refreshProfile } = useAuth();
   const p = useBookingPalette();
   const [requests, setRequests] = useState<BookingRequestMessage[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
@@ -77,6 +80,15 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
   // Stripe Connect pronto (stesso controllo del sito; /api/profile/me restituisce anche stripe_account_id)
   const stripeAccountId = String((profile as { stripe_account_id?: string | null } | null)?.stripe_account_id ?? '');
   const stripeReady = stripeAccountId.startsWith('acct_') && profile?.stripe_onboarding_complete === true;
+  // Card pagamenti: ricaricata con il pull-to-refresh; a configurazione completata si aggiorna il profilo
+  // (stripeReady → "Accetta e invia link" e niente avviso)
+  const [payoutsKey, setPayoutsKey] = useState(0);
+  const onPayoutStatus = useCallback(
+    (s: PayoutStatus) => {
+      if (s.hasAccount && s.onboardingComplete && !stripeReady) refreshProfile().catch(() => {});
+    },
+    [stripeReady, refreshProfile]
+  );
 
   const load = useCallback(async () => {
     if (!user?.id) {
@@ -113,6 +125,7 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
 
   const onRefresh = async () => {
     setRefreshing(true);
+    if (!stripeReady) setPayoutsKey((k) => k + 1);
     await load();
     setRefreshing(false);
   };
@@ -238,10 +251,18 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.colors.primary.blue} />}
       >
         {!stripeReady ? (
-          <Notice icon="card-outline" tone="warning">
-            Pagamenti Stripe non attivi: accettando una richiesta la prenotazione viene confermata subito e puoi indicare
-            un IBAN per il bonifico. Attiva i pagamenti dal tuo profilo sul sito per incassare online.
-          </Notice>
+          <>
+            <Notice icon="card-outline" tone="warning">
+              Pagamenti Stripe non attivi: accettando una richiesta la prenotazione viene confermata subito e puoi indicare
+              un IBAN per il bonifico. Configura i pagamenti qui sotto per incassare online.
+            </Notice>
+            {/* Stessa card della dashboard host del sito (Stripe Connect), direttamente nell'app */}
+            <StripePayoutsCard
+              refreshKey={payoutsKey}
+              description="Collega un account Stripe: accettando una richiesta l'ospite riceverà il link per pagare online."
+              onStatusChange={onPayoutStatus}
+            />
+          </>
         ) : null}
 
         {requestsError ? (

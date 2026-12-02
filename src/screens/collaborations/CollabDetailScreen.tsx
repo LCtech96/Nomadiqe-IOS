@@ -936,7 +936,9 @@ export function CollabDetailView({ collaborationId }: { collaborationId: string 
 }
 
 export default function CollabDetailScreen({ route }: ProfileScreenProps<'CollabDetail'>) {
-  return <CollabDetailView collaborationId={route.params.collaborationId} />;
+  // key = id: aprendo un'altra collaborazione sulla stessa schermata (tocco su una push, i
+  // parametri cambiano sul posto) lo stato riparte da zero, mai dati o spunte della precedente
+  return <CollabDetailView key={route.params.collaborationId} collaborationId={route.params.collaborationId} />;
 }
 
 const styles = StyleSheet.create({

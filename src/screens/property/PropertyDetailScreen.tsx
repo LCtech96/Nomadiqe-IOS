@@ -81,6 +81,8 @@ function describeDay(iso: string) {
 
 export default function PropertyDetailScreen({ navigation, route }: ExploreScreenProps<'PropertyDetail'>) {
   const { propertyId } = route.params;
+  /** Slug del link referral /r/<slug> (utenti "solo link"): passato alla richiesta di prenotazione */
+  const refSlug = route.params.refSlug;
   const { user } = useAuth();
   const { isDark } = useTheme();
   const { width: screenWidth } = useWindowDimensions();
@@ -585,7 +587,9 @@ export default function PropertyDetailScreen({ navigation, route }: ExploreScree
         {canBook ? (
           <TouchableOpacity
             style={styles.bookButton}
-            onPress={() => navigation.navigate('BookingRequest', { propertyId: property.id })}
+            onPress={() =>
+              navigation.navigate('BookingRequest', { propertyId: property.id, ...(refSlug ? { refSlug } : {}) })
+            }
             accessibilityRole="button"
           >
             <Text style={styles.bookButtonText}>Prenota</Text>

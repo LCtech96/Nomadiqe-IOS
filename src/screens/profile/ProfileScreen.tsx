@@ -153,6 +153,15 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
   const showJollyDashboard = profile.role === 'jolly' && permissions.dashboard;
   // Admin del sito: pannello admin nativo (screens/admin, rotta AdminHome)
   const isAdmin = isAdminEmail(user?.email);
+  const role = String(profile.role ?? '').trim().toLowerCase();
+  // "Le mie collaborazioni": sempre raggiungibili per chi collabora, anche con la Dashboard spenta
+  // (sul sito /collaborations richiede solo l'accesso)
+  const showCollaborations = role === 'host' || role === 'creator' || role === 'jolly' || role === 'manager';
+  // Pagamenti Stripe: dove il sito mostra la card (dashboard host/creator/jolly) o dopo l'approvazione
+  // dell'attivazione pagamenti (profilo del sito)
+  const showPayouts =
+    (role === 'host' || role === 'creator' || role === 'jolly') &&
+    (permissions.dashboard || profile.payment_activation_approved === true);
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor }]} edges={['top']}>
@@ -353,6 +362,27 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
               <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />
             )}
           </View>
+
+          {/* Collaborazioni native (lista → dettaglio, firma, biglietti, rating) + Pagamenti Stripe nativi */}
+          {(showCollaborations || showPayouts) && (
+            <View style={styles.gridRow}>
+              {showCollaborations && (
+                <GridCard
+                  icon="people-outline"
+                  label="Le mie collaborazioni"
+                  onPress={() => navigation.navigate('CollabList')}
+                />
+              )}
+              {showPayouts && (
+                <GridCard
+                  icon="card-outline"
+                  label="Pagamenti"
+                  onPress={() => navigation.navigate('AccountPayouts')}
+                />
+              )}
+              {!(showCollaborations && showPayouts) && <View style={{ width: CARD_SIZE, height: CARD_SIZE * 0.75 }} />}
+            </View>
+          )}
 
           {/* Creator: follower per social e lingue parlate (schermata nativa, stesse regole dell'onboarding) */}
           {profile.role === 'creator' && (
