@@ -27,6 +27,16 @@
  *
  * Pannello admin nativo (solo email admin, constants/admin.ts):
  *  - AdminHome + una schermata per sezione del pannello del sito → /api/admin/* (services/admin.service.ts)
+ *
+ * Tutto nell'app (niente rimandi al sito):
+ *  - CollabList / CollabDetail / CollabProposeTerms → collaborazioni native (screens/collaborations)
+ *  - JollyServiceForm / JollyServiceAvailability / JollyServiceCatalog / JollyBookingDetail / JollyLinks
+ *    → gestione nativa dei servizi jolly (screens/jolly)
+ *  - ProfilePropertyDetail / ProfileBookingRequest / HostPropertyLocation / HostPropertyLinks
+ *    → scheda struttura e strumenti host nella tab Profilo (screens/host)
+ *  - AccountCreatorSocialEdit / AccountSubscription → account e piano (screens/profile/edit)
+ * KOL&BED (tab senza stack), Dashboard e notifiche push le aprono qui con
+ * navigate('ProfileTab', { screen, params, initial: false }).
  */
 
 import React from 'react';
@@ -56,6 +66,28 @@ import MyBookingsScreen from '../screens/bookings/MyBookingsScreen';
 import HostBookingsScreen from '../screens/bookings/HostBookingsScreen';
 import BookingDetailScreen from '../screens/bookings/BookingDetailScreen';
 import JollyDashboardScreen from '../screens/jolly/JollyDashboardScreen';
+
+// Collaborazioni native (al posto di "Gestisci le collaborazioni dal sito" e /collaborations/[id])
+import CollabListScreen from '../screens/collaborations/list/CollabListScreen';
+import CollabDetailScreen from '../screens/collaborations/CollabDetailScreen';
+import CollabProposeTermsScreen from '../screens/collaborations/CollabProposeTermsScreen';
+
+// Servizi jolly nativi (al posto di /dashboard/jolly/* e /services/[id]/manage del sito)
+import JollyServiceFormScreen from '../screens/jolly/JollyServiceFormScreen';
+import JollyServiceAvailabilityScreen from '../screens/jolly/JollyServiceAvailabilityScreen';
+import JollyServiceCatalogScreen from '../screens/jolly/JollyServiceCatalogScreen';
+import JollyBookingDetailScreen from '../screens/jolly/JollyBookingDetailScreen';
+import JollyLinksScreen from '../screens/jolly/JollyLinksScreen';
+
+// Strutture nella tab Profilo (al posto di "Apri sul sito" e di /properties/[id]/manage)
+import ProfilePropertyDetailScreen from '../screens/host/ProfilePropertyDetailScreen';
+import ProfileBookingRequestScreen from '../screens/host/ProfileBookingRequestScreen';
+import HostPropertyLocationScreen from '../screens/host/HostPropertyLocationScreen';
+import HostPropertyLinksScreen from '../screens/host/HostPropertyLinksScreen';
+
+// Account e profilo (al posto di /onboarding?edit_step=social e della gestione piano sul sito)
+import CreatorSocialEditScreen from '../screens/profile/edit/CreatorSocialEditScreen';
+import SubscriptionScreen from '../screens/profile/edit/SubscriptionScreen';
 
 // Pannello admin nativo (screens/admin): stesse sezioni di /admin-panel del sito.
 // Raggiungibile da Profilo → "Pannello admin" (solo email admin); ogni schermata
@@ -125,6 +157,33 @@ export function ProfileStack() {
       <Stack.Screen name="BookingDetail" component={BookingDetailScreen} />
       <Stack.Screen name="JollyDashboard" component={JollyDashboardScreen} />
       <Stack.Screen name="BlockedUsers" component={BlockedUsersScreen} />
+
+      {/* Collaborazioni native (screens/collaborations) */}
+      <Stack.Screen name="CollabList" component={CollabListScreen} />
+      <Stack.Screen name="CollabDetail" component={CollabDetailScreen} />
+      <Stack.Screen name="CollabProposeTerms" component={CollabProposeTermsScreen} />
+
+      {/* Servizi jolly nativi (screens/jolly) */}
+      <Stack.Screen name="JollyServiceForm" component={JollyServiceFormScreen} />
+      <Stack.Screen name="JollyServiceAvailability" component={JollyServiceAvailabilityScreen} />
+      <Stack.Screen name="JollyServiceCatalog" component={JollyServiceCatalogScreen} />
+      <Stack.Screen name="JollyBookingDetail" component={JollyBookingDetailScreen} />
+      <Stack.Screen name="JollyLinks" component={JollyLinksScreen} />
+
+      {/* Strutture nella tab Profilo (screens/host) */}
+      {/* Solo gesto dal bordo, come PropertyDetail in Esplora: galleria e calendario scorrono in orizzontale */}
+      <Stack.Screen
+        name="ProfilePropertyDetail"
+        component={ProfilePropertyDetailScreen}
+        options={{ gestureEnabled: true }}
+      />
+      <Stack.Screen name="ProfileBookingRequest" component={ProfileBookingRequestScreen} />
+      <Stack.Screen name="HostPropertyLocation" component={HostPropertyLocationScreen} />
+      <Stack.Screen name="HostPropertyLinks" component={HostPropertyLinksScreen} />
+
+      {/* Account e profilo (screens/profile/edit) */}
+      <Stack.Screen name="AccountCreatorSocialEdit" component={CreatorSocialEditScreen} />
+      <Stack.Screen name="AccountSubscription" component={SubscriptionScreen} />
 
       {/* Pannello admin nativo */}
       <Stack.Screen name="AdminHome" component={AdminHomeScreen} />

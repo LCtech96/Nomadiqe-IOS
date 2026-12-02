@@ -10,8 +10,12 @@
  *      POST   /api/notifications/expo-token { token, platform: 'ios'|'android' } → { ok: true }
  *      DELETE /api/notifications/expo-token { token }                            → { ok: true }
  *    Al tocco di una notifica (data { url } oppure { type, related_id }) apre la schermata
- *    collegata: messaggi → conversazione, prenotazione → BookingDetail, collaborazione →
- *    Dashboard (più post, profili e strutture); altrimenti la pagina del sito nel browser.
+ *    nativa collegata (resolvePushTarget + openAppTarget, usati anche dalla campanella):
+ *    messaggi → conversazione, prenotazione → BookingDetail, collaborazione → dettaglio nativo
+ *    (id da /collaborations/<id>) o lista "Le mie collaborazioni", /dashboard/* → Dashboard,
+ *    prenotazioni host, struttura o dashboard jolly, post, profili, strutture, pannello admin,
+ *    KOL&BED. Il browser in-app resta solo l'ultima risorsa per i percorsi del sito senza
+ *    schermata nativa (es. /communities).
  *  - Logout: il token viene cancellato dal server PRIMA che la sessione sia revocata
  *    (installSignOutHook): dopo supabase.auth.signOut() il Bearer non è più valido e la
  *    DELETE fallirebbe, lasciando arrivare sul telefono le notifiche dell'account uscito.
@@ -29,14 +33,19 @@ import * as Notifications from 'expo-notifications';
 import * as Device from 'expo-device';
 import * as WebBrowser from 'expo-web-browser';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
-import { CommonActions, type NavigationContainerRefWithCurrent } from '@react-navigation/native';
+import {
+  CommonActions,
+  type NavigationAction,
+  type NavigationContainerRefWithCurrent,
+} from '@react-navigation/native';
 
 import { config } from '../constants/config';
 import type { FeatureAccess } from '../constants/permissions';
-import type { RootStackParamList } from '../types/navigation';
+import type { ExploreStackParamList, ProfileStackParamList, RootStackParamList } from '../types/navigation';
 import { apiFetch, isApiError } from './api';
 import { supabase } from './supabase';
 import { ProfilesService } from './profiles.service';
+import { COLLAB_DETAIL_ROUTE, collabDetailParams } from './collaborationLists.service';
 
 const EXPO_TOKEN_PATH = '/api/notifications/expo-token';
 
@@ -477,11 +486,26 @@ export type PushTarget =
   | { kind: 'conversation'; recipientId: string; recipientName: string | null }
   | { kind: 'messages' }
   | { kind: 'booking'; bookingId: string }
-  | { kind: 'collaboration'; webUrl: string | null }
+  /** Prenotazioni del viaggiatore (/bookings senza id) */
+  | { kind: 'myBookings' }
+  /** Dettaglio nativo di una collaborazione (id della tabella unificata collaboration_requests) */
+  | { kind: 'collaboration'; collaborationId: string }
+  /** Lista nativa "Le mie collaborazioni" */
+  | { kind: 'collaborations' }
+  /** Dashboard; collab = notifica di collaborazione (senza Dashboard si apre la lista collaborazioni) */
+  | { kind: 'dashboard'; collab: boolean }
+  | { kind: 'hostBookings' }
+  | { kind: 'hostStructure'; propertyId: string | null }
+  | { kind: 'jollyDashboard' }
+  | { kind: 'jollyBooking'; transactionId: string }
+  | { kind: 'ownProfile' }
+  | { kind: 'admin'; userId: string | null; section: 'home' | 'collaborations' | 'chat' }
+  | { kind: 'kolbed' }
   | { kind: 'post'; postId: string }
   | { kind: 'profile'; userId: string }
   | { kind: 'property'; propertyId: string }
   | { kind: 'notifications' }
+  /** Ultima risorsa: pagina del sito senza schermata nativa (browser in-app) */
   | { kind: 'web'; url: string };
 
 function str(value: unknown): string | null {
@@ -503,6 +527,24 @@ function safeId(value: string | null | undefined): string | null {
     return null;
   }
   return /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Solo uuid (id di profili): /profile/<slug> del sito non è un id utente */
+function uuidOf(value: string | null | undefined): string | null {
+  const v = safeId(value);
+  return v && UUID_RE.test(v) ? v : null;
+}
+
+/**
+ * Tipi di notifica il cui related_id (se presente) è l'id della tabella UNIFICATA
+ * collaboration_requests. Mai 'collaboration' / 'collaboration_contract_accepted' /
+ * host_collaboration_request / creator_collaboration_request: i loro id (data.collaboration_id,
+ * contratti, legacy_id) sono di tabelle legacy e il dettaglio risponderebbe 404.
+ */
+function isUnifiedCollabType(type: string): boolean {
+  return type === 'collab_funnel_step' || type === 'unified_collab_request' || type.startsWith('jolly_booking');
 }
 
 function hostOf(url: string): string | null {

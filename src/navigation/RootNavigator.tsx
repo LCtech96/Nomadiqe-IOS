@@ -9,7 +9,9 @@
  *   1. non loggato → Auth (o GuestStack da deep link struttura)
  *   2. loggato, profilo in caricamento → splash
  *   3. loggato, profilo NON caricato (rete/server) → schermata errore con "Riprova" (mai l'onboarding)
- *   4. link_only_path valorizzato → schermata "accesso limitato al link" con apertura sul sito
+ *   4. link_only_path valorizzato → LinkOnlyStack (NavigationContainer separato, tipi in
+ *      LinkOnlyStackParamList): LinkOnlyHome risolve il percorso in una schermata nativa
+ *      (AccountLinkHostProperties, PropertyDetail, …); browser in-app solo per percorsi sconosciuti
  *   5. Termini + Privacy + Regole della community non ancora accettati nell'app da questo
  *      account (App Store 1.2) → TermsAcceptanceScreen a schermo intero, una volta per
  *      utente + versione (services/account.service.ts → useTermsAcceptance)
@@ -25,7 +27,13 @@ import { NavigationContainer, createNavigationContainerRef } from '@react-naviga
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { View, Text, Image, StyleSheet, TouchableOpacity, Alert } from 'react-native';
 import { Linking } from 'react-native';
-import { RootStackParamList } from '../types/navigation';
+import type {
+  ExploreScreenProps,
+  LinkOnlyScreenProps,
+  LinkOnlyStackParamList,
+  ProfileScreenProps,
+  RootStackParamList,
+} from '../types/navigation';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
 import { useI18n } from '../contexts/I18nContext';
@@ -45,7 +53,14 @@ import { MainTabs } from './MainTabs';
 import CreatePostScreen from '../screens/home/CreatePostScreen';
 import TermsAcceptanceScreen from '../screens/auth/TermsAcceptanceScreen';
 
+// Stack degli utenti "solo link"
+import LinkHostPropertiesScreen from '../screens/profile/edit/LinkHostPropertiesScreen';
+import PropertyDetailScreen from '../screens/property/PropertyDetailScreen';
+import BookingRequestScreen from '../screens/bookings/BookingRequestScreen';
+import ViewUserProfileScreen from '../screens/profile/ViewUserProfileScreen';
+
 const Stack = createNativeStackNavigator<RootStackParamList>();
+const LinkOnlyNav = createNativeStackNavigator<LinkOnlyStackParamList>();
 
 /** Ref del NavigationContainer: serve alle notifiche push per aprire la schermata collegata */
 const navigationRef = createNavigationContainerRef<RootStackParamList>();
@@ -207,6 +222,52 @@ function LinkOnlyScreen({ path }: { path: string }) {
   );
 }
 
+/**
+ * Base degli utenti "solo link" (LinkOnlyStack 'LinkOnlyHome', params { path }).
+ * SEGNAPOSTO della fondazione: per ora mantiene il comportamento precedente (LinkOnlyScreen).
+ * L'area account-profile lo sostituisce con la risoluzione di link_only_path in una schermata
+ * nativa (apertura automatica una volta + Apri / Aggiorna / Esci).
+ */
+function LinkOnlyHomeScreen({ route }: LinkOnlyScreenProps<'LinkOnlyHome'>) {
+  return <LinkOnlyScreen path={route.params.path} />;
+}
+
+/** Stessi nomi dello stack Esplora: PropertyDetailScreen naviga verso 'UserProfile' e 'BookingRequest'. */
+function LinkOnlyPropertyDetailScreen(props: LinkOnlyScreenProps<'PropertyDetail'>) {
+  return <PropertyDetailScreen {...(props as unknown as ExploreScreenProps<'PropertyDetail'>)} />;
+}
+
+/** Senza tab: dopo l'invio BookingRequestScreen torna indietro (getParent() è undefined, niente ProfileTab). */
+function LinkOnlyBookingRequestScreen(props: LinkOnlyScreenProps<'BookingRequest'>) {
+  return <BookingRequestScreen {...(props as unknown as ExploreScreenProps<'BookingRequest'>)} />;
+}
+
+/** Profilo dell'host: gli helper di ViewUserProfileScreen aprono solo le rotte presenti qui. */
+function LinkOnlyUserProfileScreen(props: LinkOnlyScreenProps<'UserProfile'>) {
+  return <ViewUserProfileScreen {...(props as unknown as ProfileScreenProps<'ViewUserProfile'>)} />;
+}
+
+/** Stack locale degli utenti "solo link" (montato in un NavigationContainer separato da Main). */
+function LinkOnlyStack({ path }: { path: string }) {
+  return (
+    <LinkOnlyNav.Navigator
+      screenOptions={{ headerShown: false, animation: 'slide_from_right' }}
+      initialRouteName="LinkOnlyHome"
+    >
+      <LinkOnlyNav.Screen name="LinkOnlyHome" component={LinkOnlyHomeScreen} initialParams={{ path }} />
+      <LinkOnlyNav.Screen name="AccountLinkHostProperties" component={LinkHostPropertiesScreen} />
+      {/* Solo gesto dal bordo, come in Esplora: galleria e calendario scorrono in orizzontale */}
+      <LinkOnlyNav.Screen
+        name="PropertyDetail"
+        component={LinkOnlyPropertyDetailScreen}
+        options={{ gestureEnabled: true }}
+      />
+      <LinkOnlyNav.Screen name="BookingRequest" component={LinkOnlyBookingRequestScreen} />
+      <LinkOnlyNav.Screen name="UserProfile" component={LinkOnlyUserProfileScreen} />
+    </LinkOnlyNav.Navigator>
+  );
+}
+
 export function RootNavigator() {
   const { user, profile, loading, profileStatus, permissions } = useAuth();
   const [initialGuestPropertyId, setInitialGuestPropertyId] = useState<string | null>(null);
@@ -265,10 +326,15 @@ export function RootNavigator() {
     return <ProfileErrorScreen />;
   }
 
-  // Accesso limitato al link condiviso (come LinkOnlyGate del sito)
+  // Accesso limitato al link condiviso (come LinkOnlyGate del sito): stack locale nativo.
+  // key = percorso: se link_only_path cambia (Aggiorna) lo stack riparte dalla nuova base.
   const linkOnlyPath = user ? getLinkOnlyPath(profile) : null;
   if (user && linkOnlyPath) {
-    return <LinkOnlyScreen path={linkOnlyPath} />;
+    return (
+      <NavigationContainer key={linkOnlyPath}>
+        <LinkOnlyStack path={linkOnlyPath} />
+      </NavigationContainer>
+    );
   }
 
   // Termini + Privacy + Regole della community da accettare (una volta per utente + versione),

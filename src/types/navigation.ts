@@ -100,6 +100,50 @@ export type ProfileStackParamList = {
   BlockedUsers: undefined;
   /** Jolly: richieste e prenotazioni dei servizi, sola lettura (screens/jolly) */
   JollyDashboard: undefined;
+
+  // ── Collaborazioni native (screens/collaborations) ─────────────────────────
+  // Sostituiscono "Gestisci le collaborazioni dal sito" e app/collaborations/[id] del sito.
+  // Da KOL&BED, Dashboard e notifiche si aprono nella tab Profilo:
+  // navigate('ProfileTab', { screen: 'CollabDetail', params: { collaborationId }, initial: false }).
+  /** "Le mie collaborazioni" per ogni ruolo; initialStatus validato nella schermata ('all' se non valido) */
+  CollabList: { initialStatus?: string } | undefined;
+  /** Dettaglio di una collaborazione (tutte le parti, anche la prenotazione di servizi jolly) */
+  CollabDetail: { collaborationId: string };
+  /** Editor dei termini: 'counter' = controproposta dal passo 1, 'edit' = "Modifica termini" del passo 2 */
+  CollabProposeTerms: { collaborationId: string; mode: 'counter' | 'edit' };
+
+  // ── Servizi jolly nativi (screens/jolly) ───────────────────────────────────
+  // Sostituiscono /dashboard/jolly/services/*, /services/[id]/manage, /dashboard/jolly/bookings/[id]
+  // e la sezione link tracciati della dashboard jolly del sito.
+  /** Crea (senza serviceId) / modifica (con serviceId) un servizio jolly */
+  JollyServiceForm: { serviceId?: string } | undefined;
+  /** Calendario per aprire/chiudere le date del servizio (opzionale: per pacchetto esperienza) */
+  JollyServiceAvailability: { serviceId: string; packageId?: string; title?: string };
+  /** Catalogo prodotti del servizio (fornitore / farmacista) */
+  JollyServiceCatalog: { serviceId: string; title?: string };
+  /** Dettaglio di una prenotazione di servizio pagata (transazione Stripe) */
+  JollyBookingDetail: { transactionId: string };
+  /** Link di condivisione e referral tracciati del jolly */
+  JollyLinks: undefined;
+
+  // ── Strutture nella tab Profilo (screens/host) ─────────────────────────────
+  // Sostituiscono "Apri la struttura sul sito" (BookingDetail, KOL&BED senza Esplora,
+  // "Anteprima pubblica" dell'host) e le azioni di /properties/[id]/manage del sito.
+  /** Scheda struttura (wrapper di screens/property/PropertyDetailScreen con proxy di navigazione) */
+  ProfilePropertyDetail: { propertyId: string };
+  /** Richiesta di prenotazione aperta da ProfilePropertyDetail (wrapper di screens/bookings/BookingRequestScreen) */
+  ProfileBookingRequest: { propertyId: string };
+  /** Posizione della struttura sulla mappa (pin trascinabile + ricerca indirizzo) */
+  HostPropertyLocation: { propertyId: string };
+  /** Link della struttura: pubblico, ospite personale, referral creator (link /r/<slug> da condividere) */
+  HostPropertyLinks: { propertyId: string };
+
+  // ── Account e profilo (screens/profile/edit) ───────────────────────────────
+  // Sostituiscono /onboarding?edit_step=social e la gestione del piano sul sito.
+  /** Creator: follower per social e lingue parlate */
+  AccountCreatorSocialEdit: undefined;
+  /** Piano attuale (Account Pro: disdetta a fine periodo; annuale: richiesta all'assistenza). Mai acquisti. */
+  AccountSubscription: undefined;
 } & AdminStackParamList;
 
 /**
@@ -166,6 +210,27 @@ export type DisabledProfileStackParamList = {
   JollyProductList: { jollyId: string };
   JollyMyProducts: undefined;
 };
+
+/**
+ * Stack locale degli utenti "solo link" (profiles.link_only_path): montato da RootNavigator
+ * in un NavigationContainer separato, al posto di Main. NON fa parte di RootStackParamList
+ * né di ProfileStackParamList (come GuestStackParamList in navigation/GuestStack.tsx).
+ * Sul sito questi utenti vedono solo la pagina del link (+ /properties, /share, /profile, /services…):
+ * PropertyDetail / BookingRequest / UserProfile hanno gli stessi nomi dello stack Esplora,
+ * così screens/property/PropertyDetailScreen naviga senza proxy.
+ */
+export type LinkOnlyStackParamList = {
+  /** Base: risolve link_only_path in una schermata nativa (browser in-app solo per percorsi sconosciuti) */
+  LinkOnlyHome: { path: string };
+  /** Versione nativa di /share/<hostId> (target dei link /r/<slug> senza property_id) */
+  AccountLinkHostProperties: { hostId: string; refSlug?: string };
+  PropertyDetail: { propertyId: string };
+  BookingRequest: { propertyId: string };
+  UserProfile: { userId: string };
+};
+
+export type LinkOnlyScreenProps<T extends keyof LinkOnlyStackParamList> =
+  NativeStackScreenProps<LinkOnlyStackParamList, T>;
 
 // Dashboard Stack (per ruolo)
 export type DashboardStackParamList = {

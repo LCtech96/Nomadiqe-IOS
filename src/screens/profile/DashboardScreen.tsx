@@ -1,30 +1,48 @@
 /**
  * Dashboard Screen
- * Schermata principale per host / creator / jolly: punti, ruolo, richieste di collaborazione (host).
+ * Schermata principale per host / creator / jolly: punti, ruolo, collaborazioni.
  *
  * Fase 1 (backend di produzione): tolta la lista "host/creator invitati" (tabella invitations
  * assente) e la legenda dei punti assegnati dall'app (point_events assente): il saldo mostrato
  * è profiles.points, aggiornato dal server.
- * Collaborazioni (host): lista da GET /api/collaborations/mine (tabella unificata del sito);
- * accetta/rifiuta via POST /api/collaborations/[id]/action (i punti li assegna il server).
- * Fase 2: controproposta "gialla" (metà costi / sconto) → oggi si gestisce dal sito.
+ *
+ * Collaborazioni (tutti i ruoli): GET /api/collaborations/mine (tabella unificata del sito),
+ * ricaricate a ogni ritorno sulla schermata e con pull-to-refresh.
+ *  - Host: "Richieste da creator" con rifiuta (con conferma) / accetta rapidi via
+ *    POST /api/collaborations/[id]/action (i punti li assegna il server).
+ *  - Riepilogo "Le mie collaborazioni" (screens/collaborations/list/CollabSummaryCard) con i conteggi,
+ *    le prime 3 che richiedono un'azione e "Vedi tutte" → lista nativa (CollabList).
+ *  - Ogni riga apre il dettaglio nativo della collaborazione: controproposte, contratto, biglietti,
+ *    calendario e rating si gestiscono lì, nell'app (niente più rimandi al sito).
  */
 
-import React, { useEffect, useState, useCallback } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, ScrollView, ActivityIndicator, Alert, Linking } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  View,
+  Text,
+  StyleSheet,
+  TouchableOpacity,
+  ScrollView,
+  ActivityIndicator,
+  Alert,
+  RefreshControl,
+} from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import { useFocusEffect } from '@react-navigation/native';
 
 import { Avatar } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { CollaborationService, type CollaborationAction } from '../../services/collaboration.service';
 import {
-  CollaborationService,
-  collaborationStatusLabel,
-  type CollaborationItem,
-  type CollaborationAction,
-} from '../../services/collaboration.service';
+  COLLAB_DETAIL_ROUTE,
+  collabDetailParams,
+  getMyCollabList,
+  type CollabListItem,
+} from '../../services/collaborationLists.service';
+import { CollabSummaryCard } from '../collaborations/list/CollabSummaryCard';
 import { theme } from '../../theme';
 import type { ProfileScreenProps } from '../../types/navigation';
 
@@ -32,17 +50,22 @@ import type { ProfileScreenProps } from '../../types/navigation';
 const TEXTS = {
   it: {
     loadError: 'Impossibile caricare le collaborazioni. Riprova più tardi.',
-    manageOnWebsite: 'Gestisci le collaborazioni dal sito',
-    counterOnWebsite: 'Controproposte, contratto e biglietti si gestiscono dal sito.',
-    openError: 'Impossibile aprire il sito.',
+    rejectTitle: 'Rifiutare la richiesta?',
+    rejectMessage: 'La richiesta di collaborazione verrà rifiutata e la controparte riceverà una notifica.',
+    cancel: 'Annulla',
   },
   en: {
     loadError: 'Could not load collaborations. Please try again later.',
-    manageOnWebsite: 'Manage collaborations on the website',
-    counterOnWebsite: 'Counter-offers, contract and tickets are managed on the website.',
-    openError: 'Could not open the website.',
+    rejectTitle: 'Decline the request?',
+    rejectMessage: 'The collaboration request will be declined and the other party will be notified.',
+    cancel: 'Cancel',
   },
 };
+
+/** Ruoli per cui il riepilogo collaborazioni è sempre visibile (anche vuoto) */
+const COLLAB_ROLES = ['host', 'creator', 'jolly', 'manager'];
+
+type QuickAction = Extract<CollaborationAction, 'accept' | 'reject'>;
 
 function roleLabel(role: string | null | undefined, t: (key: string) => string): string {
   if (role === 'creator') return 'Creator';
@@ -58,53 +81,99 @@ export default function DashboardScreen({
   const { profile, refreshProfile } = useAuth();
   const { t, locale } = useI18n();
   const texts = locale === 'it' ? TEXTS.it : TEXTS.en;
-  const [collaborations, setCollaborations] = useState<CollaborationItem[]>([]);
+  const [collaborations, setCollaborations] = useState<CollabListItem[]>([]);
+  const [aggregate, setAggregate] = useState<Record<string, number>>({});
   const [loadingCollab, setLoadingCollab] = useState(false);
   const [loadError, setLoadError] = useState(false);
-  const [actingId, setActingId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [acting, setActing] = useState<{ id: string; action: QuickAction } | null>(null);
+  /** Solo l'ultima richiesta aggiorna lo stato (focus ripetuti, smontaggio) */
+  const requestRef = useRef(0);
 
-  const loadHostData = useCallback(async () => {
-    if (!profile?.id || profile?.role !== 'host') return;
-    setLoadingCollab(true);
-    setLoadError(false);
-    try {
-      setCollaborations(await CollaborationService.getMyCollaborations());
-    } catch (e) {
-      console.warn('[dashboard] collaborazioni non caricate:', (e as Error)?.message);
-      setCollaborations([]);
-      setLoadError(true);
-    } finally {
-      setLoadingCollab(false);
-    }
-  }, [profile?.id, profile?.role]);
+  const isHost = profile?.role === 'host';
 
-  useEffect(() => {
-    loadHostData();
-  }, [loadHostData]);
-
-  /** Richieste ricevute in attesa di risposta (l'host è il destinatario) */
-  const pendingFromCreators = collaborations.filter((c) => CollaborationService.canRespond(c));
-  /** Richieste inviate dall'host o già accettate, ancora aperte */
-  const otherCollaborations = collaborations.filter(
-    (c) => !CollaborationService.canRespond(c) && CollaborationService.isOpen(c.status)
+  useEffect(
+    () => () => {
+      requestRef.current += 1;
+    },
+    []
   );
 
-  const openWebsite = (id?: string) => {
-    Linking.openURL(CollaborationService.websiteUrl(id)).catch(() => Alert.alert(t('common.error'), texts.openError));
+  const loadCollaborations = useCallback(async () => {
+    if (!profile?.id) return;
+    const requestId = ++requestRef.current;
+    setLoadingCollab(true);
+    try {
+      const res = await getMyCollabList({ limit: 200 });
+      if (requestId !== requestRef.current) return;
+      setCollaborations(res.items);
+      setAggregate(res.aggregate);
+      setLoadError(false);
+    } catch (e) {
+      if (requestId !== requestRef.current) return;
+      console.warn('[dashboard] collaborazioni non caricate:', (e as Error)?.message);
+      setLoadError(true);
+    } finally {
+      if (requestId === requestRef.current) setLoadingCollab(false);
+    }
+  }, [profile?.id]);
+
+  // A ogni ritorno sulla schermata (es. dopo un'azione nel dettaglio della collaborazione)
+  useFocusEffect(
+    useCallback(() => {
+      loadCollaborations();
+    }, [loadCollaborations])
+  );
+
+  const onRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await Promise.allSettled([loadCollaborations(), refreshProfile()]);
+    } finally {
+      setRefreshing(false);
+    }
   };
 
-  const respond = async (item: CollaborationItem, action: Extract<CollaborationAction, 'accept' | 'reject'>) => {
-    if (actingId) return;
-    setActingId(item.id);
+  /** Host: richieste ricevute in attesa di risposta (l'host è il destinatario) */
+  const pendingFromCreators = isHost ? collaborations.filter((c) => CollaborationService.canRespond(c)) : [];
+  const pendingIds = pendingFromCreators.map((c) => c.id);
+  const showSummary =
+    !!profile?.id && (COLLAB_ROLES.includes(profile?.role ?? '') || collaborations.length > 0);
+
+  const openDetail = (collaborationId: string) => {
+    navigation.navigate(COLLAB_DETAIL_ROUTE, collabDetailParams(collaborationId));
+  };
+
+  const perform = async (item: CollabListItem, action: QuickAction) => {
+    if (acting) return;
+    setActing({ id: item.id, action });
     try {
       await CollaborationService.performAction(item.id, action);
-      await loadHostData();
-      if (action === 'accept') await refreshProfile?.();
+      await loadCollaborations();
+      if (action === 'accept') {
+        try {
+          await refreshProfile();
+        } catch (_) {
+          // i punti si aggiornano al prossimo caricamento del profilo
+        }
+      }
     } catch (e) {
       Alert.alert(t('common.error'), (e as Error)?.message || t('common.error'));
     } finally {
-      setActingId(null);
+      setActing(null);
     }
+  };
+
+  const respond = (item: CollabListItem, action: QuickAction) => {
+    if (acting) return;
+    if (action === 'reject') {
+      Alert.alert(texts.rejectTitle, texts.rejectMessage, [
+        { text: texts.cancel, style: 'cancel' },
+        { text: t('dashboard.reject'), style: 'destructive', onPress: () => void perform(item, 'reject') },
+      ]);
+      return;
+    }
+    void perform(item, 'accept');
   };
 
   const bg = isDark ? theme.colors.dark.background : theme.colors.light.background;
@@ -120,7 +189,13 @@ export default function DashboardScreen({
         <Text style={[styles.headerTitle, { color: textColor }]}>{t('dashboard.title')}</Text>
         <View style={styles.headerRight} />
       </View>
-      <ScrollView style={styles.scroll} contentContainerStyle={styles.content}>
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.content}
+        refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.colors.primary.blue} />
+        }
+      >
         <View style={[styles.pointsCard, { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)' }]}>
           <Text style={[styles.pointsLabel, { color: secondary }]}>{t('dashboard.points')}</Text>
           <Text style={[styles.pointsValue, { color: textColor }]}>
@@ -136,109 +211,85 @@ export default function DashboardScreen({
           {t('dashboard.hint')}
         </Text>
 
-        {profile?.role === 'host' && (
-          <>
-            {loadError && (
+        {isHost && (
+          <View style={styles.invitedSection}>
+            <Text style={[styles.invitedTitle, { color: textColor }]}>{t('dashboard.requestsFromCreatorsTitle')}</Text>
+            {loadingCollab && collaborations.length === 0 ? (
+              <ActivityIndicator size="small" color={theme.colors.primary.blue} style={styles.loader} />
+            ) : loadError && collaborations.length === 0 ? (
               <Text style={[styles.invitedEmpty, { color: secondary }]}>{texts.loadError}</Text>
-            )}
-            <View style={styles.invitedSection}>
-              <Text style={[styles.invitedTitle, { color: textColor }]}>{t('dashboard.requestsFromCreatorsTitle')}</Text>
-              {loadingCollab ? (
-                <ActivityIndicator size="small" color={theme.colors.primary.blue} style={styles.loader} />
-              ) : pendingFromCreators.length === 0 ? (
-                <Text style={[styles.invitedEmpty, { color: secondary }]}>
-                  {t('dashboard.requestsFromCreatorsEmpty')}
-                </Text>
-              ) : (
-                pendingFromCreators.map((req) => {
-                  const isActing = actingId === req.id;
-                  return (
-                    <View key={req.id} style={styles.pendingBlock}>
-                      <TouchableOpacity
-                        style={[styles.invitedRow, styles.pendingRow]}
-                        onPress={() => navigation.navigate('HostCollaborationRequestDetail', { requestId: req.id })}
-                        activeOpacity={0.75}
-                      >
-                        <Avatar uri={req.counterpart?.avatar_url} size={44} />
-                        <View style={styles.invitedInfo}>
-                          <Text style={[styles.invitedName, { color: textColor }]} numberOfLines={1}>
-                            {req.counterpart?.full_name || req.counterpart?.username || t('common.user')}
-                          </Text>
-                          <Text style={[styles.invitedUsername, { color: secondary }]} numberOfLines={1}>
-                            {roleLabel(req.counterpart_role ?? req.counterpart?.role, t)} · {t('dashboard.openRequest')}
-                          </Text>
-                        </View>
-                        <Ionicons name="chevron-forward" size={20} color={secondary} />
-                      </TouchableOpacity>
-                      {/* Rifiuta / Accetta via API del sito. La controproposta (giallo) è sul sito: Fase 2 */}
-                      <View style={styles.pendingQuickRow}>
-                        <TouchableOpacity
-                          style={[styles.quickDot, { backgroundColor: '#FF3B30' }]}
-                          disabled={isActing || actingId != null}
-                          onPress={() => respond(req, 'reject')}
-                          accessibilityLabel={t('dashboard.reject')}
-                        >
-                          <Ionicons name="close" size={22} color="#fff" />
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          style={[styles.quickDot, { backgroundColor: '#34C759' }]}
-                          disabled={isActing || actingId != null}
-                          onPress={() => respond(req, 'accept')}
-                          accessibilityLabel={t('dashboard.accept')}
-                        >
-                          {isActing ? (
-                            <ActivityIndicator size="small" color="#fff" />
-                          ) : (
-                            <Ionicons name="checkmark" size={22} color="#fff" />
-                          )}
-                        </TouchableOpacity>
+            ) : pendingFromCreators.length === 0 ? (
+              <Text style={[styles.invitedEmpty, { color: secondary }]}>
+                {t('dashboard.requestsFromCreatorsEmpty')}
+              </Text>
+            ) : (
+              pendingFromCreators.map((req) => {
+                const isActing = acting?.id === req.id;
+                return (
+                  <View key={req.id} style={styles.pendingBlock}>
+                    <TouchableOpacity
+                      style={[styles.invitedRow, styles.pendingRow]}
+                      onPress={() => openDetail(req.id)}
+                      activeOpacity={0.75}
+                    >
+                      <Avatar uri={req.counterpart?.avatar_url} size={44} />
+                      <View style={styles.invitedInfo}>
+                        <Text style={[styles.invitedName, { color: textColor }]} numberOfLines={1}>
+                          {req.counterpart?.full_name || req.counterpart?.username || t('common.user')}
+                        </Text>
+                        <Text style={[styles.invitedUsername, { color: secondary }]} numberOfLines={1}>
+                          {roleLabel(req.counterpart_role ?? req.counterpart?.role, t)} · {t('dashboard.openRequest')}
+                        </Text>
                       </View>
+                      <Ionicons name="chevron-forward" size={20} color={secondary} />
+                    </TouchableOpacity>
+                    {/* Rifiuta / Accetta rapidi via API del sito; controproposta e termini nel dettaglio */}
+                    <View style={styles.pendingQuickRow}>
+                      <TouchableOpacity
+                        style={[styles.quickDot, { backgroundColor: '#FF3B30' }]}
+                        disabled={acting != null}
+                        onPress={() => respond(req, 'reject')}
+                        accessibilityLabel={t('dashboard.reject')}
+                      >
+                        {isActing && acting?.action === 'reject' ? (
+                          <ActivityIndicator size="small" color="#fff" />
+                        ) : (
+                          <Ionicons name="close" size={22} color="#fff" />
+                        )}
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.quickDot, { backgroundColor: '#34C759' }]}
+                        disabled={acting != null}
+                        onPress={() => respond(req, 'accept')}
+                        accessibilityLabel={t('dashboard.accept')}
+                      >
+                        {isActing && acting?.action === 'accept' ? (
+                          <ActivityIndicator size="small" color="#fff" />
+                        ) : (
+                          <Ionicons name="checkmark" size={22} color="#fff" />
+                        )}
+                      </TouchableOpacity>
                     </View>
-                  );
-                })
-              )}
-            </View>
-            <View style={styles.invitedSection}>
-              <Text style={[styles.invitedTitle, { color: textColor }]}>{t('dashboard.creatorsApprovedTitle')}</Text>
-              {loadingCollab ? (
-                <ActivityIndicator size="small" color={theme.colors.primary.blue} style={styles.loader} />
-              ) : otherCollaborations.length === 0 ? (
-                <Text style={[styles.invitedEmpty, { color: secondary }]}>
-                  {t('dashboard.collabRequestsEmpty')}
-                </Text>
-              ) : (
-                otherCollaborations.map((req) => (
-                  <TouchableOpacity
-                    key={req.id}
-                    style={styles.invitedRow}
-                    onPress={() => navigation.navigate('HostCollaborationRequestDetail', { requestId: req.id })}
-                    activeOpacity={0.7}
-                  >
-                    <Avatar uri={req.counterpart?.avatar_url} size={44} />
-                    <View style={styles.invitedInfo}>
-                      <Text style={[styles.invitedName, { color: textColor }]} numberOfLines={1}>
-                        {req.counterpart?.full_name || req.counterpart?.username || t('common.user')}
-                      </Text>
-                      <Text style={[styles.invitedUsername, { color: secondary }]} numberOfLines={1}>
-                        {roleLabel(req.counterpart_role ?? req.counterpart?.role, t)} · {collaborationStatusLabel(req.status, locale)}
-                      </Text>
-                    </View>
-                    <Ionicons name="chevron-forward" size={20} color={secondary} />
-                  </TouchableOpacity>
-                ))
-              )}
-            </View>
+                  </View>
+                );
+              })
+            )}
+          </View>
+        )}
 
-            <Text style={[styles.websiteHint, { color: secondary }]}>{texts.counterOnWebsite}</Text>
-            <TouchableOpacity
-              style={[styles.structureBtn, { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.05)' }]}
-              onPress={() => openWebsite()}
-              activeOpacity={0.75}
-            >
-              <Ionicons name="open-outline" size={20} color={theme.colors.primary.blue} />
-              <Text style={[styles.structureBtnText, { color: theme.colors.primary.blue }]}>{texts.manageOnWebsite}</Text>
-            </TouchableOpacity>
-          </>
+        {showSummary && (
+          <CollabSummaryCard
+            items={collaborations}
+            aggregate={aggregate}
+            loading={loadingCollab}
+            error={loadError}
+            excludeIds={pendingIds}
+            onOpen={openDetail}
+            onOpenAll={() => navigation.navigate('CollabList')}
+            onRetry={() => {
+              loadCollaborations();
+            }}
+          />
         )}
       </ScrollView>
     </SafeAreaView>
@@ -299,14 +350,4 @@ const styles = StyleSheet.create({
   invitedInfo: { flex: 1 },
   invitedName: { ...theme.typography.body, fontWeight: '600' },
   invitedUsername: { ...theme.typography.caption1 },
-  structureBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: theme.spacing.md,
-    borderRadius: 12,
-    marginTop: theme.spacing.sm,
-    gap: theme.spacing.sm,
-  },
-  structureBtnText: { ...theme.typography.body, fontWeight: '600', flex: 1 },
-  websiteHint: { ...theme.typography.caption1, marginTop: theme.spacing.xl },
 });
