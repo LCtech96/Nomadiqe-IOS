@@ -39,6 +39,8 @@ export type WaitlistRole = (typeof WAITLIST_ROLES)[number];
 /**
  * Ruoli "fast-track": la richiesta nasce già approvata, quindi dopo l'invio si
  * registra subito l'account (come app/page.tsx → /auth/signup sul sito).
+ * Il traveler si aggiunge quando onboarding.traveler_fast_track è attivo
+ * (AuthService.getFastTrackWaitlistRoles(config.travelerFastTrack), SPEC §10 n. 1).
  */
 export const FAST_TRACK_WAITLIST_ROLES: readonly WaitlistRole[] = ['creator', 'jolly', 'host'];
 
@@ -54,7 +56,7 @@ export interface WaitlistCheckResult {
   hasProfile: boolean;
 }
 
-/** GET /api/waitlist/role: status null = nessuna richiesta per questa email */
+/** @deprecated Esito del vecchio GET /api/waitlist/role (vedi AuthService.getWaitlistStatus). */
 export interface WaitlistStatusResult {
   role: string | null;
   /** 'pending' | 'approved' | 'standby' | null */
@@ -74,6 +76,12 @@ export interface WaitlistSubmitData {
 export interface WaitlistSubmitResult {
   /** true se per questa email esisteva già una richiesta (non viene sovrascritta) */
   duplicate: boolean;
+  /**
+   * true se la richiesta è (ora) approvata e si può registrare subito l'account
+   * (ruoli fast-track, traveler con onboarding.traveler_fast_track). Assente con un server
+   * che non lo restituisce ancora: vale allora la regola dei ruoli fast-track.
+   */
+  fastTrack?: boolean;
 }
 
 /** Esito di POST /api/auth/register-approved */
@@ -172,7 +180,7 @@ const SIGNUP_FOLLOWUP_TIMEOUT_MS = 10000;
  * dell'app, così l'onboarding parte con il ruolo già impostato). Non lancia mai:
  * se un passo fallisce l'utente sceglie il ruolo nell'onboarding (RoleSelection).
  */
-async function completeApprovedSignup(accessToken: string, email: string): Promise<void> {
+async function completeApprovedSignup(accessToken: string): Promise<void> {
   // auth: false + header esplicito: la sessione non è ancora sul client dell'app
   const opts: { auth: boolean; headers: Record<string, string>; timeoutMs: number } = {
     auth: false,
@@ -186,13 +194,15 @@ async function completeApprovedSignup(accessToken: string, email: string): Promi
 
   const applyWaitlistRole = (async () => {
     try {
-      const wl = await apiGet<{ role?: unknown; status?: unknown }>(
-        '/api/waitlist/role',
-        { email },
-        { auth: false, timeoutMs: SIGNUP_FOLLOWUP_TIMEOUT_MS }
+      // SPEC §10 n. 49: endpoint autenticato (risponde solo per l'email della sessione),
+      // non più il pubblico GET /api/waitlist/role
+      const wl = await apiGet<{ approvedRole?: unknown; status?: unknown }>(
+        '/api/onboarding/allowed-roles',
+        undefined,
+        opts
       );
       const status = typeof wl?.status === 'string' ? wl.status.trim().toLowerCase() : '';
-      const role = typeof wl?.role === 'string' ? wl.role.trim().toLowerCase() : '';
+      const role = typeof wl?.approvedRole === 'string' ? wl.approvedRole.trim().toLowerCase() : '';
       if (status !== 'approved' || !isWaitlistRole(role)) return;
 
       let currentRole: string | null = null;
@@ -329,7 +339,7 @@ export class PasswordResetSession {
       if (session) {
         if (this.mode === 'signup') {
           // Best effort, non lancia: ruolo e verifica pronti prima che RootNavigator carichi il profilo
-          await completeApprovedSignup(session.access_token, this.email);
+          await completeApprovedSignup(session.access_token);
         }
         const { error: setErr } = await supabase.auth.setSession({
           access_token: session.access_token,
@@ -370,23 +380,26 @@ export class AuthService {
   }
 
   /**
-   * Stato della richiesta waitlist: GET /api/waitlist/role?email=.
-   * Non lancia mai: in caso di errore restituisce { role: null, status: null }.
+   * @deprecated SPEC §10 n. 49: l'app non chiama più la route pubblica GET /api/waitlist/role
+   * (rivelava ruolo, stato e nome di qualunque email). Prima dell'accesso lo stato si ricava da
+   * /api/waitlist/check (approvata o no) e dall'esito di /api/waitlist/submit (duplicate);
+   * dopo l'accesso da GET /api/onboarding/allowed-roles (OnboardingService.getAllowedRoles).
+   * Resta per compatibilità e restituisce sempre { role: null, status: null }.
    */
-  static async getWaitlistStatus(email: string): Promise<WaitlistStatusResult> {
-    try {
-      const data = await apiGet<{ role?: unknown; status?: unknown }>(
-        '/api/waitlist/role',
-        { email: AuthService.normalizeEmail(email) },
-        { auth: false }
-      );
-      return {
-        role: typeof data?.role === 'string' && data.role.trim() ? data.role.trim().toLowerCase() : null,
-        status: typeof data?.status === 'string' && data.status.trim() ? data.status.trim().toLowerCase() : null,
-      };
-    } catch {
-      return { role: null, status: null };
-    }
+  static async getWaitlistStatus(_email: string): Promise<WaitlistStatusResult> {
+    return { role: null, status: null };
+  }
+
+  /**
+   * Ruoli fast-track correnti (SPEC §10 n. 1): creator/jolly/host sempre; traveler solo se
+   * l'impostazione onboarding.traveler_fast_track è attiva (/api/app-config → travelerFastTrack).
+   */
+  static getFastTrackWaitlistRoles(travelerFastTrack: boolean): readonly WaitlistRole[] {
+    return travelerFastTrack ? [...FAST_TRACK_WAITLIST_ROLES, 'traveler'] : FAST_TRACK_WAITLIST_ROLES;
+  }
+
+  static isFastTrackWaitlistRole(role: string | null | undefined, travelerFastTrack: boolean): boolean {
+    return isWaitlistRole(role) && AuthService.getFastTrackWaitlistRoles(travelerFastTrack).includes(role);
   }
 
   /**
@@ -413,13 +426,14 @@ export class AuthService {
 
   /**
    * Richiesta di accesso: POST /api/waitlist/submit { email, phone_number, role, locale?, referral_code? }.
-   * Per creator/jolly/host la richiesta nasce già approvata (FAST_TRACK_WAITLIST_ROLES).
+   * Per creator/jolly/host (e traveler con onboarding.traveler_fast_track) la richiesta nasce
+   * già approvata: la risposta ha `fastTrack: true` e si registra subito l'account.
    * Lancia ApiError (status 400 con messaggio del sito) se i dati non sono validi.
    */
   static async submitWaitlistRequest(data: WaitlistSubmitData): Promise<WaitlistSubmitResult> {
     const referral = (data.referralCode ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
     const locale = websiteLocale(data.locale);
-    const res = await apiPost<{ success?: boolean; duplicate?: boolean }>(
+    const res = await apiPost<{ success?: boolean; duplicate?: boolean; fastTrack?: boolean }>(
       '/api/waitlist/submit',
       {
         email: AuthService.normalizeEmail(data.email),
@@ -430,7 +444,10 @@ export class AuthService {
       },
       { auth: false }
     );
-    return { duplicate: !!res?.duplicate };
+    return {
+      duplicate: !!res?.duplicate,
+      ...(typeof res?.fastTrack === 'boolean' ? { fastTrack: res.fastTrack } : {}),
+    };
   }
 
   /**
@@ -540,11 +557,8 @@ export class AuthService {
    */
   static async sendSignUpEmail(email: string, options: { role?: string | null; locale?: string | null } = {}): Promise<void> {
     const normalizedEmail = AuthService.normalizeEmail(email);
-    let role = typeof options.role === 'string' && options.role.trim() ? options.role.trim().toLowerCase() : null;
-    if (!role) {
-      // Il ruolo della waitlist personalizza l'email (es. versione per gli host)
-      role = (await AuthService.getWaitlistStatus(normalizedEmail)).role;
-    }
+    // Senza ruolo il sito usa l'email generica (non si legge più /api/waitlist/role, SPEC §10 n. 49)
+    const role = typeof options.role === 'string' && options.role.trim() ? options.role.trim().toLowerCase() : null;
     const locale = websiteLocale(options.locale);
     const body = {
       email: normalizedEmail,

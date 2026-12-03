@@ -10,9 +10,14 @@
  * Messaggi e Notifiche passano dalle API del sito (/api/messages, /api/notifications/inbox):
  * le tabelle messages/notifications non sono accessibili dall'app.
  * "La mia struttura" legge le strutture con owner_id (host_id non esiste in produzione).
+ *
+ * P11 (SPEC §10 n. 9, 14, 34, 44, 45): banner dello stato dell'account (AccountStatusBanner),
+ * pull-to-refresh che rilegge il profilo, Dashboard jolly per ogni jolly, "Le mie collaborazioni"
+ * per host/creator/jolly senza permesso dashboard, logout con safeSignOut, richiesta una tantum
+ * del nome al viaggiatore che ha ancora quello di default (TravelerProfilePrompt).
  */
 
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -23,6 +28,7 @@ import {
   ActivityIndicator,
   Image,
   Dimensions,
+  RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -42,6 +48,10 @@ import type { Post } from '../../types/post';
 import { useFocusEffect } from '@react-navigation/native';
 import type { ProfileScreenProps } from '../../types/navigation';
 import { isAdminEmail } from '../../constants/admin';
+import { AccountStatusBanner } from '../../components/profile/AccountStatusBanner';
+import { useRevenueT } from '../../i18n/revenue';
+import { safeSignOut } from '../../utils/safeSignOut';
+import { shouldOpenTravelerProfilePrompt, hasSeenTravelerProfilePrompt } from './TravelerProfilePromptScreen';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const GRID_GAP = 12;
@@ -94,24 +104,57 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
   const { user, profile, signOut, refreshProfile, permissions } = useAuth();
   const { isDark, setTheme } = useTheme();
   const { t } = useI18n();
+  const rt = useRevenueT();
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [languagePickerVisible, setLanguagePickerVisible] = useState(false);
   const [hostStructures, setHostStructures] = useState<Property[]>([]);
   const [myPosts, setMyPosts] = useState<Post[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+  const travelerPromptCheckedRef = useRef(false);
+
+  const loadLists = useCallback(async () => {
+    if (!user?.id) return;
+    const tasks: Promise<void>[] = [
+      PostsService.getPostsByAuthor(user.id, 0, 20)
+        .then(({ posts }) => setMyPosts(posts))
+        .catch(() => setMyPosts([])),
+    ];
+    if (profile?.role === 'host') {
+      tasks.push(
+        PropertiesService.getPropertiesByHost(user.id)
+          .then(setHostStructures)
+          .catch(() => setHostStructures([]))
+      );
+    }
+    await Promise.all(tasks);
+  }, [user?.id, profile?.role]);
 
   useFocusEffect(
     useCallback(() => {
-      if (!user?.id) return;
-      if (profile?.role === 'host') {
-        PropertiesService.getPropertiesByHost(user.id)
-          .then(setHostStructures)
-          .catch(() => setHostStructures([]));
-      }
-      PostsService.getPostsByAuthor(user.id, 0, 20)
-        .then(({ posts }) => setMyPosts(posts))
-        .catch(() => setMyPosts([]));
-    }, [user?.id, profile?.role])
+      void loadLists();
+    }, [loadLists])
   );
+
+  // SPEC §10 n. 34/45: tirando giù si rilegge il profilo (stato di approvazione, permessi) e le liste
+  const onRefresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([refreshProfile(), loadLists()]);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refreshProfile, loadLists]);
+
+  // SPEC §10 n. 9: viaggiatore con il nome di default (o vuoto) → richiesta una tantum, saltabile
+  // (il flag "già mostrata" lo scrive la schermata stessa all'apertura)
+  useEffect(() => {
+    if (travelerPromptCheckedRef.current || !user?.id || !profile) return;
+    if (!shouldOpenTravelerProfilePrompt(profile, user.email)) return;
+    travelerPromptCheckedRef.current = true;
+    void hasSeenTravelerProfilePrompt(user.id).then((seen) => {
+      if (!seen && navigation.isFocused()) navigation.navigate('TravelerProfilePrompt');
+    });
+  }, [user?.id, user?.email, profile, navigation]);
 
   const backgroundColor = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
@@ -149,8 +192,8 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
 
   const isHost = profile.role === 'host';
   const showDashboard = !!profile.role && permissions.dashboard;
-  // Fase 2: dashboard jolly in sola lettura (jolly approvati: permissions.dashboard è false se in attesa)
-  const showJollyDashboard = profile.role === 'jolly' && permissions.dashboard;
+  // SPEC §10 n. 34: Dashboard jolly per ogni jolly, anche in attesa di approvazione (servizi e stato)
+  const showJollyDashboard = profile.role === 'jolly';
   // Admin del sito: pannello admin nativo (screens/admin, rotta AdminHome)
   const isAdmin = isAdminEmail(user?.email);
   const role = String(profile.role ?? '').trim().toLowerCase();
@@ -165,7 +208,11 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor }]} edges={['top']}>
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.scrollContent}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
+      >
 
         {/* ── Top bar ── */}
         <View style={styles.topBar}>
@@ -184,6 +231,15 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
         </View>
 
         <LanguagePickerModal visible={languagePickerVisible} onClose={() => setLanguagePickerVisible(false)} />
+
+        {/* SPEC §10 n. 45: stato dell'account (host/jolly in revisione, jolly rifiutato), come il sito */}
+        <AccountStatusBanner
+          profile={profile}
+          onRefresh={() => {
+            void onRefresh();
+          }}
+          style={styles.statusBanner}
+        />
 
         {/* ── Profile header: avatar left + info right ── */}
         <View style={[styles.profileCard, { backgroundColor: cardBg }]}>
@@ -355,7 +411,7 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
             ) : showJollyDashboard ? (
               <GridCard
                 icon="briefcase-outline"
-                label="Dashboard jolly"
+                label={rt('onboarding.profileJollyDashboard')}
                 onPress={() => navigation.navigate('JollyDashboard')}
               />
             ) : (
@@ -369,7 +425,7 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
               {showCollaborations && (
                 <GridCard
                   icon="people-outline"
-                  label="Le mie collaborazioni"
+                  label={rt('onboarding.profileCollaborations')}
                   onPress={() => navigation.navigate('CollabList')}
                 />
               )}
@@ -446,7 +502,14 @@ export default function ProfileScreen({ navigation }: ProfileScreenProps<'Profil
         </View>
 
         {/* ── Sign Out ── */}
-        <TouchableOpacity style={[styles.signOutBtn, { borderColor: theme.colors.error }]} onPress={signOut} activeOpacity={0.7}>
+        {/* safeSignOut: se il logout sul server fallisce si esce comunque in locale (SPEC §10 n. 44) */}
+        <TouchableOpacity
+          style={[styles.signOutBtn, { borderColor: theme.colors.error }]}
+          onPress={() => {
+            void safeSignOut(signOut);
+          }}
+          activeOpacity={0.7}
+        >
           <Ionicons name="log-out-outline" size={20} color={theme.colors.error} />
           <Text style={[styles.signOutText, { color: theme.colors.error }]}>{t('auth.signOut')}</Text>
         </TouchableOpacity>
@@ -477,6 +540,7 @@ const styles = StyleSheet.create({
   },
   topBarIcons: { flexDirection: 'row', alignItems: 'center', gap: theme.spacing.sm },
   topBarBtn: { padding: 4, position: 'relative' },
+  statusBanner: { marginHorizontal: GRID_PADDING, marginBottom: theme.spacing.md },
 
   // Profile card
   profileCard: {

@@ -47,6 +47,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { Button, Input } from '../../components/ui';
 import { theme } from '../../theme';
 import { config } from '../../constants/config';
+import { withEmbedParam } from '../../services/legal.service';
 import {
   ACCOUNT_DELETE_CONFIRM_WORD,
   AccountService,
@@ -234,15 +235,18 @@ export default function SettingsScreen({ navigation }: ProfileScreenProps<'Setti
 
   /**
    * Pagine del sito (FAQ, note legali) nel browser in-app: l'utente resta nell'app.
-   * mailto: e gli altri schemi passano da Linking (app Mail).
+   * Le pagine del sito si aprono in modalità app (?embed=app, SPEC §0.6/§0.7: niente
+   * barra del sito, prezzi o link di accesso). mailto: e gli altri schemi passano da
+   * Linking (app Mail).
    */
   const openSupportLink = (url: string) => {
     if (/^https?:\/\//i.test(url)) {
-      WebBrowser.openBrowserAsync(url, {
+      const target = url.startsWith(config.website.baseUrl) ? withEmbedParam(url) : url;
+      WebBrowser.openBrowserAsync(target, {
         presentationStyle: WebBrowser.WebBrowserPresentationStyle.PAGE_SHEET,
         dismissButtonStyle: 'close',
       }).catch(() => {
-        Linking.openURL(url).catch(showOpenError);
+        Linking.openURL(target).catch(showOpenError);
       });
       return;
     }

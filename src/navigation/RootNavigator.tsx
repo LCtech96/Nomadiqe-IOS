@@ -25,6 +25,9 @@
  *
  * Notifiche push (services/push.service.ts → usePushNotifications): con Main montata si registra
  * il token Expo e il tocco su una notifica apre la schermata collegata tramite navigationRef.
+ *
+ * I link `pay/…` e `payouts/…` (ritorno dai pagamenti) vengono ignorati: li legge la sessione di
+ * autenticazione aperta da checkoutSheet (isCheckoutReturnUrl). Logout: utils/safeSignOut.
  */
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
@@ -46,8 +49,8 @@ import { useI18n } from '../contexts/I18nContext';
 import { config } from '../constants/config';
 import { getInitialMainTab, getLinkOnlyPath, needsOnboarding } from '../constants/permissions';
 import { theme } from '../theme';
-import { supabase } from '../services/supabase';
 import { usePushNotifications } from '../services/push.service';
+import { safeSignOut } from '../utils/safeSignOut';
 import {
   parseLinkOnlyPath,
   resolveShareLink,
@@ -78,8 +81,29 @@ const navigationRef = createNavigationContainerRef<RootStackParamList>();
 
 const scheme = config.app.shareScheme || 'nomadiqe';
 
+/**
+ * Ritorni dei pagamenti (SPEC §10, P11): `nomadiqe://pay/...` e `nomadiqe://payouts/...`
+ * (anche nella forma Expo Go `exp://host/--/pay/...`) appartengono alla sessione di
+ * autenticazione aperta da checkoutSheet (WebBrowser.openAuthSessionAsync), che li legge da sé.
+ * RootNavigator non deve mai trattarli come deep link (né aprire il flusso ospite).
+ */
+function isCheckoutReturnUrl(url: string | null): boolean {
+  if (!url) return false;
+  const lower = url.trim().toLowerCase();
+  let path: string;
+  if (lower.startsWith(`${scheme.toLowerCase()}://`)) {
+    path = lower.slice(scheme.length + 3);
+  } else {
+    const expoIndex = lower.indexOf('/--/');
+    if (expoIndex < 0) return false;
+    path = lower.slice(expoIndex + 4);
+  }
+  path = path.replace(/^\/+/, '');
+  return /^(pay|payouts)(\/|\?|#|$)/.test(path);
+}
+
 function parsePropertyIdFromUrl(url: string | null): string | null {
-  if (!url) return null;
+  if (!url || isCheckoutReturnUrl(url)) return null;
   const prefix = `${scheme}://property/`;
   if (url.startsWith(prefix)) {
     const id = url.slice(prefix.length).split('?')[0].split('#')[0].trim();
@@ -130,19 +154,6 @@ type StatusTexts = (typeof STATUS_TEXTS)['it'] | (typeof STATUS_TEXTS)['en'];
 function useStatusTexts(): StatusTexts {
   const { locale } = useI18n();
   return String(locale).toLowerCase().startsWith('it') ? STATUS_TEXTS.it : STATUS_TEXTS.en;
-}
-
-/** Logout robusto: se la chiamata al server fallisce (rete), cancella comunque la sessione locale */
-async function safeSignOut(signOut: () => Promise<void>): Promise<void> {
-  try {
-    await signOut();
-  } catch (_) {
-    try {
-      await supabase.auth.signOut({ scope: 'local' });
-    } catch (__) {
-      // ignore
-    }
-  }
 }
 
 function StatusScreen({
@@ -405,10 +416,14 @@ export function RootNavigator() {
   const [initialGuestPropertyId, setInitialGuestPropertyId] = useState<string | null>(null);
 
   useEffect(() => {
-    Linking.getInitialURL().then((url) => {
-      const id = parsePropertyIdFromUrl(url ?? null);
-      if (id) setInitialGuestPropertyId(id);
-    });
+    Linking.getInitialURL()
+      .then((url) => {
+        // pay/… e payouts/…: ritorno del pagamento, gestito dalla sessione di checkoutSheet
+        if (isCheckoutReturnUrl(url ?? null)) return;
+        const id = parsePropertyIdFromUrl(url ?? null);
+        if (id) setInitialGuestPropertyId(id);
+      })
+      .catch(() => {});
   }, []);
 
   // Accettazione dei Termini (App Store 1.2): letta da AsyncStorage per l'utente loggato

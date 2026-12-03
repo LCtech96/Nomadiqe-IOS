@@ -14,6 +14,10 @@
  *
  * Montata sia nell'AuthStack sia nel GuestStack: i link verso SignIn e ForgotPassword
  * compaiono solo se la rotta esiste nello stack corrente.
+ *
+ * SPEC §10 n. 18: con il codice già verificato il link "invia di nuovo" sparisce; se la sessione
+ * del codice scade prima del salvataggio della password compare "Chiedi un nuovo codice"
+ * (AuthService.sendPasswordResetCode); accanto a "Password dimenticata" c'è un suggerimento.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -32,6 +36,7 @@ import { Ionicons } from '@expo/vector-icons';
 
 import { Button, Input } from '../../components/ui';
 import { AuthService, isAuthFlowError, type PasswordResetSession } from '../../services/auth.service';
+import { useRevenueT } from '../../i18n/revenue';
 import { theme } from '../../theme';
 import type { AuthScreenProps } from '../../types/navigation';
 import { useAuthTexts, type AuthTextKey } from './authTexts';
@@ -48,6 +53,7 @@ const RESEND_COOLDOWN_SECONDS = 60;
 
 export default function VerifyEmailScreen({ navigation, route }: AuthScreenProps<'VerifyEmail'>) {
   const { t, tx, locale } = useAuthTexts();
+  const rt = useRevenueT();
   const colors = useAuthColors();
   const email = AuthService.normalizeEmail(route.params?.email ?? '');
 
@@ -60,6 +66,9 @@ export default function VerifyEmailScreen({ navigation, route }: AuthScreenProps
   const [loading, setLoading] = useState(false);
   const [resending, setResending] = useState(false);
   const [codeVerified, setCodeVerified] = useState(false);
+  /** Il codice era stato verificato ma la sessione è scaduta prima del salvataggio della password. */
+  const [sessionLost, setSessionLost] = useState(false);
+  const [requestingNewCode, setRequestingNewCode] = useState(false);
   const [cooldown, startCooldown] = useCooldown();
 
   /** Codice già verificato (se updateUser fallisce si riprova senza un nuovo codice). */
@@ -124,6 +133,29 @@ export default function VerifyEmailScreen({ navigation, route }: AuthScreenProps
     }
   };
 
+  /**
+   * SPEC §10 n. 18: sessione del codice persa dopo la verifica (l'account è già confermato, quindi
+   * /api/auth/signup-code potrebbe non inviare nulla). Si chiede un codice di accesso
+   * (AuthService.sendPasswordResetCode, signInWithOtp): la verifica in modalità 'signup' accetta
+   * anche questo tipo di codice, che si inserisce qui insieme alla password.
+   */
+  const onRequestNewCode = async () => {
+    try {
+      setRequestingNewCode(true);
+      discardVerifiedCode();
+      setCode('');
+      setCodeError(undefined);
+      await AuthService.sendPasswordResetCode(email);
+      setSessionLost(false);
+      startCooldown(RESEND_COOLDOWN_SECONDS);
+      Alert.alert(rt('onboarding.verifyRequestNewCode'), rt('onboarding.verifyNewCodeSent', { email }));
+    } catch (error) {
+      Alert.alert(t('common.error'), flowErrorText(error, 'auth.reset.sendError'));
+    } finally {
+      setRequestingNewCode(false);
+    }
+  };
+
   const onChangeEmail = () => {
     discardVerifiedCode();
     if (navigation.canGoBack()) navigation.goBack();
@@ -150,6 +182,8 @@ export default function VerifyEmailScreen({ navigation, route }: AuthScreenProps
     setConfirmError(confirmOk ? undefined : t('auth.passwordsDontMatch'));
     if (!codeOk || !passwordOk || !confirmOk) return;
 
+    // true dopo la verifica del codice: un invalid_code successivo = sessione del codice scaduta
+    let verified = false;
     try {
       setLoading(true);
       let session = signupSession.current;
@@ -158,6 +192,8 @@ export default function VerifyEmailScreen({ navigation, route }: AuthScreenProps
         signupSession.current = session;
         setCodeVerified(true);
       }
+      verified = true;
+      setSessionLost(false);
       const { signedIn } = await session.setNewPassword(password);
       signupSession.current = null;
       if (signedIn) {
@@ -178,6 +214,12 @@ export default function VerifyEmailScreen({ navigation, route }: AuthScreenProps
       if (isAuthFlowError(error) && error.code === 'invalid_code') {
         // Codice errato/scaduto (o sessione del codice scaduta): va reinserito
         discardVerifiedCode();
+        if (verified) {
+          // Codice già usato per confermare l'account: serve un codice nuovo (vedi onRequestNewCode)
+          setSessionLost(true);
+          Alert.alert(rt('onboarding.verifySessionLostTitle'), rt('onboarding.verifySessionLostBody'));
+          return;
+        }
         setCodeError(tx('auth.reset.invalidCode'));
       }
       Alert.alert(t('common.error'), flowErrorText(error, 'auth.create.error'));
@@ -228,6 +270,30 @@ export default function VerifyEmailScreen({ navigation, route }: AuthScreenProps
             </Text>
             <Text style={[styles.subtitle, { color: colors.secondary }]}>{tx('auth.create.subtitle', { email })}</Text>
           </View>
+
+          {sessionLost && !codeVerified ? (
+            <View style={[styles.sessionLostBox, { backgroundColor: colors.card }]}>
+              <View style={styles.sessionLostHeader}>
+                <Ionicons name="time-outline" size={20} color={theme.colors.warning} />
+                <Text style={[styles.sessionLostTitle, { color: colors.text }]}>
+                  {rt('onboarding.verifySessionLostTitle')}
+                </Text>
+              </View>
+              <Text style={[styles.sessionLostBody, { color: colors.secondary }]}>
+                {rt('onboarding.verifySessionLostBody')}
+              </Text>
+              <Button
+                onPress={onRequestNewCode}
+                loading={requestingNewCode}
+                disabled={requestingNewCode || loading || cooldown > 0}
+                variant="outline"
+                size="md"
+                style={styles.sessionLostButton}
+              >
+                {cooldown > 0 ? tx('auth.resendIn', { seconds: cooldown }) : rt('onboarding.verifyRequestNewCode')}
+              </Button>
+            </View>
+          ) : null}
 
           {codeVerified ? (
             <View style={[styles.verifiedRow, { backgroundColor: colors.card }]}>
@@ -289,17 +355,21 @@ export default function VerifyEmailScreen({ navigation, route }: AuthScreenProps
             {tx('auth.create.submit')}
           </Button>
 
-          <View style={styles.linksRow}>
-            <TouchableOpacity onPress={onResendCode} disabled={resending || loading || cooldown > 0} hitSlop={6}>
-              <Text
-                style={[
-                  styles.link,
-                  { color: cooldown > 0 || resending ? colors.tertiary : theme.colors.primary.blue },
-                ]}
-              >
-                {cooldown > 0 ? tx('auth.resendIn', { seconds: cooldown }) : tx('auth.reset.resendCode')}
-              </Text>
-            </TouchableOpacity>
+          <View style={[styles.linksRow, codeVerified || sessionLost ? styles.linksRowEnd : null]}>
+            {/* SPEC §10 n. 18: con il codice già verificato "invia di nuovo" non serve (e lo annullerebbe);
+                a sessione persa si usa "Chiedi un nuovo codice" qui sopra */}
+            {codeVerified || sessionLost ? null : (
+              <TouchableOpacity onPress={onResendCode} disabled={resending || loading || cooldown > 0} hitSlop={6}>
+                <Text
+                  style={[
+                    styles.link,
+                    { color: cooldown > 0 || resending ? colors.tertiary : theme.colors.primary.blue },
+                  ]}
+                >
+                  {cooldown > 0 ? tx('auth.resendIn', { seconds: cooldown }) : tx('auth.reset.resendCode')}
+                </Text>
+              </TouchableOpacity>
+            )}
             <TouchableOpacity onPress={onChangeEmail} disabled={loading} hitSlop={6}>
               <Text style={[styles.link, { color: theme.colors.primary.blue }]}>{tx('auth.reset.changeEmail')}</Text>
             </TouchableOpacity>
@@ -318,9 +388,12 @@ export default function VerifyEmailScreen({ navigation, route }: AuthScreenProps
             </View>
           ) : null}
           {canForgot ? (
-            <TouchableOpacity onPress={goToForgot} disabled={loading} style={styles.centerLink} hitSlop={6}>
-              <Text style={[styles.link, { color: theme.colors.primary.blue }]}>{t('auth.forgotPassword')}</Text>
-            </TouchableOpacity>
+            <>
+              <Text style={[styles.forgotHint, { color: colors.secondary }]}>{rt('onboarding.verifyForgotHint')}</Text>
+              <TouchableOpacity onPress={goToForgot} disabled={loading} style={styles.forgotLink} hitSlop={6}>
+                <Text style={[styles.link, { color: theme.colors.primary.blue }]}>{t('auth.forgotPassword')}</Text>
+              </TouchableOpacity>
+            </>
           ) : null}
         </ScrollView>
       </KeyboardAvoidingView>
@@ -386,6 +459,39 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     marginTop: theme.spacing.xl,
+  },
+  linksRowEnd: {
+    justifyContent: 'flex-end',
+  },
+  sessionLostBox: {
+    borderRadius: theme.borderRadius.lg,
+    padding: theme.spacing.md,
+    marginBottom: theme.spacing.lg,
+  },
+  sessionLostHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  sessionLostTitle: {
+    ...theme.typography.headline,
+    marginLeft: theme.spacing.sm,
+    flex: 1,
+  },
+  sessionLostBody: {
+    ...theme.typography.subheadline,
+    marginTop: theme.spacing.xs,
+  },
+  sessionLostButton: {
+    marginTop: theme.spacing.md,
+  },
+  forgotHint: {
+    ...theme.typography.footnote,
+    textAlign: 'center',
+    marginTop: theme.spacing.xl,
+  },
+  forgotLink: {
+    alignSelf: 'center',
+    marginTop: theme.spacing.xs,
   },
   link: {
     ...theme.typography.subheadline,

@@ -11,8 +11,12 @@
  * L'accettazione è salvata per id utente + versione (TERMS_ACCEPTANCE_VERSION in
  * services/account.service.ts → useTermsAcceptance). Se il salvataggio fallisce l'utente
  * entra comunque: errore solo nei log.
+ * In più viene registrata sul sito (services/legal.service.ts → POST /api/legal/accept, versione
+ * decisa dal server) per terms, privacy e community_rules: in background, senza attese né
+ * blocchi; un errore finisce solo nei log.
  *
- * Link: stesse pagine del sito delle Impostazioni (LEGAL_URLS), aperte nel browser in-app.
+ * Link: stesse pagine del sito delle Impostazioni (LEGAL_URLS), aperte nel browser in-app in
+ * modalità app (?embed=app: niente barra del sito, prezzi o link di accesso, SPEC §0.6).
  */
 
 import React, { useState } from 'react';
@@ -34,6 +38,7 @@ import { Button } from '../../components/ui';
 import { useAuth } from '../../contexts/AuthContext';
 import { supabase } from '../../services/supabase';
 import { LEGAL_URLS } from '../../services/account.service';
+import { acceptDocuments, withEmbedParam, type LegalDocumentType } from '../../services/legal.service';
 import { theme } from '../../theme';
 import { useAuthTexts, type AuthTextKey } from './authTexts';
 import { useAuthColors } from './AuthShared';
@@ -87,6 +92,16 @@ const DOCUMENT_ROWS: { label: AuthTextKey; url: string; icon: keyof typeof Ionic
   { label: 'auth.terms.communityRules', url: LEGAL_URLS.communityRules, icon: 'people-outline' },
 ];
 
+/** Documenti accettati con questa schermata, registrati anche sul sito (legal_acceptances). */
+const ACCEPTED_DOCUMENTS: readonly LegalDocumentType[] = ['terms', 'privacy', 'community_rules'];
+
+/** Registrazione sul sito in background: non blocca mai l'ingresso nell'app. */
+function recordAcceptanceOnServer(): void {
+  acceptDocuments(ACCEPTED_DOCUMENTS).catch((err: unknown) => {
+    console.warn('[terms] registrazione accettazione sul sito non riuscita:', (err as Error)?.message ?? err);
+  });
+}
+
 export interface TermsAcceptanceScreenProps {
   /** Salva l'accettazione e sblocca l'app (non deve lanciare: useTermsAcceptance().accept) */
   onAccept: () => Promise<void> | void;
@@ -103,10 +118,11 @@ export default function TermsAcceptanceScreen({ onAccept }: TermsAcceptanceScree
   const [saving, setSaving] = useState(false);
 
   const openLegal = async (url: string) => {
+    const target = withEmbedParam(url);
     try {
-      await WebBrowser.openBrowserAsync(url);
+      await WebBrowser.openBrowserAsync(target);
     } catch (_) {
-      Linking.openURL(url).catch(() => Alert.alert(texts.openError));
+      Linking.openURL(target).catch(() => Alert.alert(texts.openError));
     }
   };
 
@@ -123,6 +139,7 @@ export default function TermsAcceptanceScreen({ onAccept }: TermsAcceptanceScree
       return;
     }
     setSaving(true);
+    recordAcceptanceOnServer();
     try {
       await onAccept();
     } catch (err) {

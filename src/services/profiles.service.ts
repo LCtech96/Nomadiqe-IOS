@@ -6,8 +6,11 @@
  * personali (email, telefono, residenza, documenti, Stripe) non sono leggibili
  * da anon/authenticated, quindi un select('*') dal client FALLISCE.
  * - Proprio profilo completo → GET /api/profile/me (getMyProfile)
- * - Modifiche al proprio profilo → API del sito (updateMyProfile)
+ * - Modifiche al proprio profilo → POST /api/profile/update (updateOwnProfile / updateMyProfile)
  * - Profili altrui → select(PROFILE_PUBLIC_COLUMNS)
+ *
+ * Il client non scrive MAI direttamente su `profiles` (migration 198: i campi
+ * privilegiati li scrive solo il server; le funzioni admin restano sul pannello del sito).
  */
 
 import { supabase } from './supabase';
@@ -34,7 +37,11 @@ export const PROFILE_PUBLIC_COLUMNS =
   'link_only_path, payment_plan, payment_subscription_status, ' +
   'payment_subscription_expires_at, invite_cta_enabled, calendar_enabled';
 
-/** Campi accettati da POST /api/profile/update (app/api/profile/update/route.ts del sito). */
+/**
+ * Campi accettati da POST /api/profile/update (allow-list di lib/profile-writes.ts del sito).
+ * Un campo fuori lista fa rispondere 400 a tutta la richiesta: updateMyProfile li filtra.
+ * username_changed_at è ignorato dal server (lo imposta lui al cambio username).
+ */
 export const PROFILE_API_UPDATABLE_FIELDS = [
   'full_name',
   'username',
@@ -42,13 +49,55 @@ export const PROFILE_API_UPDATABLE_FIELDS = [
   'avatar_url',
   'username_changed_at',
   'presentation_video_url',
+  'profile_gallery_urls',
+  'booking_type',
+  'preferred_language',
+  'onboarding_step',
+  'phone_number',
+  'birth_date',
+  'nationality_country_code',
+  'residence_address',
+  'residence_city',
+  'residence_country',
+  'cin_url',
+  'cir_url',
 ] as const;
+
+/**
+ * Patch del proprio profilo per updateOwnProfile (POST /api/profile/update).
+ * role / onboarding_completed / pagamenti / toggle NON sono qui: li scrive solo il server
+ * (cambio ruolo: OnboardingService.setRole; fine onboarding: le route di completamento).
+ * Regole del server: username 3-30 caratteri [a-z0-9_] (normalizzato), al massimo un
+ * cambio ogni 7 giorni (409); birth_date `YYYY-MM-DD`; nationality_country_code 2 lettere.
+ */
+export interface OwnProfilePatch {
+  full_name?: string | null;
+  username?: string | null;
+  bio?: string | null;
+  avatar_url?: string | null;
+  presentation_video_url?: string | null;
+  profile_gallery_urls?: string[] | null;
+  booking_type?: 'immediate' | 'request';
+  preferred_language?: string | null;
+  onboarding_step?: number;
+  phone_number?: string | null;
+  birth_date?: string | null;
+  nationality_country_code?: string | null;
+  residence_address?: string | null;
+  residence_city?: string | null;
+  residence_country?: string | null;
+  cin_url?: string | null;
+  cir_url?: string | null;
+}
 
 /** Ruoli impostabili con POST /api/onboarding/set-role. */
 const SET_ROLE_ROLES: NonNullable<UserRole>[] = ['host', 'creator', 'jolly', 'traveler'];
 
 /** Campi tecnici che non si inviano mai (gestiti dal server). */
 const SILENTLY_SKIPPED_FIELDS = new Set(['id', 'created_at', 'updated_at']);
+
+/** Errore delle funzioni admin che l'app non esegue più (scritture su `profiles` solo dal server). */
+const ADMIN_ONLY_ON_WEB_MESSAGE = "Non disponibile nell'app: usa il pannello admin del sito";
 
 export interface ProfileUpdateResult {
   /** Campi richiesti ma NON salvati (nessuna API del sito li accetta / colonne assenti in produzione) */
@@ -68,6 +117,22 @@ export class ProfilesService {
       if (isApiError(err) && err.status === 404) return null;
       throw err;
     }
+  }
+
+  /**
+   * Aggiorna il PROPRIO profilo con POST /api/profile/update e restituisce il profilo salvato
+   * (null se il server non lo restituisce). I campi undefined non vengono inviati.
+   * Errori: ApiError (400 campo non valido, 409 username occupato / cambiato da meno di 7 giorni,
+   * 429 troppe richieste); il codice dell'errore è in `(err.data as any)?.error?.code`.
+   */
+  static async updateOwnProfile(patch: OwnProfilePatch): Promise<UserProfile | null> {
+    const payload: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(patch)) {
+      if (value !== undefined) payload[key] = value;
+    }
+    if (Object.keys(payload).length === 0) return null;
+    const res = await apiPost<{ success?: boolean; profile?: UserProfile | null }>('/api/profile/update', payload);
+    return res?.profile ?? null;
   }
 
   /**
@@ -298,15 +363,11 @@ export class ProfilesService {
 
   /**
    * Approva i link nella bio di un profilo (admin)
-   * @deprecated Non funziona in produzione (colonna assente): usare il pannello admin del sito.
+   * @deprecated Il client non scrive più su `profiles` (migration 198): le approvazioni dei link
+   * in bio si gestiscono dal pannello admin del sito (bio_link_approvals). Lancia sempre.
    */
-  static async approveBioLinks(profileId: string): Promise<void> {
-    const { error } = await supabase
-      .from('profiles')
-      .update({ bio_links_approved: true })
-      .eq('id', profileId);
-
-    if (error) throw error;
+  static async approveBioLinks(_profileId: string): Promise<void> {
+    throw new Error(ADMIN_ONLY_ON_WEB_MESSAGE);
   }
 
   /**
@@ -353,21 +414,15 @@ export class ProfilesService {
 
   /**
    * Admin: approva o rifiuta un creator e imposta le opportunità (tipi strutture che potrà vedere in KOL&BED).
-   * @deprecated Non funziona in produzione (colonne creator_status/admin_approved_opportunities assenti).
+   * @deprecated Il client non scrive più su `profiles` (migration 198; colonne
+   * creator_status/admin_approved_opportunities assenti in produzione): usare il pannello admin
+   * del sito. Lancia sempre.
    */
   static async setCreatorApproval(
-    profileId: string,
-    status: 'approved' | 'rejected',
-    admin_approved_opportunities: string[] = []
+    _profileId: string,
+    _status: 'approved' | 'rejected',
+    _admin_approved_opportunities: string[] = []
   ): Promise<void> {
-    const { error } = await supabase
-      .from('profiles')
-      .update({
-        creator_status: status,
-        admin_approved_opportunities: status === 'approved' ? admin_approved_opportunities : [],
-      })
-      .eq('id', profileId);
-
-    if (error) throw error;
+    throw new Error(ADMIN_ONLY_ON_WEB_MESSAGE);
   }
 }

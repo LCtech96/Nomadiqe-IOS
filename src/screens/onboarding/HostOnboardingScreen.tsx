@@ -1,8 +1,12 @@
 /**
  * Host Onboarding Screen (ultimo passo dell'onboarding host, struttura già creata)
  * Step 1: Benvenuto + Feature overview
- * Step 2: Collaborazioni a pagamento + Disclaimer contenuti → POST /api/onboarding/complete
+ * Step 2: Collaborazioni a pagamento + Disclaimer contenuti + Termini, Privacy e Condizioni host
+ *         → POST /api/onboarding/host/complete (OnboardingService.completeHost, acceptTerms: true)
+ *         → HostInReview (stato della revisione; l'app si apre da lì con "Vai all'app")
  *
+ * SPEC §10 n. 10/17: accettazioni legali, modello di pagamento ed e-mail di riepilogo li registra
+ * il server in /host/complete; qui servono le tre caselle e l'invio di acceptTerms.
  * In produzione non esistono host_tier né accepts_paid_collaborations: lo step "tier struttura"
  * è stato tolto (structure_level lo assegna l'admin sul sito) e la risposta sulle collaborazioni
  * a pagamento è SOLO UI (non viene salvata). Il disclaimer va accettato per completare.
@@ -22,36 +26,51 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 
+import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+
 import { Button } from '../../components/ui';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { useRevenueT } from '../../i18n/revenue';
 import { theme } from '../../theme';
-import { OnboardingService } from '../../services/onboarding.service';
-import type { OnboardingScreenProps } from '../../types/navigation';
+import { OnboardingService, getApiErrorCode, getApiErrorMissing } from '../../services/onboarding.service';
+import {
+  EMPTY_HOST_LEGAL,
+  HostLegalChecklist,
+  isHostLegalComplete,
+  type HostLegalState,
+  type HostOnboardingRouteParams,
+} from './HostInReviewScreen';
 
 const STEPS = 2;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Main
 // ──────────────────────────────────────────────────────────────────────────
-export default function HostOnboardingScreen({ navigation }: OnboardingScreenProps<'HostOnboarding'>) {
-  const { user, refreshProfile } = useAuth();
+export default function HostOnboardingScreen({
+  navigation,
+}: NativeStackScreenProps<HostOnboardingRouteParams, 'HostOnboarding'>) {
+  const { user } = useAuth();
   const { isDark } = useTheme();
   const { t } = useI18n();
+  const rt = useRevenueT();
 
   const [step, setStep] = useState(1);
   const [loading, setLoading] = useState(false);
   const [acceptsPaidCollab, setAcceptsPaidCollab] = useState<boolean | null>(null);
   const [disclaimerVisible, setDisclaimerVisible] = useState(false);
   const [disclaimerAccepted, setDisclaimerAccepted] = useState(false);
+  const [legal, setLegal] = useState<HostLegalState>(EMPTY_HOST_LEGAL);
+  const [showLegalError, setShowLegalError] = useState(false);
 
   const backgroundColor = isDark ? theme.colors.dark.background : theme.colors.light.background;
   const textColor = isDark ? theme.colors.dark.label : theme.colors.light.label;
   const secondaryColor = isDark ? theme.colors.dark.secondaryLabel : theme.colors.light.secondaryLabel;
   const cardBg = isDark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.05)';
 
-  const canProceedStep2 = acceptsPaidCollab !== null && disclaimerAccepted;
+  const legalComplete = isHostLegalComplete(legal);
+  const canProceedStep2 = acceptsPaidCollab !== null && disclaimerAccepted && legalComplete;
 
   const handleComplete = async () => {
     if (!user) return;
@@ -59,14 +78,25 @@ export default function HostOnboardingScreen({ navigation }: OnboardingScreenPro
       Alert.alert('Disclaimer richiesto', 'Devi leggere e accettare le condizioni d\'utilizzo dei contenuti per continuare.');
       return;
     }
+    if (!legalComplete) {
+      setShowLegalError(true);
+      return;
+    }
     try {
       setLoading(true);
-      // onboarding_completed lo scrive il server; acceptsPaidCollab resta solo UI (nessuna colonna)
-      await OnboardingService.completeOnboarding();
-      // Profilo completato → il RootNavigator passa all'app
-      await refreshProfile();
+      // Accettazioni legali, modello di pagamento, onboarding_completed e riepilogo li scrive il
+      // server; acceptsPaidCollab resta solo UI (nessuna colonna). Niente refreshProfile qui:
+      // HostInReview mostra l'esito e apre l'app con "Vai all'app".
+      const res = await OnboardingService.completeHost({ acceptTerms: true });
+      navigation.replace('HostInReview', { status: res.status });
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Errore durante il completamento dell\'onboarding';
+      if (getApiErrorCode(error) === 'conflict' && getApiErrorMissing(error).includes('property')) {
+        Alert.alert(rt('onboarding.hostFinishTitle'), rt('onboarding.hostPropertyMissing'), [
+          { text: rt('onboarding.hostAddProperty'), onPress: () => navigation.navigate('HostPropertyTypeSelection') },
+        ]);
+        return;
+      }
+      const msg = error instanceof Error && error.message ? error.message : rt('onboarding.hostCompleteError');
       Alert.alert('Errore', msg);
     } finally {
       setLoading(false);
@@ -80,7 +110,8 @@ export default function HostOnboardingScreen({ navigation }: OnboardingScreenPro
 
   const goPrev = () => {
     if (step > 1) setStep((s) => s - 1);
-    else navigation.goBack();
+    // Riaperta dopo un riavvio (stato salvato) può essere la prima schermata dello stack
+    else if (navigation.canGoBack()) navigation.goBack();
   };
 
   return (
@@ -186,6 +217,16 @@ export default function HostOnboardingScreen({ navigation }: OnboardingScreenPro
                 <Text style={[styles.checkLabel, { color: textColor }]}>{t('onboarding.contentDisclaimerAccept')}</Text>
               </TouchableOpacity>
             </View>
+
+            {/* Termini, Privacy, Condizioni host → acceptTerms di /api/onboarding/host/complete */}
+            <HostLegalChecklist
+              value={legal}
+              onChange={(next) => {
+                setLegal(next);
+                if (showLegalError && isHostLegalComplete(next)) setShowLegalError(false);
+              }}
+              showError={showLegalError}
+            />
           </>
         )}
 

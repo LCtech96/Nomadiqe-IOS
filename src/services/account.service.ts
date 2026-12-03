@@ -39,17 +39,19 @@
  *
  * Accettazione di Termini, Privacy e Regole della community (App Store 1.2): una volta
  * per account dopo il login (TermsAcceptanceScreen, mostrata da RootNavigator), salvata in
- * AsyncStorage per id utente + TERMS_ACCEPTANCE_VERSION. Il sito non ha ancora un'API o un
- * campo per registrare il consenso dell'app: per ora resta sul dispositivo (nessun campo
- * inventato). Se lo storage non funziona l'utente non resta mai bloccato: l'accettazione
- * vale comunque per l'avvio corrente e l'errore finisce solo nei log.
+ * AsyncStorage per id utente + TERMS_ACCEPTANCE_VERSION; in più TermsAcceptanceScreen la
+ * registra sul sito in background (POST /api/legal/accept, legal.service.acceptDocuments:
+ * terms, privacy, community_rules; versione decisa dal server). Se lo storage non funziona
+ * l'utente non resta mai bloccato: l'accettazione vale comunque per l'avvio corrente e
+ * l'errore finisce solo nei log.
  */
 
 import { useCallback, useEffect, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { supabase } from './supabase';
-import { apiGet, apiPost } from './api';
+import { ApiError, apiGet, apiPost, isApiError } from './api';
+import { legal as legalTexts } from '../i18n/revenue/legal';
 import { registerPushToken, unregisterPushToken } from './push.service';
 import { config } from '../constants/config';
 import { normalizeLanguageCodes } from '../constants/spokenLanguages';
@@ -416,20 +418,59 @@ export class AccountDeletionError extends Error {
   }
 }
 
+// ---------------------------------------------------------------------------
+// /api/payment-plan/*: 403 web_only (SPEC §8.2, P10)
+// ---------------------------------------------------------------------------
+
+/**
+ * true se il sito risponde 403 con codice `web_only` (piano digitale gestibile solo dal sito).
+ * Il codice arriva nell'envelope { error: { code, message } } (SPEC §0.2.9) oppure, nelle
+ * route più vecchie, come { code } di primo livello (ApiError.code).
+ */
+export function isPlanWebOnlyError(err: unknown): boolean {
+  if (!isApiError(err) || err.status !== 403) return false;
+  if (err.code === 'web_only') return true;
+  const data = err.data;
+  if (!data || typeof data !== 'object') return false;
+  const envelope = (data as { error?: unknown }).error;
+  return (
+    !!envelope &&
+    typeof envelope === 'object' &&
+    (envelope as { code?: unknown }).code === 'web_only'
+  );
+}
+
+/**
+ * Chiamata a /api/payment-plan/*: un 403 web_only diventa ApiError(403, 'Gestisci il piano dal
+ * sito.', 'web_only'), senza link né URL (App Store 3.1.1 / 3.1.3(b)). Gli altri errori passano
+ * invariati.
+ */
+async function withPlanWebOnly<T>(call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (err) {
+    if (isPlanWebOnlyError(err)) {
+      throw new ApiError(403, legalTexts.it.planManagedOnWeb, 'web_only', isApiError(err) ? err.data : undefined);
+    }
+    throw err;
+  }
+}
+
 export class AccountService {
-  /** Stato dell'Account Pro (GET /api/payment-plan/pro). */
+  /** Stato dell'Account Pro (GET /api/payment-plan/pro). 403 web_only → ApiError 'web_only'. */
   static async getProSubscription(): Promise<ProSubscriptionState> {
-    const res = await apiGet<ProSubscriptionState | null>('/api/payment-plan/pro');
+    const res = await withPlanWebOnly(() => apiGet<ProSubscriptionState | null>('/api/payment-plan/pro'));
     return normalizeProState(res);
   }
 
   /**
    * Disdetta dell'Account Pro (POST /api/payment-plan/pro): non si rinnova e resta attivo fino
    * a fine periodo già pagato, nessun rimborso parziale. Lancia ApiError (400 se non c'è un
-   * Account Pro con abbonamento, 503/500 se Stripe non risponde).
+   * Account Pro con abbonamento, 403 'web_only' se il sito lo gestisce solo dal web, 503/500 se
+   * Stripe non risponde).
    */
   static async cancelProSubscription(): Promise<ProSubscriptionState> {
-    const res = await apiPost<ProSubscriptionState | null>('/api/payment-plan/pro');
+    const res = await withPlanWebOnly(() => apiPost<ProSubscriptionState | null>('/api/payment-plan/pro'));
     return normalizeProState(res);
   }
 

@@ -8,6 +8,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as WebBrowser from 'expo-web-browser';
 
 import { config } from '../../constants/config';
+import { withEmbedParam } from '../../services/legal.service';
 import { useTheme } from '../../contexts/ThemeContext';
 import { theme } from '../../theme';
 
@@ -15,9 +16,11 @@ import { theme } from '../../theme';
  * Apre una pagina del sito (solo documenti legali, es. /legal/privacy) nel browser
  * in-app (expo-web-browser, come TermsAcceptanceScreen); se non è disponibile, nel
  * browser di sistema. Nessun flusso dell'app (registrazione, password) passa dal sito.
+ * Sempre in modalità app (?embed=app, SPEC §0.6/§0.7): niente barra del sito, prezzi
+ * o link di accesso.
  */
 export function openWebsitePage(path: string): void {
-  const url = `${config.website.baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
+  const url = withEmbedParam(`${config.website.baseUrl}${path.startsWith('/') ? path : `/${path}`}`);
   WebBrowser.openBrowserAsync(url).catch(() => {
     Linking.openURL(url).catch((err) => console.warn('[auth] Impossibile aprire', url, err));
   });

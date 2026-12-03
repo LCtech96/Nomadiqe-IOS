@@ -29,6 +29,7 @@
 import { supabase } from './supabase';
 import { apiGet, apiPost, isApiError } from './api';
 import { config } from '../constants/config';
+import { withEmbedParam } from './legal.service';
 import { isClosedForGuests, visiblePropertyImages } from './explore.service';
 import type { PropertyDailyPricingDay } from './properties.service';
 
@@ -191,9 +192,10 @@ export interface ServiceRequest {
 // ──────────────────────────────────────────────────────────────────────────
 
 /** Pagine legali del sito mostrate prima di inviare la richiesta. */
+/** Pagine legali del sito in modalità app (?embed=app, SPEC §0.6/§0.7). */
 export const BOOKING_LEGAL_URLS = {
-  terms: `${config.website.baseUrl}/legal/terms`,
-  cancellation: `${config.website.baseUrl}/legal/cancellation`,
+  terms: withEmbedParam(`${config.website.baseUrl}/legal/terms`),
+  cancellation: withEmbedParam(`${config.website.baseUrl}/legal/cancellation`),
 } as const;
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;

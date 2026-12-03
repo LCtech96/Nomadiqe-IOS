@@ -17,7 +17,9 @@
  *   (GET/POST /api/properties/daily-pricing, mai scritture dirette su property_daily_pricing)
  *   e link del feed iCal; sotto, HostCalendarSyncCard per importare le date occupate da Airbnb /
  *   Booking.com (PATCH /api/properties/[id]/calendar-sync + POST /api/calendar/sync/[id]).
- *   Visibili solo con permissions.calendar (toggle admin "Calendario", come /calendar del sito).
+ *   Visibili solo con permissions.calendar (toggle admin "Calendario", come /calendar del sito);
+ *   altrimenti AccountStatusBanner "calendarLocked" (SPEC §10 n. 13).
+ * - "Aggiungi struttura" disattivato senza dashboard: il motivo compare sotto (SPEC §10 n. 15).
  * Video: non presente perché l'upload è disattivato anche sul sito (HOST_VIDEO_UPLOAD_ENABLED = false).
  */
 
@@ -53,6 +55,8 @@ import { propertyTypeLabel, structureKindLabel } from '../../services/explore.se
 import type { ProfileScreenProps } from '../../types/navigation';
 import { HostPricingCalendar } from './HostPricingCalendar';
 import { HostCalendarSyncCard } from './HostCalendarSyncCard';
+import { AccountStatusBanner } from '../../components/profile/AccountStatusBanner';
+import { useRevenueT } from '../../i18n/revenue';
 
 /** Foto scelta dalla galleria, non ancora caricata */
 interface PickedPhoto {
@@ -73,12 +77,16 @@ export default function HostStructureScreen({
   route,
 }: ProfileScreenProps<'HostStructure'>) {
   const { user, permissions } = useAuth();
-  // /api/properties/create richiede la dashboard abilitata dall'admin (requireFeatureApi 'dashboard')
+  // /api/properties/create richiede la dashboard abilitata dall'admin (requireFeatureApi 'dashboard').
+  // Con onboarding.host_properties_without_dashboard il server accetta anche gli host senza dashboard,
+  // ma /api/app-config non espone ancora il flag: finché non c'è il pulsante resta legato alla
+  // dashboard e sotto compare il motivo (SPEC §10 n. 15).
   const canAddProperty = !!permissions?.dashboard;
   // Calendario host: toggle admin "Calendario" (sul sito /calendar usa lo stesso gate)
   const canUseCalendar = !!permissions?.calendar;
   const { isDark } = useTheme();
   const { t } = useI18n();
+  const rt = useRevenueT();
   const propertyId = route.params?.propertyId;
 
   const [property, setProperty] = useState<ProductionProperty | null>(null);
@@ -321,6 +329,10 @@ export default function HostStructureScreen({
             <Button onPress={() => navigation.navigate('NewPropertyOnboarding')} style={styles.addBtn} disabled={!canAddProperty}>
               {t('propertyOnboarding.addStructure')}
             </Button>
+            {/* SPEC §10 n. 15: il motivo sotto il pulsante disattivato */}
+            {!canAddProperty ? (
+              <Text style={[styles.addLockedHint, { color: secondary }]}>{rt('onboarding.statusAddPropertyLocked')}</Text>
+            ) : null}
           </View>
         )}
       </SafeAreaView>
@@ -412,6 +424,10 @@ export default function HostStructureScreen({
               </Text>
             </TouchableOpacity>
           </ScrollView>
+          {/* SPEC §10 n. 15: il motivo sotto il pulsante disattivato */}
+          {!canAddProperty ? (
+            <Text style={[styles.addLockedHintLeft, { color: secondary }]}>{rt('onboarding.statusAddPropertyLocked')}</Text>
+          ) : null}
         </View>
 
         {/* Riepilogo struttura (colonne di produzione) */}
@@ -597,15 +613,10 @@ export default function HostStructureScreen({
           </>
         )}
 
-        {/* Senza il toggle "Calendario" (come /calendar del sito, che lo richiede) */}
+        {/* Senza il toggle "Calendario" (come /calendar del sito, che lo richiede): SPEC §10 n. 13,
+            banner dello stato dell'account al posto della vecchia nota grigia */}
         {property?.id && !canUseCalendar && (
-          <View style={[styles.infoCard, { backgroundColor: cardBg }]}>
-            <Ionicons name="calendar-outline" size={20} color={secondary} />
-            <Text style={[styles.infoText, { color: secondary }]}>
-              Il calendario con prezzi per data e la sincronizzazione con Airbnb e Booking.com non sono ancora
-              attivi per il tuo account.
-            </Text>
-          </View>
+          <AccountStatusBanner kind="calendarLocked" style={styles.calendarBanner} />
         )}
 
         {property?.id && (
@@ -640,6 +651,17 @@ const styles = StyleSheet.create({
   emptyTitle: { ...theme.typography.title1, marginBottom: 8 },
   emptyHint: { ...theme.typography.body, textAlign: 'center', marginBottom: 24 },
   addBtn: { minWidth: 200 },
+  addLockedHint: {
+    ...theme.typography.footnote,
+    textAlign: 'center',
+    marginTop: theme.spacing.sm,
+    paddingHorizontal: theme.spacing.lg,
+  },
+  addLockedHintLeft: {
+    ...theme.typography.footnote,
+    marginTop: theme.spacing.sm,
+  },
+  calendarBanner: { marginBottom: theme.spacing.lg },
   structuresSection: { marginBottom: theme.spacing.lg },
   structuresScrollContent: { paddingVertical: 4, paddingRight: theme.spacing.screenPadding },
   structureCard: {

@@ -14,6 +14,7 @@ import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { useRevenueT } from '../../i18n/revenue';
 import { OnboardingService } from '../../services/onboarding.service';
 import { theme } from '../../theme';
 import type { OnboardingScreenProps } from '../../types/navigation';
@@ -22,6 +23,8 @@ export default function WelcomeScreen({ navigation }: OnboardingScreenProps<'Wel
   const { isDark } = useTheme();
   const { profile } = useAuth();
   const { locale } = useI18n();
+  // Testi tradotti (SPEC §10 n. 48): prima erano solo in inglese
+  const rt = useRevenueT();
   const languageSyncedRef = useRef(false);
 
   const handleStart = () => {
@@ -60,10 +63,8 @@ export default function WelcomeScreen({ navigation }: OnboardingScreenProps<'Wel
 
           {/* Welcome text */}
           <View style={styles.textContainer}>
-            <Text style={styles.title}>Welcome to Nomadiqe</Text>
-            <Text style={styles.subtitle}>
-              Connect, collaborate, and discover unique stays worldwide
-            </Text>
+            <Text style={styles.title}>{rt('onboarding.welcomeTitle')}</Text>
+            <Text style={styles.subtitle}>{rt('onboarding.welcomeSubtitle')}</Text>
           </View>
 
           {/* CTA */}
@@ -74,7 +75,7 @@ export default function WelcomeScreen({ navigation }: OnboardingScreenProps<'Wel
               variant="secondary"
               style={styles.button}
             >
-              Get Started
+              {rt('onboarding.welcomeStart')}
             </Button>
           </View>
         </View>

@@ -5,8 +5,12 @@
  * - avatar           → POST /api/upload/cloudinary + /api/profile/update (AuthService.uploadAvatar)
  * - nome/username/bio→ POST /api/profile/update (per gli host i link in bio vanno in approvazione lato server)
  * - traveler         → POST /api/onboarding/complete-traveler-profile (completa l'onboarding)
- * - jolly e altri    → POST /api/onboarding/complete
+ * - jolly            → JollyOnboarding (primo servizio + POST /api/onboarding/jolly/submit), SPEC §10 n. 33
+ * - altri ruoli      → POST /api/onboarding/complete
  * - host / creator   → proseguono con il loro flusso (completamento alla fine)
+ *
+ * SPEC §10 n. 28/43: il nome utente proposto è normalizzato (minuscolo, [a-z0-9_], max 30:
+ * normalizeUsername) e i messaggi dei validatori seguono la lingua dell'app.
  */
 
 import React, { useState } from 'react';
@@ -33,7 +37,7 @@ import { useI18n } from '../../contexts/I18nContext';
 import { theme } from '../../theme';
 import { AuthService } from '../../services/auth.service';
 import { OnboardingService } from '../../services/onboarding.service';
-import { usernameSchema, bioSchema } from '../../utils/validators';
+import { createBioSchema, createUsernameSchema, normalizeUsername } from '../../utils/validators';
 import type { OnboardingScreenProps } from '../../types/navigation';
 
 type ProfileFormData = {
@@ -46,7 +50,7 @@ export default function ProfileCompletionScreen({ navigation, route }: Onboardin
   const { user, profile, refreshProfile } = useAuth();
   const selectedRole = route.params?.role;
   const { isDark } = useTheme();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [avatarUri, setAvatarUri] = useState<string | null>(profile?.avatar_url ?? null);
   const [uploading, setUploading] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -55,10 +59,10 @@ export default function ProfileCompletionScreen({ navigation, route }: Onboardin
     () =>
       z.object({
         fullName: z.string().min(2, t('onboarding.minChars')),
-        username: usernameSchema,
-        bio: bioSchema,
+        username: createUsernameSchema(locale),
+        bio: createBioSchema(locale),
       }),
-    [t]
+    [t, locale]
   );
 
   const {
@@ -70,7 +74,8 @@ export default function ProfileCompletionScreen({ navigation, route }: Onboardin
     // Precompilato con i valori creati da set-role / registrazione (modificabili)
     defaultValues: {
       fullName: profile?.full_name ?? '',
-      username: profile?.username ?? '',
+      // Il default di set-role/registrazione può contenere punti o maiuscole: si propone già valido
+      username: normalizeUsername(profile?.username ?? user?.email ?? ''),
       bio: (profile?.bio ?? '').slice(0, 30),
     },
   });
@@ -140,9 +145,12 @@ export default function ProfileCompletionScreen({ navigation, route }: Onboardin
         // Creator: completa l'onboarding alla fine di CreatorOnboarding (richiesta all'admin)
         await refreshProfile();
         navigation.navigate('CreatorOnboarding');
+      } else if (role === 'jolly') {
+        // Jolly: primo servizio e invio per l'approvazione nel passo dedicato (jolly/submit).
+        // Niente refresh qui: il profilo resta "da completare" fino all'invio.
+        navigation.navigate('JollyOnboarding');
       } else {
-        // Jolly (e ruoli assegnati dall'admin): onboarding completato qui.
-        // Il jolly resta confinato sul Profilo finché l'admin non lo approva.
+        // Ruoli assegnati dall'admin: onboarding completato qui.
         await OnboardingService.completeOnboarding();
         await refreshProfile();
       }

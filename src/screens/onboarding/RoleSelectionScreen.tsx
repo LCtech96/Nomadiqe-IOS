@@ -3,10 +3,15 @@
  * Selezione del ruolo utente (Host, Creator, Jolly, Traveler) con POST /api/onboarding/set-role.
  * host/creator/jolly richiedono la waitlist approvata per quel ruolo: altrimenti il server
  * risponde 403 e mostriamo il suo messaggio. Il traveler è libero.
+ *
+ * SPEC §10 n. 49: i ruoli mostrati vengono da GET /api/onboarding/allowed-roles (autenticata,
+ * solo per la propria email; l'app non chiama più la route pubblica /api/waitlist/role). Una
+ * richiesta ancora in valutazione viene segnalata. Se la lettura fallisce si mostrano tutti i
+ * ruoli e decide set-role.
  */
 
-import React, { useRef, useState } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, Alert, ScrollView } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { View, Text, StyleSheet, TouchableOpacity, Alert, ScrollView, ActivityIndicator } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -15,6 +20,7 @@ import { Button, Card } from '../../components/ui';
 import { useAuth } from '../../contexts/AuthContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { useRevenueT } from '../../i18n/revenue';
 import { theme } from '../../theme';
 import { OnboardingService, isOnboardingRole, type OnboardingRole } from '../../services/onboarding.service';
 import type { OnboardingScreenProps } from '../../types/navigation';
@@ -44,11 +50,48 @@ export default function RoleSelectionScreen({ navigation }: OnboardingScreenProp
   const { user, profile, refreshProfile } = useAuth();
   const { isDark } = useTheme();
   const { t, locale } = useI18n();
+  const rt = useRevenueT();
   const [selectedRole, setSelectedRole] = useState<OnboardingRole | null>(() => {
     const current = profile?.role;
     return isOnboardingRole(current) ? current : null;
   });
   const [loading, setLoading] = useState(false);
+  /** Ruoli consentiti (null = in lettura); in caso di errore tutti (decide set-role) */
+  const [allowedRoles, setAllowedRoles] = useState<OnboardingRole[] | null>(null);
+  const [pendingRole, setPendingRole] = useState<OnboardingRole | null>(null);
+  const [rolesError, setRolesError] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    OnboardingService.getAllowedRoles()
+      .then((res) => {
+        if (cancelled) return;
+        // traveler sempre disponibile, anche se la risposta non lo elenca
+        const allowed: OnboardingRole[] = res.allowed.includes('traveler') ? res.allowed : [...res.allowed, 'traveler'];
+        // Il ruolo già assegnato resta selezionabile (es. assegnato dall'admin)
+        const current = profile?.role;
+        if (isOnboardingRole(current) && !allowed.includes(current)) allowed.push(current);
+        setAllowedRoles(allowed);
+        setSelectedRole((prev) => (prev && allowed.includes(prev) ? prev : allowed.length === 1 ? allowed[0] : null));
+        const requested = res.requestedRole;
+        const status = String(res.status ?? '').toLowerCase();
+        setPendingRole(
+          isOnboardingRole(requested) && status !== 'approved' && !allowed.includes(requested) ? requested : null
+        );
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setRolesError(true);
+        setAllowedRoles(roleOptions.map((o) => o.role));
+      });
+    return () => {
+      cancelled = true;
+    };
+    // Una sola lettura all'ingresso: il profilo può cambiare dopo set-role
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const visibleOptions = roleOptions.filter((o) => !allowedRoles || allowedRoles.includes(o.role));
   // Ultimo ruolo salvato da questa schermata: per il traveler il profilo in memoria non viene
   // ricaricato, quindi profile.role può essere vecchio se l'utente torna indietro e cambia ruolo
   const savedRoleRef = useRef<string | null | undefined>(undefined);
@@ -127,13 +170,31 @@ export default function RoleSelectionScreen({ navigation }: OnboardingScreenProp
           </Text>
         </View>
 
+        {pendingRole ? (
+          <View style={styles.noteBox}>
+            <Ionicons name="time-outline" size={18} color={theme.colors.primary.blue} />
+            <Text style={[styles.noteText, { color: textColor }]}>
+              {rt('onboarding.roleRequestPending', {
+                role: t(`roles.${pendingRole}`, { defaultValue: ROLE_LABEL_FALLBACK[pendingRole].title }),
+              })}
+            </Text>
+          </View>
+        ) : null}
+        {rolesError ? (
+          <View style={styles.noteBox}>
+            <Ionicons name="information-circle-outline" size={18} color={theme.colors.primary.blue} />
+            <Text style={[styles.noteText, { color: textColor }]}>{rt('onboarding.rolesLoadError')}</Text>
+          </View>
+        ) : null}
+
         {/* Role Options */}
         <ScrollView
           style={styles.rolesScroll}
           contentContainerStyle={styles.rolesContainer}
           showsVerticalScrollIndicator={false}
         >
-          {roleOptions.map((option) => (
+          {!allowedRoles ? <ActivityIndicator style={styles.rolesLoader} color={theme.colors.primary.blue} /> : null}
+          {visibleOptions.map((option) => (
             <TouchableOpacity
               key={option.role}
               onPress={() => handleRoleSelect(option.role)}
@@ -195,7 +256,7 @@ export default function RoleSelectionScreen({ navigation }: OnboardingScreenProp
         {/* Continue Button */}
         <Button
           onPress={handleContinue}
-          disabled={!selectedRole || loading}
+          disabled={!selectedRole || loading || !allowedRoles}
           loading={loading}
           size="lg"
           style={styles.continueButton}
@@ -234,6 +295,22 @@ const styles = StyleSheet.create({
     ...theme.typography.body,
   },
   rolesScroll: {
+    flex: 1,
+  },
+  rolesLoader: {
+    marginVertical: theme.spacing.xl,
+  },
+  noteBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: theme.spacing.sm,
+    borderRadius: theme.borderRadius.lg,
+    padding: theme.spacing.md,
+    marginBottom: theme.spacing.md,
+    backgroundColor: 'rgba(0,122,255,0.08)',
+  },
+  noteText: {
+    ...theme.typography.footnote,
     flex: 1,
   },
   rolesContainer: {

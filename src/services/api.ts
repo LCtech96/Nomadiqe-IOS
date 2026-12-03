@@ -136,6 +136,10 @@ function errorFromResponse(status: number, data: unknown): ApiError {
       message = (d.error as { message: string }).message;
     } else if (typeof d.message === 'string') message = d.message;
     if (typeof d.code === 'string') code = d.code;
+    else if (d.error && typeof d.error === 'object' && typeof (d.error as { code?: unknown }).code === 'string') {
+      // Envelope { error: { code, message } } delle nuove route del sito (SPEC §0.2.9)
+      code = (d.error as { code: string }).code;
+    }
   } else if (typeof data === 'string' && data.length < 300) {
     message = data;
   }

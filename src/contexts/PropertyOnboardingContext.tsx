@@ -5,9 +5,15 @@
  * viene creata una sola volta con POST /api/properties/create (vedi HostBasePriceScreen).
  * collaborationMode / whoToHost / kolbedProgram / paidCollab* non hanno colonne in produzione:
  * per ora restano solo nello stato dell'app.
+ *
+ * Persistenza (SPEC §10 n. 16): con `persistKey` (onboarding host: hostOnboardingPersistKey(userId))
+ * lo stato, compreso propertyId, viene salvato in AsyncStorage e riletto all'avvio, così chi chiude
+ * l'app a metà riprende dal punto giusto e una struttura già creata non viene ricreata.
+ * Ogni accesso allo storage è in try/catch: se fallisce si resta con lo stato in memoria.
  */
 
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { StructureTypeKey } from '../constants/propertyOnboarding';
 import type { AmenityKey } from '../constants/propertyOnboarding';
 
@@ -64,8 +70,82 @@ const initialState: PropertyOnboardingState = {
   paidCollabMax: null,
 };
 
+/** Chiave AsyncStorage dello stato dell'onboarding host, per utente. */
+export function hostOnboardingPersistKey(userId: string): string {
+  return `nomadiqe.hostOnboarding.${userId}`;
+}
+
+const NULLABLE_STRING_KEYS = ['propertyId', 'structureType', 'collaborationMode', 'whoToHost', 'kolbedProgram'] as const;
+const STRING_KEYS = ['propertyTitle', 'address', 'city', 'country'] as const;
+const NUMBER_KEYS = [
+  'step',
+  'guests',
+  'bedrooms',
+  'beds',
+  'bathrooms',
+  'coverIndex',
+  'basePriceWeekday',
+  'weekendSupplementPercent',
+] as const;
+const NULLABLE_NUMBER_KEYS = ['paidCollabMin', 'paidCollabMax'] as const;
+
+/** Stato salvato → stato valido (campi sconosciuti o di tipo sbagliato ignorati). */
+function sanitizePersisted(raw: unknown): PropertyOnboardingState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const src = raw as Record<string, unknown>;
+  const out: PropertyOnboardingState = { ...initialState };
+  const target = out as unknown as Record<string, unknown>;
+  for (const key of NULLABLE_STRING_KEYS) {
+    const v = src[key];
+    if (v === null || (typeof v === 'string' && v.trim())) target[key] = v;
+  }
+  for (const key of STRING_KEYS) {
+    const v = src[key];
+    if (typeof v === 'string') target[key] = v;
+  }
+  for (const key of NUMBER_KEYS) {
+    const v = src[key];
+    if (typeof v === 'number' && Number.isFinite(v)) target[key] = v;
+  }
+  for (const key of NULLABLE_NUMBER_KEYS) {
+    const v = src[key];
+    if (v === null || (typeof v === 'number' && Number.isFinite(v))) target[key] = v;
+  }
+  if (Array.isArray(src.amenities)) {
+    out.amenities = src.amenities.filter((a): a is AmenityKey => typeof a === 'string');
+  }
+  if (Array.isArray(src.images)) {
+    out.images = src.images.filter((u): u is string => typeof u === 'string' && !!u);
+  }
+  out.step = Math.max(1, Math.min(8, Math.round(out.step)));
+  out.coverIndex = Math.max(0, Math.min(out.coverIndex, Math.max(0, out.images.length - 1)));
+  return out;
+}
+
+/** Legge lo stato salvato (null se assente, illeggibile o storage non disponibile). */
+export async function readPersistedPropertyOnboarding(persistKey: string): Promise<PropertyOnboardingState | null> {
+  try {
+    const raw = await AsyncStorage.getItem(persistKey);
+    if (!raw) return null;
+    return sanitizePersisted(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+/** Cancella lo stato salvato (best effort). */
+export async function clearPersistedPropertyOnboarding(persistKey: string): Promise<void> {
+  try {
+    await AsyncStorage.removeItem(persistKey);
+  } catch {
+    // ignore
+  }
+}
+
 type PropertyOnboardingContextType = {
   state: PropertyOnboardingState;
+  /** true quando lo stato salvato (se c'è persistKey) è stato riletto */
+  hydrated: boolean;
   setStep: (step: number) => void;
   nextStep: () => void;
   prevStep: () => void;
@@ -89,8 +169,52 @@ type PropertyOnboardingContextType = {
 
 const PropertyOnboardingContext = createContext<PropertyOnboardingContextType | undefined>(undefined);
 
-export function PropertyOnboardingProvider({ children }: { children: React.ReactNode }) {
+export function PropertyOnboardingProvider({
+  children,
+  persistKey,
+}: {
+  children: React.ReactNode;
+  /** Se presente lo stato viene salvato/riletto da AsyncStorage con questa chiave */
+  persistKey?: string | null;
+}) {
   const [state, setState] = useState<PropertyOnboardingState>(initialState);
+  const [hydrated, setHydrated] = useState(!persistKey);
+  /** Chiave per cui la rilettura è terminata: prima non si salva (non si sovrascrive lo stato salvato) */
+  const hydratedKeyRef = useRef<string | null>(null);
+
+  // Rilettura dello stato salvato (una volta per chiave)
+  useEffect(() => {
+    let cancelled = false;
+    hydratedKeyRef.current = null;
+    if (!persistKey) {
+      setHydrated(true);
+      return;
+    }
+    setHydrated(false);
+    readPersistedPropertyOnboarding(persistKey).then((saved) => {
+      if (cancelled) return;
+      // Un passo già fatto in questa sessione (es. struttura appena creata) ha la precedenza
+      if (saved) {
+        setState((current) =>
+          current === initialState ? saved : { ...current, propertyId: current.propertyId ?? saved.propertyId }
+        );
+      }
+      hydratedKeyRef.current = persistKey;
+      setHydrated(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [persistKey]);
+
+  // Salvataggio a ogni modifica, dopo la rilettura
+  useEffect(() => {
+    if (!persistKey || hydratedKeyRef.current !== persistKey) return;
+    const payload = JSON.stringify(state);
+    AsyncStorage.setItem(persistKey, payload).catch(() => {
+      // storage non disponibile: lo stato resta in memoria
+    });
+  }, [persistKey, state, hydrated]);
 
   const setStep = useCallback((step: number) => {
     setState((s) => ({ ...s, step: Math.max(1, Math.min(8, step)) }));
@@ -178,10 +302,12 @@ export function PropertyOnboardingProvider({ children }: { children: React.React
 
   const reset = useCallback(() => {
     setState(initialState);
-  }, []);
+    if (persistKey) void clearPersistedPropertyOnboarding(persistKey);
+  }, [persistKey]);
 
   const value: PropertyOnboardingContextType = {
     state,
+    hydrated,
     setStep,
     nextStep,
     prevStep,

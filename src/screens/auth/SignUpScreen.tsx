@@ -7,10 +7,14 @@
  *      nell'app (codice + password) ed entra
  *  2b. già registrata → invito ad accedere (o a creare la password con un codice,
  *      POST /api/auth/signup-code, se non l'ha ancora fatto)
- *  2c. richiesta già inviata ma non approvata → "in valutazione"
- *  2d. nessuna richiesta → modulo waitlist (POST /api/waitlist/submit: email, cellulare,
+ *  2c. non approvata → modulo waitlist (POST /api/waitlist/submit: email, cellulare,
  *      ruolo, codice invito facoltativo). Creator/Jolly/Host sono approvati subito
- *      (fast-track) e passano direttamente al punto 2a; i Traveler attendono l'admin.
+ *      (fast-track) e passano direttamente al punto 2a; i Traveler attendono l'admin, salvo
+ *      onboarding.traveler_fast_track attivo (risposta `fastTrack: true`, SPEC §10 n. 1).
+ *      Una richiesta già presente emerge all'invio (duplicate / 403 → "in valutazione"):
+ *      l'app non legge più la route pubblica /api/waitlist/role (SPEC §10 n. 49).
+ *  Creator selezionabile con un codice invito o un link `for=creator` anche se nascosto da
+ *  role_visibility; codice precompilato da InviteContext o dal `ref` del link (SPEC §10 n. 30).
  *
  * Accettazione obbligatoria di Termini, Privacy e Regole della community con tolleranza
  * zero verso i contenuti abusivi (App Store 1.2): casella nel passo email (che precede
@@ -24,7 +28,7 @@
  * si aprono nel browser in-app.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -35,6 +39,7 @@ import {
   TouchableOpacity,
   Alert,
   ActivityIndicator,
+  Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -45,9 +50,13 @@ import {
   FAST_TRACK_WAITLIST_ROLES,
   WAITLIST_ROLES,
   isAuthFlowError,
+  isWaitlistRole,
   type WaitlistRole,
 } from '../../services/auth.service';
 import { isApiError } from '../../services/api';
+import { useInvite } from '../../contexts/InviteContext';
+import { useAppConfig } from '../../hooks/useAppConfig';
+import { useRevenueT } from '../../i18n/revenue';
 import { theme } from '../../theme';
 import { emailSchema } from '../../utils/validators';
 import type { AuthScreenProps } from '../../types/navigation';
@@ -87,9 +96,41 @@ const TERMS_LINKS: Record<string, { label: AuthTextKey; path: string }> = {
   '[rules]': { label: 'auth.terms.communityRules', path: '/legal/user-conduct' },
 };
 
+/** Valore di un parametro della query di un URL (senza URLSearchParams). */
+function readQueryParam(url: string, name: string): string | null {
+  const query = url.split('#')[0].split('?')[1] ?? '';
+  for (const pair of query.split('&')) {
+    const eq = pair.indexOf('=');
+    const key = eq >= 0 ? pair.slice(0, eq) : pair;
+    if (key !== name) continue;
+    const raw = (eq >= 0 ? pair.slice(eq + 1) : '').replace(/\+/g, ' ');
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parametri di un link d'invito come quelli della home del sito (`?ref=CODICE&for=creator`):
+ * `for` = ruolo per cui è stato generato il link, `ref` = codice invito/referral.
+ */
+function parseSignupLink(url: string | null | undefined): { forRole: WaitlistRole | null; ref: string | null } {
+  if (!url || !url.includes('?')) return { forRole: null, ref: null };
+  const forRaw = (readQueryParam(url, 'for') ?? '').trim().toLowerCase();
+  const ref = (readQueryParam(url, 'ref') ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return { forRole: isWaitlistRole(forRaw) ? forRaw : null, ref: ref || null };
+}
+
 export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) {
   const { t, tx, locale } = useAuthTexts();
+  const rt = useRevenueT();
   const colors = useAuthColors();
+  const { config } = useAppConfig();
+  const travelerFastTrack = config.travelerFastTrack === true;
+  const { pendingInviteCode } = useInvite();
 
   const [step, setStep] = useState<Step>('email');
   const [loading, setLoading] = useState(false);
@@ -118,6 +159,39 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
   const canVerify = hasRoute(navigation, 'VerifyEmail');
   const normalizedEmail = AuthService.normalizeEmail(email);
 
+  // Link d'invito (`?ref=…&for=creator`) con cui è stata aperta l'app, o ricevuto adesso
+  const [linkForRole, setLinkForRole] = useState<WaitlistRole | null>(null);
+  const [linkRef, setLinkRef] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const apply = (url: string | null | undefined) => {
+      const parsed = parseSignupLink(url);
+      if (!active) return;
+      if (parsed.forRole) setLinkForRole(parsed.forRole);
+      if (parsed.ref) setLinkRef(parsed.ref);
+    };
+    Linking.getInitialURL()
+      .then(apply)
+      .catch(() => {});
+    const sub = Linking.addEventListener('url', (event) => apply(event?.url));
+    return () => {
+      active = false;
+      sub.remove();
+    };
+  }, []);
+
+  // SPEC §10 n. 30: codice invito precompilato (InviteContext o `ref` del link), se il campo è vuoto
+  useEffect(() => {
+    const code = (pendingInviteCode ?? linkRef ?? '').trim();
+    if (code) setReferralCode((prev) => (prev.trim() ? prev : code));
+  }, [pendingInviteCode, linkRef]);
+
+  // Link generato per un ruolo (come la home del sito): ruolo preselezionato
+  useEffect(() => {
+    if (linkForRole) setRole(linkForRole);
+  }, [linkForRole]);
+
   // Ruoli visibili (role_visibility) al primo ingresso nel modulo waitlist
   useEffect(() => {
     if (step !== 'waitlist') return;
@@ -127,7 +201,8 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
       .then((list) => {
         if (cancelled) return;
         setRoles(list);
-        setRole((prev) => (prev && list.includes(prev) ? prev : list.length === 1 ? list[0] : null));
+        // Il ruolo scelto resta solo se selezionabile (vedi selectableRoles / selectedRole)
+        setRole((prev) => prev ?? (list.length === 1 ? list[0] : null));
       })
       .finally(() => {
         if (!cancelled) setRolesLoading(false);
@@ -136,6 +211,25 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
       cancelled = true;
     };
   }, [step]);
+
+  /**
+   * SPEC §10 n. 30: Creator selezionabile anche se nascosto da role_visibility quando c'è un
+   * codice invito o il link è `for=creator` (il server accetta sempre il ruolo creator).
+   * Un link `for=<ruolo>` restringe la scelta a quel ruolo, come la home del sito.
+   */
+  const creatorInvite = linkForRole === 'creator' || referralCode.trim().length > 0;
+  // Creator nascosto e nessun invito: si spiega come sbloccarlo (codice nel campo qui sotto)
+  const showCreatorInviteHint = !linkForRole && !creatorInvite && !roles.includes('creator');
+  const selectableRoles = useMemo<WaitlistRole[]>(() => {
+    if (linkForRole && (linkForRole === 'creator' || roles.includes(linkForRole))) return [linkForRole];
+    if (creatorInvite && !roles.includes('creator')) return [...roles, 'creator'];
+    return roles;
+  }, [roles, linkForRole, creatorInvite]);
+  const selectedRole: WaitlistRole | null = role && selectableRoles.includes(role) ? role : null;
+
+  /** Fast-track: creator/jolly/host sempre; traveler con onboarding.traveler_fast_track (SPEC §10 n. 1). */
+  const isFastTrackRole = (r: WaitlistRole | null): boolean =>
+    !!r && AuthService.isFastTrackWaitlistRole(r, travelerFastTrack);
 
   const errorText = (error: unknown): string => {
     if (isApiError(error)) {
@@ -206,14 +300,11 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
       } else if (check.approved) {
         await registerApproved(null, 'waitlist');
       } else {
-        // Non approvata: richiesta già inviata (pending/standby) o da inviare?
-        const status = await AuthService.getWaitlistStatus(normalizedEmail);
-        if (status.status && status.status !== 'approved') {
-          setStep('pending');
-        } else {
-          setDuplicateRequest(false);
-          setStep('waitlist');
-        }
+        // Non approvata → modulo waitlist. SPEC §10 n. 49: non si legge più lo stato dalla
+        // route pubblica /api/waitlist/role; una richiesta già presente emerge all'invio
+        // (duplicate → "richiesta già ricevuta", o 403 di register-approved → "in valutazione").
+        setDuplicateRequest(false);
+        setStep('waitlist');
       }
     } catch (error) {
       Alert.alert(t('common.error'), errorText(error));
@@ -226,28 +317,37 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
     const digits = phone.replace(/\D/g, '');
     const phoneOk = digits.length >= 6 && digits.length <= 15;
     setPhoneError(phoneOk ? undefined : tx('auth.waitlist.phoneInvalid'));
-    setRoleError(role ? undefined : tx('auth.waitlist.roleRequired'));
+    const chosenRole = selectedRole;
+    setRoleError(chosenRole ? undefined : tx('auth.waitlist.roleRequired'));
     setTermsError(termsAccepted ? undefined : tx('auth.terms.required'));
-    if (!phoneOk || !role || !termsAccepted) return;
+    if (!phoneOk || !chosenRole || !termsAccepted) return;
 
     try {
       setLoading(true);
       const res = await AuthService.submitWaitlistRequest({
         email: normalizedEmail,
         phoneNumber: phone,
-        role,
+        role: chosenRole,
         referralCode,
         locale,
       });
+      setDuplicateRequest(res.duplicate);
 
-      if (FAST_TRACK_WAITLIST_ROLES.includes(role)) {
+      if (FAST_TRACK_WAITLIST_ROLES.includes(chosenRole)) {
         // Fast-track: la richiesta nasce approvata → registrazione subito (come la home del sito).
         // Se esisteva già una richiesta non approvata (duplicate) register-approved risponde 403.
-        await registerApproved(role, 'pending');
+        await registerApproved(chosenRole, 'pending');
         return;
       }
 
-      setDuplicateRequest(res.duplicate);
+      if (res.fastTrack === true) {
+        // Traveler con onboarding.traveler_fast_track (SPEC §10 n. 1): il server ha approvato la
+        // richiesta (anche una già in attesa) → codice per creare la password subito.
+        // Se l'approvazione non risulta (403) resta la conferma "richiesta ricevuta".
+        await registerApproved(chosenRole, 'waitlistDone');
+        return;
+      }
+
       setStep('waitlistDone');
     } catch (error) {
       Alert.alert(t('common.error'), errorText(error));
@@ -377,12 +477,15 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
   );
 
   const renderWaitlistStep = () => {
-    const fastTrack = !!role && FAST_TRACK_WAITLIST_ROLES.includes(role);
+    const fastTrack = isFastTrackRole(selectedRole);
     return (
       <>
         <View style={styles.header}>
           <Text style={[styles.title, { color: colors.text }]}>{tx('auth.waitlist.title')}</Text>
-          <Text style={[styles.subtitle, { color: colors.secondary }]}>{tx('auth.waitlist.subtitle')}</Text>
+          <Text style={[styles.subtitle, { color: colors.secondary }]}>
+            {/* Con il traveler fast-track nessun ruolo attende l'approvazione */}
+            {travelerFastTrack ? rt('onboarding.signupWaitlistSubtitleAllFastTrack') : tx('auth.waitlist.subtitle')}
+          </Text>
         </View>
 
         <View style={[styles.emailRow, { backgroundColor: colors.card }]}>
@@ -414,8 +517,8 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
           {rolesLoading ? (
             <ActivityIndicator style={styles.rolesLoader} color={theme.colors.primary.blue} />
           ) : (
-            roles.map((r) => {
-              const selected = role === r;
+            selectableRoles.map((r) => {
+              const selected = selectedRole === r;
               const meta = ROLE_TEXTS[r];
               return (
                 <TouchableOpacity
@@ -451,6 +554,9 @@ export default function SignUpScreen({ navigation }: AuthScreenProps<'SignUp'>) 
             })
           )}
           {roleError ? <Text style={styles.errorText}>{roleError}</Text> : null}
+          {!rolesLoading && showCreatorInviteHint ? (
+            <Text style={[styles.inviteHint, { color: colors.secondary }]}>{rt('onboarding.signupCreatorInviteHint')}</Text>
+          ) : null}
 
           <Input
             label={tx('auth.waitlist.referral')}
@@ -700,6 +806,10 @@ const styles = StyleSheet.create({
   },
   referralInput: {
     marginTop: theme.spacing.md,
+  },
+  inviteHint: {
+    ...theme.typography.footnote,
+    marginTop: theme.spacing.xs,
   },
   termsBlock: {
     marginTop: theme.spacing.md,

@@ -11,9 +11,17 @@
  * - onboarding creator   → POST /api/onboarding/creator/state + PUT /api/social-accounts
  * - foto                 → POST /api/upload/cloudinary
  * - struttura host       → POST /api/properties/create (solo ruolo host, prima di /complete)
+ * - fine onboarding host → POST /api/onboarding/host/complete (termini + richiesta di revisione)
+ * - invio jolly          → POST /api/onboarding/jolly/submit
+ * - ruoli consentiti     → GET /api/onboarding/allowed-roles (sostituisce /api/waitlist/role)
+ * - preferenze KOL&BED   → GET/PUT /api/host/kol-bed-preferences (solo host)
+ *
+ * Le route nuove rispondono agli errori con `{ error: { code, message, missing? } }`:
+ * ApiError.message contiene già il messaggio; codice e `missing` con getApiErrorCode /
+ * getApiErrorMissing.
  */
 
-import { apiFetch, apiGet, apiPost } from './api';
+import { apiFetch, apiGet, apiPost, isApiError } from './api';
 
 /** Ruoli che l'utente può scegliere nell'onboarding (validRoles di /api/onboarding/set-role). */
 export type OnboardingRole = 'traveler' | 'host' | 'creator' | 'jolly';
@@ -105,6 +113,85 @@ export interface CreatedProperty {
   price_per_night?: number | null;
   media_approval_status?: string | null;
   [key: string]: unknown;
+}
+
+/** Esito delle route di completamento: in revisione admin oppure già attivo. */
+export type OnboardingReviewStatus = 'in_review' | 'active';
+
+/** Body di POST /api/onboarding/host/complete (client: 'ios' lo aggiunge il service). */
+export interface HostCompleteInput {
+  /** Accettazione di termini, privacy e termini host (obbligatoria: senza → 400 missing ['acceptTerms']) */
+  acceptTerms: true;
+  /** Link del sito della struttura / canali (chiave → URL), riportati nell'e-mail di riepilogo */
+  websiteDetails?: Record<string, string>;
+  /** Link social dell'host (chiave → URL), uniti a websiteDetails */
+  socialLinks?: Record<string, string>;
+  /** Default 'nomadiqe_commission_5' (entrambe le scelte sono commissione 5%) */
+  source?: 'nomadiqe_commission_5' | 'has_site_commission_5';
+  hasWebsiteChoice?: 'yes' | 'no';
+}
+
+/** Risposta di GET /api/onboarding/allowed-roles (solo per l'e-mail dell'utente loggato). */
+export interface AllowedRolesResponse {
+  /** Ruolo approvato in waitlist (null se nessuna richiesta approvata) */
+  approvedRole: OnboardingRole | null;
+  /** Stato della richiesta waitlist (pending | approved | rejected | null) */
+  status: string | null;
+  hasWaitlistRow: boolean;
+  /** Ruoli che l'utente può scegliere ora (traveler sempre) */
+  allowed: OnboardingRole[];
+  /** Ruolo richiesto in waitlist, qualunque sia lo stato */
+  requestedRole?: string | null;
+}
+
+/**
+ * Riga di host_kol_bed_preferences (GET) / campi salvabili (PUT). Il server accetta solo i campi
+ * della sua allow-list (un campo sconosciuto → 400) e imposta host_id / updated_at.
+ */
+export interface HostKolbedPreferences {
+  free_stay_nights?: number | null;
+  promotion_types?: string[] | null;
+  required_social_platforms?: string[] | null;
+  additional_requirements?: string | null;
+  nights_per_collaboration?: number | null;
+  required_videos?: number | null;
+  required_posts?: number | null;
+  required_stories?: number | null;
+  /** Mesi 1-12 */
+  kol_bed_months?: number[] | null;
+  influencer_type?: string | null;
+  preferred_niche?: string | null;
+  /** Minimo 100 */
+  min_followers?: number | null;
+  preferred_platforms?: string[] | null;
+  website_sponsorship?: boolean | null;
+  website_url?: string | null;
+  kolbed_tier?: string | null;
+  preferred_niches?: string[] | null;
+  structure_type?: string | null;
+  paid_collaboration?: boolean | null;
+  structure_type_justification?: string | null;
+  creator_tier_deliverables?: unknown;
+  estimated_collab_night_revenue?: number | null;
+  potential_jollies_notes?: string | null;
+  host_collaboration_social?: string | null;
+  [key: string]: unknown;
+}
+
+/** Codice dell'errore delle route con envelope `{ error: { code } }` (es. 'conflict', 'forbidden'). */
+export function getApiErrorCode(err: unknown): string | undefined {
+  if (!isApiError(err)) return undefined;
+  if (err.code) return err.code;
+  const inner = (err.data as { error?: { code?: unknown } } | null | undefined)?.error;
+  return inner && typeof inner.code === 'string' ? inner.code : undefined;
+}
+
+/** Requisiti mancanti segnalati dal server (es. ['property'], ['first_service'], ['acceptTerms']). */
+export function getApiErrorMissing(err: unknown): string[] {
+  if (!isApiError(err)) return [];
+  const missing: unknown = (err.data as { error?: { missing?: unknown } } | null | undefined)?.error?.missing;
+  if (!Array.isArray(missing)) return [];
+  return missing.filter((m: unknown): m is string => typeof m === 'string');
 }
 
 function guessImageMime(uri: string, mimeType?: string | null): { ext: string; mime: string } {
@@ -253,6 +340,72 @@ export class OnboardingService {
     const res = await apiPost<{ data?: CreatedProperty }>('/api/properties/create', payload, { timeoutMs: 60000 });
     if (!res?.data?.id) throw new Error('Creazione struttura non riuscita');
     return res.data;
+  }
+
+  /**
+   * Chiude l'onboarding host (POST /api/onboarding/host/complete): registra l'accettazione dei
+   * termini, imposta il piano a commissione se vuoto, onboarding_completed e apre la richiesta di
+   * revisione (e-mail di riepilogo inviata dal server). Serve il ruolo host e almeno una struttura
+   * (409 missing ['property']). → 'in_review' finché l'admin non abilita la dashboard.
+   */
+  static async completeHost(input: HostCompleteInput): Promise<{ status: OnboardingReviewStatus }> {
+    const res = await apiPost<{ status?: OnboardingReviewStatus }>(
+      '/api/onboarding/host/complete',
+      { ...input, client: 'ios' },
+      { timeoutMs: 60000 }
+    );
+    return { status: res?.status === 'active' ? 'active' : 'in_review' };
+  }
+
+  /**
+   * Invia l'onboarding jolly in revisione (POST /api/onboarding/jolly/submit). Serve il ruolo jolly
+   * e, se richiesto dalle impostazioni, almeno un servizio pubblicato (409 missing ['first_service']).
+   */
+  static async submitJolly(): Promise<{ status: OnboardingReviewStatus }> {
+    const res = await apiPost<{ status?: OnboardingReviewStatus }>('/api/onboarding/jolly/submit', {}, { timeoutMs: 60000 });
+    return { status: res?.status === 'active' ? 'active' : 'in_review' };
+  }
+
+  /** Ruoli che l'utente loggato può scegliere (waitlist approvata; traveler sempre). */
+  static async getAllowedRoles(): Promise<AllowedRolesResponse> {
+    const res = await apiGet<Record<string, unknown> | null>('/api/onboarding/allowed-roles');
+    const data: Record<string, unknown> = res ?? {};
+    const rawAllowed: unknown = data.allowed;
+    const allowed: OnboardingRole[] = Array.isArray(rawAllowed) ? rawAllowed.filter(isOnboardingRole) : [];
+    const approvedRole: unknown = data.approvedRole;
+    const status: unknown = data.status;
+    const requestedRole: unknown = data.requestedRole;
+    return {
+      approvedRole: isOnboardingRole(approvedRole) ? approvedRole : null,
+      status: typeof status === 'string' ? status : null,
+      hasWaitlistRow: data.hasWaitlistRow === true,
+      allowed: allowed.length > 0 ? allowed : ['traveler'],
+      requestedRole: typeof requestedRole === 'string' ? requestedRole : null,
+    };
+  }
+
+  /** Preferenze KOL&BED dell'host loggato (null se mai salvate). Solo ruolo host. */
+  static async getHostKolbedPreferences(): Promise<HostKolbedPreferences | null> {
+    const res = await apiGet<{ preferences?: HostKolbedPreferences | null }>('/api/host/kol-bed-preferences');
+    return res?.preferences ?? null;
+  }
+
+  /**
+   * Salva (upsert) le preferenze KOL&BED dell'host (PUT /api/host/kol-bed-preferences).
+   * Inviare solo i campi da modificare; restituisce la riga salvata.
+   */
+  static async saveHostKolbedPreferences(p: HostKolbedPreferences): Promise<HostKolbedPreferences | null> {
+    const body: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(p)) {
+      if (value !== undefined && key !== 'host_id' && key !== 'id' && key !== 'created_at' && key !== 'updated_at') {
+        body[key] = value;
+      }
+    }
+    const res = await apiFetch<{ preferences?: HostKolbedPreferences | null }>('/api/host/kol-bed-preferences', {
+      method: 'PUT',
+      body,
+    });
+    return res?.preferences ?? null;
   }
 }
 
