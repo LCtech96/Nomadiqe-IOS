@@ -6,6 +6,7 @@ import type { NavigatorScreenParams } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
 import type { UserRole } from './user';
+import type { RevenueExploreRouteParams, RevenueHomeRouteParams, RevenueProfileRouteParams } from './navigation.revenue';
 
 // Auth Stack
 export type AuthStackParamList = {
@@ -56,7 +57,7 @@ export type HomeStackParamList = {
   Comments: { postId: string };
   /** "Scrivi" dal profilo pubblico aperto dal feed (screens/messages/ConversationScreen) */
   Conversation: { recipientId: string; recipientName: string };
-};
+} & RevenueHomeRouteParams;
 
 // Explore Stack
 export type ExploreStackParamList = {
@@ -67,7 +68,7 @@ export type ExploreStackParamList = {
   BookingRequest: { propertyId: string; refSlug?: string };
   UserProfile: { userId: string };
   Filters: undefined;
-};
+} & RevenueExploreRouteParams;
 
 export type ExploreScreenProps<T extends keyof ExploreStackParamList> = 
   NativeStackScreenProps<ExploreStackParamList, T>;
@@ -150,7 +151,7 @@ export type ProfileStackParamList = {
    * autoStart = notifica "Pagamenti approvati" (/profile?stripe=setup): la configurazione parte da sola.
    */
   AccountPayouts: { autoStart?: boolean } | undefined;
-} & AdminStackParamList;
+} & AdminStackParamList & RevenueProfileRouteParams;
 
 /**
  * Pannello admin nativo (screens/admin): stesse sezioni del pannello del sito (/admin-panel),

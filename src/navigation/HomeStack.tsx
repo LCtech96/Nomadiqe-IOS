@@ -17,6 +17,7 @@ import CommentsScreen from '../screens/home/CommentsScreen';
 import PostDetailScreen from '../screens/home/PostDetailScreen';
 import ViewUserProfileScreen from '../screens/profile/ViewUserProfileScreen';
 import ConversationScreen from '../screens/messages/ConversationScreen';
+import { renderRevenueRoutes } from './revenueRoutes';
 
 const Stack = createNativeStackNavigator<HomeStackParamList>();
 
@@ -47,6 +48,7 @@ export function HomeStack() {
       <Stack.Screen name="Comments" component={CommentsScreen} />
       <Stack.Screen name="UserProfile" component={UserProfileScreen} />
       <Stack.Screen name="Conversation" component={HomeConversationScreen} />
+      {renderRevenueRoutes(Stack, 'Home')}
     </Stack.Navigator>
   );
 }

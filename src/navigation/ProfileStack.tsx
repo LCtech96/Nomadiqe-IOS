@@ -45,6 +45,7 @@
 import React from 'react';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { ProfileStackParamList } from '../types/navigation';
+import { renderRevenueRoutes } from './revenueRoutes';
 
 import ProfileScreen from '../screens/profile/ProfileScreen';
 import DashboardScreen from '../screens/profile/DashboardScreen';
@@ -221,6 +222,7 @@ export function ProfileStack() {
       <Stack.Screen name="AdminBlog" component={AdminBlogScreen} />
       <Stack.Screen name="AdminResendEvents" component={AdminResendEventsScreen} />
       <Stack.Screen name="AdminDebugEmail" component={AdminDebugEmailScreen} />
+      {renderRevenueRoutes(Stack, 'Profile')}
     </Stack.Navigator>
   );
 }

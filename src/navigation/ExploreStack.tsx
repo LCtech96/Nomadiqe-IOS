@@ -12,6 +12,7 @@ import ExploreMapScreen from '../screens/explore/ExploreMapScreen';
 import PropertyDetailScreen from '../screens/property/PropertyDetailScreen';
 import BookingRequestScreen from '../screens/bookings/BookingRequestScreen';
 import ViewUserProfileScreen from '../screens/profile/ViewUserProfileScreen';
+import { renderRevenueRoutes } from './revenueRoutes';
 
 const Stack = createNativeStackNavigator<ExploreStackParamList>();
 
@@ -38,6 +39,7 @@ export function ExploreStack() {
       <Stack.Screen name="PropertyDetail" component={PropertyDetailScreen} options={{ gestureEnabled: true }} />
       <Stack.Screen name="BookingRequest" component={BookingRequestScreen} />
       <Stack.Screen name="UserProfile" component={HostProfileScreen} />
+      {renderRevenueRoutes(Stack, 'Explore')}
     </Stack.Navigator>
   );
 }
