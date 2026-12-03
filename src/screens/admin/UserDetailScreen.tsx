@@ -8,7 +8,7 @@
  *
  * API usate:
  *  - GET    /api/admin/user-details/{userId} → profilo completo, strutture, preferenze KOL&BED,
- *    offerta sito, ultima richiesta di sblocco, onboarding creator, social, analytics inserite.
+ *    ultima richiesta di sblocco, onboarding creator, social, analytics inserite.
  *  - PATCH  /api/admin/users { userId, features } → toggle funzione per ruolo.
  *  - PATCH  /api/admin/users { userId, structureLevel } → livello struttura host.
  *  - POST   /api/payment-activation/approve { requestId, userId } → sblocco host (+ email).
@@ -151,12 +151,6 @@ interface HostPrefs {
   [key: string]: unknown;
 }
 
-interface WebsiteOffer {
-  notes?: string | null;
-  status?: string | null;
-  updated_at?: string | null;
-}
-
 interface PaymentRequest {
   id: string;
   status?: string | null;
@@ -187,7 +181,6 @@ interface UserDetails {
   profile: FullProfile | null;
   properties: PropertyRow[];
   hostPrefs: HostPrefs | null;
-  websiteOffer: WebsiteOffer | null;
   paymentRequest: PaymentRequest | null;
   creatorOnboarding: CreatorOnboarding | null;
   socialAccounts: SocialAccount[];
@@ -198,7 +191,6 @@ type RawDetails = {
   profile?: FullProfile | null;
   properties?: unknown;
   hostPrefs?: HostPrefs | null;
-  websiteOffer?: WebsiteOffer | null;
   paymentRequest?: PaymentRequest | null;
   creatorOnboarding?: CreatorOnboarding | null;
   socialAccounts?: unknown;
@@ -210,7 +202,6 @@ function normalizeDetails(res: RawDetails | null | undefined): UserDetails {
     profile: res?.profile ?? null,
     properties: asArray<PropertyRow>(res?.properties),
     hostPrefs: res?.hostPrefs ?? null,
-    websiteOffer: res?.websiteOffer ?? null,
     paymentRequest: res?.paymentRequest ?? null,
     creatorOnboarding: res?.creatorOnboarding ?? null,
     socialAccounts: asArray<SocialAccount>(res?.socialAccounts),
@@ -268,32 +259,6 @@ function tierLabel(k?: string | null): string | null {
 function structureTypeLabel(k?: string | null): string | null {
   if (!k) return null;
   return STRUCTURE_LABELS[k] ?? k;
-}
-
-interface WebsiteNotes {
-  source?: string;
-  offerChoice?: string;
-  websiteDetails?: { website_url?: string; instagram?: string };
-}
-
-function parseWebsiteNotes(notes?: string | null): WebsiteNotes | null {
-  if (!notes) return null;
-  try {
-    const parsed: unknown = JSON.parse(notes);
-    return parsed && typeof parsed === 'object' ? (parsed as WebsiteNotes) : null;
-  } catch {
-    return null;
-  }
-}
-
-function websiteChoiceLabel(n: WebsiteNotes | null): string | null {
-  if (!n) return null;
-  if (n.source === 'has_site') return 'Ha già un sito';
-  if (n.source === 'not_interested' || n.source === 'offer_no_thanks') return 'Non interessato';
-  if (n.source === 'learn_more') return 'Vuole saperne di più';
-  if (n.offerChoice === 'not_interested') return 'Non interessato';
-  if (n.offerChoice === 'learn_more') return 'Vuole saperne di più';
-  return null;
 }
 
 function joinList(value: unknown): string | null {
@@ -939,29 +904,6 @@ export default function UserDetailScreen({ navigation, route }: AdminRouteProps<
     </AdminSection>
   );
 
-  const renderWebsite = (offer: WebsiteOffer) => {
-    const notes = parseWebsiteNotes(offer.notes);
-    const site = notes?.websiteDetails?.website_url;
-    const instagram = notes?.websiteDetails?.instagram;
-    return (
-      <AdminSection title="Sito / Pagamenti" icon="globe-outline">
-        <AdminRow label="Scelta" value={websiteChoiceLabel(notes)} />
-        {offer.status ? <AdminRow label="Stato richiesta" value={<AdminBadge status={offer.status} />} /> : null}
-        {site ? (
-          <AdminRow
-            label="Sito"
-            value={site}
-            onPress={() => {
-              void openInBrowser(ensureHttp(site));
-            }}
-          />
-        ) : null}
-        {instagram ? <AdminRow label="Instagram" value={instagram} copyable /> : null}
-        <AdminRow label="Aggiornato il" value={formatAdminDateTime(offer.updated_at)} last />
-      </AdminSection>
-    );
-  };
-
   const renderCreatorVerification = (prof: FullProfile, d: UserDetails) => {
     const verified = !!prof.creator_verified_at;
     return (
@@ -1267,7 +1209,6 @@ export default function UserDetailScreen({ navigation, route }: AdminRouteProps<
         {renderKolBedAccess(profile)}
         {isHost ? renderProperties(details, profile) : null}
         {isHost && details.hostPrefs ? renderHostPrefs(details.hostPrefs) : null}
-        {isHost && details.websiteOffer ? renderWebsite(details.websiteOffer) : null}
         {isCreator ? renderCreatorSteps(profile) : null}
         {isCreator ? renderCreatorMedia(profile, details) : null}
         {renderActions(profile)}

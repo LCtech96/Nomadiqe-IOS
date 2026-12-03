@@ -5,7 +5,7 @@
  *  - GET  /api/admin/payment-activation → tutte le richieste (pending, approved,
  *    rejected, not_interested) con nome e username dell'utente.
  *  - GET  /api/admin/payment-activation/details/{userId} → dettagli onboarding host
- *    (profilo, residenza, strutture, preferenze KOL&BED, note dello step sito web).
+ *    (profilo, residenza, strutture, preferenze KOL&BED).
  *  - POST /api/payment-activation/approve { requestId } → "Sblocca host" (email all'utente).
  *  - POST /api/admin/payment-activation/revoke { userId } → revoca dello sblocco.
  * Differenza dal sito: "Sblocca" è disponibile anche per le richieste rifiutate /
@@ -111,7 +111,6 @@ interface PaymentDetails {
   profile: PaymentDetailsProfile | null;
   properties: PaymentDetailsProperty[];
   preferences: PaymentDetailsPreferences | null;
-  website_offer_request: { notes: string | null; status: string | null; updated_at: string | null } | null;
 }
 
 type PaymentFilter = 'pending' | 'approved' | 'other' | 'all';
@@ -215,7 +214,6 @@ export default function PaymentActivationScreen({ navigation }: AdminRouteProps<
         profile: res?.profile ?? null,
         properties: asArray<PaymentDetailsProperty>(res?.properties),
         preferences: res?.preferences ?? null,
-        website_offer_request: res?.website_offer_request ?? null,
       });
     } catch (err) {
       if (!mounted.current || id !== detailsReq.current) return;
@@ -373,7 +371,6 @@ export default function PaymentActivationScreen({ navigation }: AdminRouteProps<
     if (!details) return null;
     const prof = details.profile;
     const prefs = details.preferences;
-    const offer = details.website_offer_request;
     const properties = details.properties;
     const residence = [prof?.residence_address, prof?.residence_city, prof?.residence_country]
       .filter((x) => !!x && String(x).trim())
@@ -453,21 +450,6 @@ export default function PaymentActivationScreen({ navigation }: AdminRouteProps<
           ) : (
             <Text style={[styles.emptyText, { color: p.secondary }]}>Nessuna preferenza salvata.</Text>
           )}
-        </AdminSection>
-
-        <AdminSection
-          title="Dati step sito web"
-          icon="globe-outline"
-          right={offer?.status ? <AdminBadge status={offer.status} /> : undefined}
-        >
-          <Text style={[styles.notes, { color: offer?.notes ? p.text : p.secondary }]} selectable>
-            {offer?.notes || 'Nessuna nota disponibile'}
-          </Text>
-          {offer?.updated_at ? (
-            <Text style={[styles.notesMeta, { color: p.tertiary }]}>
-              Aggiornato il {formatAdminDateTime(offer.updated_at)}
-            </Text>
-          ) : null}
         </AdminSection>
       </>
     );
@@ -574,8 +556,6 @@ const styles = StyleSheet.create({
     paddingBottom: theme.spacing.md,
   },
   emptyText: { ...theme.typography.footnote },
-  notes: { ...theme.typography.subheadline },
-  notesMeta: { ...theme.typography.caption1, marginTop: 6 },
   sheetStatus: {
     flexDirection: 'row',
     alignItems: 'center',
