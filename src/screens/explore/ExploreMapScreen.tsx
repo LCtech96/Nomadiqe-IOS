@@ -9,6 +9,8 @@
  * - Le strutture senza coordinate valide compaiono solo nell'elenco.
  * - Solo strutture approvate e con foto (ExploreService.getExploreProperties → isExplorePropertyPublic).
  * - Mappa: sopra il prezzo di ogni struttura c'è una piccola card con la prima foto (PropertyMapMarker).
+ * - Tocco su un segnaposto: anteprima in basso con le foto scorrevoli (PreviewCarousel); un tocco
+ *   sulla foto o sui dati apre la scheda completa.
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -23,6 +25,9 @@ import {
   ActivityIndicator,
   Keyboard,
   Image as RNImage,
+  type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -82,11 +87,11 @@ function regionFor(points: Array<{ latitude: number; longitude: number }>): Regi
 }
 
 /** Dimensioni del segnaposto in mappa: card foto sopra il cartellino del prezzo. */
-const MARKER_CARD_WIDTH = 116;
-const MARKER_PHOTO_HEIGHT = 72;
-const MARKER_CARD_PADDING = 3;
-const MARKER_GAP = 4;
-const MARKER_PRICE_HEIGHT = 26;
+const MARKER_CARD_WIDTH = 92;
+const MARKER_PHOTO_HEIGHT = 56;
+const MARKER_CARD_PADDING = 2;
+const MARKER_GAP = 3;
+const MARKER_PRICE_HEIGHT = 22;
 const MARKER_TOTAL_HEIGHT = MARKER_PHOTO_HEIGHT + MARKER_CARD_PADDING * 2 + MARKER_GAP + MARKER_PRICE_HEIGHT;
 
 interface PropertyMapMarkerProps {
@@ -152,7 +157,7 @@ const PropertyMapMarker = React.memo(function PropertyMapMarker({
               : { backgroundColor: cardBg, borderColor: separatorColor },
           ]}
         >
-          <Text style={[styles.priceTagText, { color: isSelected ? '#FFFFFF' : textColor }]}>
+          <Text style={[styles.priceTagText, styles.markerPriceText, { color: isSelected ? '#FFFFFF' : textColor }]}>
             {price > 0 ? formatEuro(price) : 'Vedi'}
           </Text>
         </View>
@@ -160,6 +165,99 @@ const PropertyMapMarker = React.memo(function PropertyMapMarker({
     </Marker>
   );
 });
+
+/** Altezza delle foto nell'anteprima in basso. */
+const PREVIEW_IMAGE_HEIGHT = 150;
+/** Oltre questo numero di foto i pallini lasciano il posto al solo contatore. */
+const PREVIEW_MAX_DOTS = 8;
+
+interface PreviewCarouselProps {
+  images: string[];
+  name: string;
+  placeholderBg: string;
+  placeholderColor: string;
+  onOpen: () => void;
+}
+
+/**
+ * Foto della struttura selezionata, scorrevoli in orizzontale (una per pagina) senza aprire la
+ * scheda. Un tocco su una foto apre la scheda completa. La larghezza della pagina è quella della
+ * card, misurata con onLayout.
+ */
+function PreviewCarousel({ images, name, placeholderBg, placeholderColor, onOpen }: PreviewCarouselProps) {
+  const [width, setWidth] = useState(0);
+  const [index, setIndex] = useState(0);
+
+  const onLayout = useCallback((e: LayoutChangeEvent) => {
+    const w = Math.round(e.nativeEvent.layout.width);
+    setWidth((prev) => (prev === w ? prev : w));
+  }, []);
+
+  const onMomentumScrollEnd = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      if (width <= 0) return;
+      const next = Math.round(e.nativeEvent.contentOffset.x / width);
+      setIndex(Math.max(0, Math.min(images.length - 1, next)));
+    },
+    [width, images.length]
+  );
+
+  if (images.length === 0) {
+    return (
+      <TouchableOpacity activeOpacity={0.9} onPress={onOpen} accessibilityRole="button" accessibilityLabel={`Apri ${name}`}>
+        <View style={[styles.previewCarousel, styles.imagePlaceholder, { backgroundColor: placeholderBg }]}>
+          <Ionicons name="home-outline" size={28} color={placeholderColor} />
+        </View>
+      </TouchableOpacity>
+    );
+  }
+
+  return (
+    <View style={[styles.previewCarousel, { backgroundColor: placeholderBg }]} onLayout={onLayout}>
+      {width > 0 && (
+        <FlatList
+          data={images}
+          keyExtractor={(uri, i) => `${i}-${uri}`}
+          horizontal
+          pagingEnabled
+          bounces={images.length > 1}
+          showsHorizontalScrollIndicator={false}
+          onMomentumScrollEnd={onMomentumScrollEnd}
+          getItemLayout={(_, i) => ({ length: width, offset: width * i, index: i })}
+          initialNumToRender={2}
+          maxToRenderPerBatch={2}
+          windowSize={3}
+          renderItem={({ item, index: i }) => (
+            <TouchableOpacity
+              activeOpacity={0.9}
+              onPress={onOpen}
+              accessibilityRole="button"
+              accessibilityLabel={`Apri ${name}, foto ${i + 1} di ${images.length}`}
+            >
+              <Image source={{ uri: item }} style={{ width, height: PREVIEW_IMAGE_HEIGHT }} contentFit="cover" transition={150} />
+            </TouchableOpacity>
+          )}
+        />
+      )}
+      {images.length > 1 && (
+        <>
+          {images.length <= PREVIEW_MAX_DOTS && (
+            <View style={styles.previewDots} pointerEvents="none">
+              {images.map((uri, i) => (
+                <View key={`${i}-${uri}`} style={[styles.previewDot, i === index && styles.previewDotActive]} />
+              ))}
+            </View>
+          )}
+          <View style={styles.previewCounter} pointerEvents="none">
+            <Text style={styles.previewCounterText}>
+              {index + 1}/{images.length}
+            </Text>
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
 
 function matchesQuery(p: ExploreProperty, q: string): boolean {
   if (!q) return true;
@@ -492,49 +590,50 @@ export default function ExploreMapScreen({ navigation }: ExploreScreenProps<'Exp
               </View>
             )}
 
-            {/* Anteprima della struttura selezionata */}
+            {/* Anteprima della struttura selezionata: foto scorrevoli, tocco per aprire la scheda */}
             {selected && (
-              <TouchableOpacity
-                activeOpacity={0.9}
-                style={styles.previewWrap}
-                onPress={() => openProperty(selected.id)}
-                accessibilityRole="button"
-                accessibilityLabel={`Apri ${selected.name}`}
-              >
+              <View style={styles.previewWrap}>
                 <Card padding={false} style={styles.previewCard}>
-                  {selected.images[0] ? (
-                    <Image source={{ uri: selected.images[0] }} style={styles.previewImage} contentFit="cover" transition={150} />
-                  ) : (
-                    <View style={[styles.previewImage, styles.imagePlaceholder, { backgroundColor: colors.fill }]}>
-                      <Ionicons name="home-outline" size={28} color={colors.secondary} />
-                    </View>
-                  )}
-                  <View style={styles.previewInfo}>
-                    <Text style={[styles.previewTitle, { color: colors.text }]} numberOfLines={2}>
+                  <PreviewCarousel
+                    key={selected.id}
+                    images={selected.images}
+                    name={selected.name || 'Struttura'}
+                    placeholderBg={colors.fill}
+                    placeholderColor={colors.secondary}
+                    onOpen={() => openProperty(selected.id)}
+                  />
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => openProperty(selected.id)}
+                    style={styles.previewInfo}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Apri ${selected.name || 'struttura'}`}
+                  >
+                    <Text style={[styles.previewTitle, { color: colors.text }]} numberOfLines={1}>
                       {selected.name || 'Struttura'}
                     </Text>
-                    {!!locationText(selected) && (
-                      <Text style={[styles.previewMeta, { color: colors.secondary }]} numberOfLines={1}>
+                    <View style={styles.previewInfoRow}>
+                      <Text style={[styles.previewMeta, styles.previewLocation, { color: colors.secondary }]} numberOfLines={1}>
                         {locationText(selected)}
                       </Text>
-                    )}
-                    {displayPrice(selected) > 0 && (
-                      <Text style={styles.previewPrice}>
-                        {formatEuro(displayPrice(selected))}
-                        <Text style={[styles.previewMeta, { color: colors.secondary }]}> / notte</Text>
-                      </Text>
-                    )}
-                  </View>
+                      {displayPrice(selected) > 0 && (
+                        <Text style={styles.previewPrice}>
+                          {formatEuro(displayPrice(selected))}
+                          <Text style={[styles.previewMeta, { color: colors.secondary }]}> / notte</Text>
+                        </Text>
+                      )}
+                    </View>
+                  </TouchableOpacity>
                   <TouchableOpacity
                     onPress={() => setSelectedId(null)}
                     hitSlop={10}
                     style={styles.previewClose}
                     accessibilityLabel="Chiudi anteprima"
                   >
-                    <Ionicons name="close" size={18} color={colors.secondary} />
+                    <Ionicons name="close" size={16} color="#FFFFFF" />
                   </TouchableOpacity>
                 </Card>
-              </TouchableOpacity>
+              </View>
             )}
           </>
         )}
@@ -668,7 +767,7 @@ const styles = StyleSheet.create({
   markerCard: {
     width: MARKER_CARD_WIDTH,
     padding: MARKER_CARD_PADDING,
-    borderRadius: 12,
+    borderRadius: 10,
     borderWidth: 1.5,
     shadowColor: '#000',
     shadowOpacity: 0.2,
@@ -678,7 +777,7 @@ const styles = StyleSheet.create({
   markerPhoto: {
     width: MARKER_CARD_WIDTH - MARKER_CARD_PADDING * 2 - 3,
     height: MARKER_PHOTO_HEIGHT,
-    borderRadius: 9,
+    borderRadius: 8,
     backgroundColor: '#8E8E93',
   },
   markerPriceTag: {
@@ -686,6 +785,12 @@ const styles = StyleSheet.create({
     height: MARKER_PRICE_HEIGHT,
     justifyContent: 'center',
     paddingVertical: 0,
+    paddingHorizontal: 8,
+    borderRadius: 11,
+  },
+  markerPriceText: {
+    ...theme.typography.caption1,
+    fontWeight: '700',
   },
   priceTagText: {
     ...theme.typography.footnote,
@@ -770,19 +875,53 @@ const styles = StyleSheet.create({
     bottom: theme.spacing.lg,
   },
   previewCard: {
-    flexDirection: 'row',
     overflow: 'hidden',
   },
-  previewImage: {
-    width: 104,
-    height: 104,
+  previewCarousel: {
+    width: '100%',
+    height: PREVIEW_IMAGE_HEIGHT,
+  },
+  previewDots: {
+    position: 'absolute',
+    bottom: 8,
+    left: 0,
+    right: 0,
+    flexDirection: 'row',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  previewDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: 'rgba(255,255,255,0.55)',
+  },
+  previewDotActive: {
+    backgroundColor: '#FFFFFF',
+  },
+  previewCounter: {
+    position: 'absolute',
+    bottom: 8,
+    right: 10,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 9,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+  },
+  previewCounterText: {
+    ...theme.typography.caption2,
+    fontWeight: '600',
+    color: '#FFFFFF',
   },
   previewInfo: {
-    flex: 1,
-    padding: theme.spacing.md,
-    paddingRight: 32,
-    justifyContent: 'center',
+    paddingHorizontal: theme.spacing.md,
+    paddingVertical: theme.spacing.sm,
     gap: 2,
+  },
+  previewInfoRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: theme.spacing.sm,
   },
   previewTitle: {
     ...theme.typography.headline,
@@ -791,16 +930,24 @@ const styles = StyleSheet.create({
     ...theme.typography.footnote,
     fontWeight: '400',
   },
+  previewLocation: {
+    flex: 1,
+  },
   previewPrice: {
     ...theme.typography.subheadline,
     fontWeight: '700',
     color: theme.colors.primary.blue,
-    marginTop: 2,
   },
   previewClose: {
     position: 'absolute',
     top: 8,
     right: 8,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.5)',
   },
 
   // Elenco
