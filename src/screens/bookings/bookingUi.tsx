@@ -60,7 +60,7 @@ export function ScreenHeader({
   );
 }
 
-type Tone = 'success' | 'warning' | 'error' | 'neutral' | 'info';
+export type Tone = 'success' | 'warning' | 'error' | 'neutral' | 'info';
 
 const TONE_COLORS: Record<Tone, string> = {
   success: theme.colors.success,

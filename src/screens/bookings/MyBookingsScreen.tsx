@@ -7,6 +7,8 @@
  * Dall'app si prenota solo con una richiesta all'host (come il sito per gli utenti registrati).
  * Trascinando verso il basso si collegano anche eventuali prenotazioni pagate come ospite sul
  * sito con la stessa email verificata (POST /api/booking/link-guest) prima di ricaricare.
+ * Soggiorni a pagamento (P3): stato con pagamento, totale del server, badge "Da pagare" con
+ * scadenza e pulsante "Paga ora" (PayNowBanner compatto → foglio di pagamento).
  */
 
 import React, { useCallback, useRef, useState } from 'react';
@@ -17,11 +19,15 @@ import { useFocusEffect } from '@react-navigation/native';
 
 import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
+import { PayNowBanner } from '../../components/bookings/PayNowBanner';
+import { formatEuroCents, useRevenueI18n } from '../../i18n/revenue';
 import {
   BookingsService,
+  bookingGuestTotalCents,
   countNights,
   formatDateIt,
-  formatEuro,
+  isBookingUnpaid,
+  requestGuestTotalCents,
   todayIso,
   type Booking,
   type BookingRequestMessage,
@@ -33,15 +39,16 @@ import {
   ScreenHeader,
   SectionTitle,
   StatusPill,
-  bookingStatusInfo,
   bookingStyles,
   requestStatusInfo,
   useBookingPalette,
 } from './bookingUi';
+import { stayStatusInfo } from './stayUi';
 
 export default function MyBookingsScreen({ navigation }: ProfileScreenProps<'MyBookings'>) {
   const { user } = useAuth();
   const p = useBookingPalette();
+  const { locale, t } = useRevenueI18n();
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [requests, setRequests] = useState<BookingRequestMessage[]>([]);
   const [loading, setLoading] = useState(true);
@@ -105,40 +112,46 @@ export default function MyBookingsScreen({ navigation }: ProfileScreenProps<'MyB
   };
 
   const renderBooking = (b: Booking) => {
-    const isPast = b.check_out < today;
-    const status = bookingStatusInfo(b.status, isPast);
+    const status = stayStatusInfo(b, t);
     const cover = b.property?.images?.[0];
-    const nights = countNights(b.check_in, b.check_out);
+    const nights = b.nights ?? countNights(b.check_in, b.check_out);
+    const unpaid = isBookingUnpaid(b);
     return (
-      <TouchableOpacity
-        key={b.id}
-        style={[bookingStyles.card, bookingStyles.cardRow, { backgroundColor: p.card }]}
-        onPress={() => navigation.navigate('BookingDetail', { bookingId: b.id })}
-        activeOpacity={0.75}
-      >
-        {cover ? (
-          <Image source={{ uri: cover }} style={bookingStyles.thumb} />
-        ) : (
-          <View style={[bookingStyles.thumb, bookingStyles.thumbPlaceholder]}>
-            <Ionicons name="home-outline" size={22} color={p.secondary} />
-          </View>
-        )}
-        <View style={bookingStyles.cardBody}>
-          <View style={bookingStyles.cardTopRow}>
-            <Text style={[bookingStyles.cardTitle, bookingStyles.flex1, { color: p.text }]} numberOfLines={1}>
-              {b.property?.name || 'Struttura'}
+      <View key={b.id} style={[bookingStyles.card, { backgroundColor: p.card }]}>
+        <TouchableOpacity
+          style={bookingStyles.cardRow}
+          onPress={() => navigation.navigate('BookingDetail', { bookingId: b.id })}
+          activeOpacity={0.75}
+        >
+          {cover ? (
+            <Image source={{ uri: cover }} style={bookingStyles.thumb} />
+          ) : (
+            <View style={[bookingStyles.thumb, bookingStyles.thumbPlaceholder]}>
+              <Ionicons name="home-outline" size={22} color={p.secondary} />
+            </View>
+          )}
+          <View style={bookingStyles.cardBody}>
+            <View style={bookingStyles.cardTopRow}>
+              <Text style={[bookingStyles.cardTitle, bookingStyles.flex1, { color: p.text }]} numberOfLines={1}>
+                {b.property?.name || 'Struttura'}
+              </Text>
+              <StatusPill label={status.label} tone={status.tone} />
+            </View>
+            <Text style={[bookingStyles.cardSubtitle, { color: p.secondary }]} numberOfLines={1}>
+              {formatDateIt(b.check_in)} → {formatDateIt(b.check_out)} ·{' '}
+              {nights === 1 ? t('stays.nightsOne') : t('stays.nightsMany', { count: nights })}
             </Text>
-            <StatusPill label={status.label} tone={status.tone} />
+            <Text style={[bookingStyles.cardMeta, { color: p.secondary }]} numberOfLines={1}>
+              {b.guests === 1 ? t('stays.guestsOne') : t('stays.guestsMany', { count: b.guests })} ·{' '}
+              {formatEuroCents(bookingGuestTotalCents(b), locale)}
+            </Text>
           </View>
-          <Text style={[bookingStyles.cardSubtitle, { color: p.secondary }]} numberOfLines={1}>
-            {formatDateIt(b.check_in)} → {formatDateIt(b.check_out)} · {nights} {nights === 1 ? 'notte' : 'notti'}
-          </Text>
-          <Text style={[bookingStyles.cardMeta, { color: p.secondary }]} numberOfLines={1}>
-            {b.guests} {b.guests === 1 ? 'ospite' : 'ospiti'} · {formatEuro(b.total_price)}
-          </Text>
-        </View>
-        <Ionicons name="chevron-forward" size={18} color={p.secondary} />
-      </TouchableOpacity>
+          <Ionicons name="chevron-forward" size={18} color={p.secondary} />
+        </TouchableOpacity>
+        {unpaid ? (
+          <PayNowBanner booking={b} viewerId={user?.id ?? null} compact onChanged={() => void load()} />
+        ) : null}
+      </View>
     );
   };
 
@@ -176,8 +189,9 @@ export default function MyBookingsScreen({ navigation }: ProfileScreenProps<'MyB
                     <StatusPill label={status.label} tone={status.tone} />
                   </View>
                   <Text style={[bookingStyles.cardSubtitle, { color: p.secondary }]}>
-                    {formatDateIt(r.data.check_in)} → {formatDateIt(r.data.check_out)} · {r.data.guests}{' '}
-                    {r.data.guests === 1 ? 'ospite' : 'ospiti'} · {formatEuro(r.data.total_price)}
+                    {formatDateIt(r.data.check_in)} → {formatDateIt(r.data.check_out)} ·{' '}
+                    {r.data.guests === 1 ? t('stays.guestsOne') : t('stays.guestsMany', { count: r.data.guests })} ·{' '}
+                    {formatEuroCents(requestGuestTotalCents(r.data), locale)}
                   </Text>
                   <Text style={[bookingStyles.cardMeta, { color: p.secondary }]}>
                     {r.status === 'pending'

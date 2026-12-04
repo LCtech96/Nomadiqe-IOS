@@ -9,6 +9,9 @@
  *   Rifiuta → motivo facoltativo (inviato via email all'ospite).
  * - "Prenotazioni": righe di `bookings` delle strutture dell'host (RLS proprietario).
  * - "Richieste gestite": ultime 20 accettate/rifiutate.
+ * P3 (inserimento minimo coordinato, SPEC §5.6): "Accetta" apre HostAcceptSheet (carta o bonifico,
+ * IBAN obbligatorio per il bonifico, avviso pagamenti non attivi); HostDuesCard in cima
+ * (commissioni da saldare → AccountHostDues); stato con pagamento (stayStatusInfo).
  */
 
 import React, { useCallback, useRef, useState } from 'react';
@@ -31,15 +34,20 @@ import { useFocusEffect } from '@react-navigation/native';
 
 import { Button } from '../../components/ui';
 import { StripePayoutsCard } from '../../components/payments/StripePayoutsCard';
+import { HostAcceptSheet } from '../../components/bookings/HostAcceptSheet';
+import { HostDuesCard } from '../../components/bookings/HostDuesCard';
+import { formatEuroCents, useRevenueI18n } from '../../i18n/revenue';
+import { stayStatusInfo } from './stayUi';
 import { useAuth } from '../../contexts/AuthContext';
 import type { PayoutStatus } from '../../services/jollyServices.service';
 import { theme } from '../../theme';
 import {
   BookingsService,
   bookingErrorMessage,
+  bookingGuestTotalCents,
   countNights,
   formatDateIt,
-  formatEuro,
+  requestGuestTotalCents,
   todayIso,
   type Booking,
   type BookingRequestMessage,
@@ -76,6 +84,9 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
   const [prompt, setPrompt] = useState<PromptState>(null);
   const [promptText, setPromptText] = useState('');
   const loadedOnce = useRef(false);
+  const { locale, t } = useRevenueI18n();
+  const [acceptFor, setAcceptFor] = useState<BookingRequestMessage | null>(null);
+  const [duesKey, setDuesKey] = useState(0);
 
   // Stripe Connect pronto (stesso controllo del sito; /api/profile/me restituisce anche stripe_account_id)
   const stripeAccountId = String((profile as { stripe_account_id?: string | null } | null)?.stripe_account_id ?? '');
@@ -126,6 +137,7 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
   const onRefresh = async () => {
     setRefreshing(true);
     if (!stripeReady) setPayoutsKey((k) => k + 1);
+    setDuesKey((k) => k + 1);
     await load();
     setRefreshing(false);
   };
@@ -165,20 +177,9 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
     }
   };
 
+  // P3: metodo (carta / bonifico), IBAN e avviso pagamenti nel foglio dedicato
   const handleAccept = (r: BookingRequestMessage) => {
-    if (stripeReady) {
-      Alert.alert(
-        'Accettare la richiesta?',
-        `${senderName(r)} riceverà il link per pagare ${formatEuro(r.data.total_price)}.`,
-        [
-          { text: 'Annulla', style: 'cancel' },
-          { text: 'Accetta', onPress: () => void doAccept(r) },
-        ]
-      );
-    } else {
-      setPromptText('');
-      setPrompt({ kind: 'iban', request: r });
-    }
+    setAcceptFor(r);
   };
 
   const handleReject = (r: BookingRequestMessage) => {
@@ -213,7 +214,7 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
   const past = bookings.filter((b) => b.check_out < today).slice(0, 30);
 
   const renderBooking = (b: Booking) => {
-    const status = bookingStatusInfo(b.status, b.check_out < today);
+    const status = b.payment_status !== null ? stayStatusInfo(b, t) : bookingStatusInfo(b.status, b.check_out < today);
     const guestName = b.traveler?.full_name || b.traveler?.username || 'Ospite';
     const nights = countNights(b.check_in, b.check_out);
     return (
@@ -234,7 +235,7 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
         </Text>
         <Text style={[bookingStyles.cardMeta, { color: p.secondary }]} numberOfLines={1}>
           {formatDateIt(b.check_in)} → {formatDateIt(b.check_out)} · {nights} {nights === 1 ? 'notte' : 'notti'} ·{' '}
-          {formatEuro(b.total_price)}
+          {formatEuroCents(bookingGuestTotalCents(b), locale)}
         </Text>
       </TouchableOpacity>
     );
@@ -250,11 +251,13 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
         contentContainerStyle={bookingStyles.scroll}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={theme.colors.primary.blue} />}
       >
+        <HostDuesCard refreshKey={duesKey} onOpen={() => navigation.navigate('AccountHostDues')} />
+
         {!stripeReady ? (
           <>
             <Notice icon="card-outline" tone="warning">
-              Pagamenti Stripe non attivi: accettando una richiesta la prenotazione viene confermata subito e puoi indicare
-              un IBAN per il bonifico. Configura i pagamenti qui sotto per incassare online.
+              Pagamenti online non attivi: puoi accettare le richieste con bonifico indicando il tuo IBAN (l'ospite
+              paga a te direttamente). Configura i pagamenti qui sotto per incassare online con carta.
             </Notice>
             {/* Stessa card della dashboard host del sito (Stripe Connect), direttamente nell'app */}
             <StripePayoutsCard
@@ -291,7 +294,10 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
                     <Detail label="Check-in" value={formatDateIt(r.data.check_in)} />
                     <Detail label="Check-out" value={formatDateIt(r.data.check_out)} />
                     <Detail label="Ospiti" value={String(r.data.guests)} />
-                    <Detail label={`Totale (${nights} ${nights === 1 ? 'notte' : 'notti'})`} value={formatEuro(r.data.total_price)} />
+                    <Detail
+                      label={`Totale (${nights} ${nights === 1 ? 'notte' : 'notti'})`}
+                      value={formatEuroCents(requestGuestTotalCents(r.data), locale)}
+                    />
                   </View>
                   <View style={bookingStyles.actionsRow}>
                     <Button
@@ -301,7 +307,7 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
                       loading={busy}
                       style={bookingStyles.flex1}
                     >
-                      {stripeReady ? 'Accetta e invia link' : 'Accetta'}
+                      Accetta
                     </Button>
                     <Button
                       size="sm"
@@ -414,6 +420,22 @@ export default function HostBookingsScreen({ navigation }: ProfileScreenProps<'H
           </View>
         </KeyboardAvoidingView>
       </Modal>
+
+      {/* P3: accettazione con scelta del metodo (carta / bonifico) */}
+      <HostAcceptSheet
+        visible={!!acceptFor}
+        request={acceptFor}
+        guestName={acceptFor ? senderName(acceptFor) : null}
+        onClose={() => setAcceptFor(null)}
+        onDone={() => {
+          setAcceptFor(null);
+          void load();
+        }}
+        onOpenPayouts={() => {
+          setAcceptFor(null);
+          navigation.navigate('AccountPayouts');
+        }}
+      />
     </SafeAreaView>
   );
 }

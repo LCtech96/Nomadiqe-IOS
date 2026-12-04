@@ -117,6 +117,37 @@ function normalizeDailyPricingRow(row: {
   return { date, status, price_cents: cents !== null && cents > 0 ? Math.round(cents) : null };
 }
 
+/**
+ * Notti prenotate dalla risposta di daily-pricing?includeBookings=1: intervalli in `bookings`,
+ * `bookedRanges` o `booked` ({ check_in, check_out } o { checkIn, checkOut }), check-out escluso.
+ * Solo le notti tra from e to (inclusi).
+ */
+function bookedNightsFromResponse(res: Record<string, unknown>, from: string, to: string): string[] {
+  const raw = Array.isArray(res.bookings)
+    ? res.bookings
+    : Array.isArray(res.bookedRanges)
+      ? res.bookedRanges
+      : Array.isArray(res.booked)
+        ? res.booked
+        : [];
+  const nights = new Set<string>();
+  for (const item of raw as unknown[]) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    const checkIn = String(r.check_in ?? r.checkIn ?? r.from ?? r.start ?? '').slice(0, 10);
+    const checkOut = String(r.check_out ?? r.checkOut ?? r.to ?? r.end ?? '').slice(0, 10);
+    if (!ISO_DATE_RE.test(checkIn) || !ISO_DATE_RE.test(checkOut)) continue;
+    const cursor = new Date(`${checkIn}T00:00:00Z`);
+    const end = new Date(`${checkOut}T00:00:00Z`).getTime();
+    for (let i = 0; cursor.getTime() < end && i < 400; i++) {
+      const d = cursor.toISOString().slice(0, 10);
+      if (d >= from && d <= to) nights.add(d);
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+  }
+  return [...nights].sort();
+}
+
 /** Media struttura in attesa di approvazione admin (tabella assente in produzione: Fase 2) */
 export interface PropertyMediaRow {
   id: string;
@@ -767,6 +798,40 @@ export class PropertiesService {
     return ((data || []) as Array<Record<string, unknown>>)
       .map((row) => normalizeDailyPricingRow(row))
       .filter((row): row is PropertyDailyPricingDay => row !== null);
+  }
+
+  /**
+   * Calendario prezzi + notti già prenotate (richieste accettate in attesa di pagamento e
+   * prenotazioni confermate): GET /api/properties/daily-pricing?includeBookings=1 (SPEC §5.2
+   * punto 12). Le notti prenotate arrivano come intervalli [check_in, check_out) e vengono
+   * espanse in date. Se la route non le fornisce (o non risponde) → solo il calendario, senza notti
+   * prenotate: il server resta l'unica barriera (quote / request rifiutano le sovrapposizioni).
+   */
+  static async getDailyPricingWithBookings(
+    propertyId: string,
+    from: string,
+    to: string,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<{ days: PropertyDailyPricingDay[]; bookedNights: string[] }> {
+    const { signal } = options;
+    try {
+      const res = await apiGet<Record<string, unknown> | null>(
+        '/api/properties/daily-pricing',
+        { propertyId, from, to, includeBookings: 1 },
+        { signal }
+      );
+      if (res && Array.isArray(res.items)) {
+        const days = (res.items as Array<Record<string, unknown>>)
+          .map((row) => normalizeDailyPricingRow(row))
+          .filter((row): row is PropertyDailyPricingDay => row !== null)
+          .sort((a, b) => a.date.localeCompare(b.date));
+        return { days, bookedNights: bookedNightsFromResponse(res, from, to) };
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
+    const days = await this.getDailyPricing(propertyId, from, to, { signal });
+    return { days, bookedNights: [] };
   }
 
   /**

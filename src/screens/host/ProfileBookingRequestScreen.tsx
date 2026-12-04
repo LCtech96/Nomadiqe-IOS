@@ -5,6 +5,9 @@
  * Stessa schermata di Esplora (screens/bookings/BookingRequestScreen), come HostProfileScreen in
  * ExploreStack: usa solo route.params.propertyId, navigation.goBack() e getParent() = navigatore
  * delle tab (→ ProfileTab / MyBookings e Conversation), che funzionano uguali dallo stack del profilo.
+ * P3: eredita preventivo del server, PriceBreakdown e /api/bookings/request da BookingRequestScreen.
+ * È il modulo dell'OSPITE: il foglio di accettazione dell'host (HostAcceptSheet) vive dove l'host
+ * risponde alle richieste (HostBookingsScreen e ConversationScreen).
  */
 
 import React from 'react';
