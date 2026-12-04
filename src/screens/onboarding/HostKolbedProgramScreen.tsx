@@ -4,6 +4,11 @@
  * SOLO UI: kolbed_program / paid_collab_*_budget non esistono su `properties` in produzione
  * (sul sito le preferenze KOL&BED vanno in host_kol_bed_preferences, senza API Bearer per ora).
  * Le scelte restano nel PropertyOnboardingContext e non vengono salvate sul server.
+ *
+ * Testi del programma ricavi (P11 PR-2, wording di P10): la descrizione "Pulizie" e la nota sulle
+ * commissioni vengono da i18n/revenue/onboarding.ts (kolbedProgramCleaningDesc,
+ * kolbedCommissionNote): collaborazioni gratuite per l'host, 5% sulle prenotazioni pagate tramite
+ * Nomadiqe ridotto dai punti host, quota e cauzione del creator dalla data del preavviso.
  */
 
 import React, { useState } from 'react';
@@ -21,6 +26,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Button } from '../../components/ui';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { useRevenueT } from '../../i18n/revenue';
 import { usePropertyOnboarding, type KolbedProgram } from '../../contexts/PropertyOnboardingContext';
 import { theme } from '../../theme';
 import type { OnboardingScreenProps } from '../../types/navigation';
@@ -34,6 +40,7 @@ export default function HostKolbedProgramScreen({
 }: OnboardingScreenProps<'HostKolbedProgram'>) {
   const { isDark } = useTheme();
   const { t } = useI18n();
+  const rt = useRevenueT();
   const { state, setKolbedProgram, setPaidCollabBudget } = usePropertyOnboarding();
   const [minNights, setMinNights] = useState(7);
   const [program, setProgram] = useState<KolbedProgramType | null>(state.kolbedProgram);
@@ -148,7 +155,7 @@ export default function HostKolbedProgramScreen({
               {t('propertyOnboarding.kolbedProgramCleaningTitle')}
             </Text>
             <Text style={[styles.programDesc, { color: secondary }]}>
-              {t('propertyOnboarding.kolbedProgramCleaningDesc')}
+              {rt('onboarding.kolbedProgramCleaningDesc')}
             </Text>
           </View>
           <Ionicons name="sparkles" size={28} color={theme.colors.primary.blue} />
@@ -195,6 +202,23 @@ export default function HostKolbedProgramScreen({
           </View>
           <Ionicons name="eye" size={28} color={theme.colors.primary.blue} />
         </TouchableOpacity>
+
+        {/* Commissioni e quote del programma ricavi (wording P10) */}
+        <View
+          style={[
+            styles.commissionNote,
+            { backgroundColor: `${theme.colors.primary.blue}14`, borderColor: `${theme.colors.primary.blue}44` },
+          ]}
+          accessibilityRole="text"
+        >
+          <Ionicons
+            name="information-circle-outline"
+            size={18}
+            color={theme.colors.primary.blue}
+            style={styles.commissionIcon}
+          />
+          <Text style={[styles.commissionText, { color: textColor }]}>{rt('onboarding.kolbedCommissionNote')}</Text>
+        </View>
 
         <Button
           onPress={handleContinue}
@@ -274,5 +298,15 @@ const styles = StyleSheet.create({
     ...theme.typography.body,
   },
   budgetSep: { ...theme.typography.body },
+  commissionNote: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: theme.spacing.md,
+    marginTop: theme.spacing.sm,
+  },
+  commissionIcon: { marginRight: theme.spacing.sm, marginTop: 1 },
+  commissionText: { ...theme.typography.footnote, flex: 1 },
   button: { marginTop: theme.spacing['2xl'] },
 });

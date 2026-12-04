@@ -2,6 +2,8 @@
  * Testi di onboarding e strumenti account (P11, SPEC §10 PR-1): benvenuto, registrazione,
  * verifica email, validatori, menu di uscita dall'onboarding, stato dell'account (host e jolly in
  * revisione), revisione host, passo jolly, profilo del viaggiatore, collaborazioni.
+ * PR-2: conferma della richiesta di collaborazione, testo KOL&BED dell'onboarding host (P10),
+ * schermate degli utenti "solo link" (account, chat con i propri host).
  * Italiano per primo; `en` con le stesse chiavi. Segnaposto: %{nome}.
  */
 
@@ -147,6 +149,42 @@ const it = {
   // Profilo
   profileCollaborations: 'Collaborazioni',
   profileJollyDashboard: 'Dashboard jolly',
+
+  // Richiesta di collaborazione inviata (CollaborationRequestSheet, SPEC §10 n. 29)
+  collabRequestSentTitle: 'Richiesta inviata',
+  collabRequestSentCreatorBody: "L'host ha 10 giorni per rispondere.",
+  collabRequestSentHostBody: 'Ti avviseremo quando il creator risponde.',
+  collabRequestSentView: 'Vedi',
+  collabRequestSentOk: 'OK',
+
+  // Programma KOL&BED nell'onboarding host (testo P10)
+  kolbedProgramCleaningDesc:
+    "Il creator viene ospitato e paga solo le spese di pulizia, prenotando le notti tramite Nomadiqe. In cambio promuove la struttura all'esterno con il link dell'host.",
+  kolbedCommissionNote:
+    'Le collaborazioni con i creator non hanno costi per l’host. Sulle prenotazioni pagate tramite Nomadiqe si applica una commissione del 5%, ridotta dai punti host fino allo 0%. Dalla data comunicata con preavviso, il creator paga a Nomadiqe una quota di servizio di 5 € e una cauzione di 20 € ogni 2 notti, restituita quando consegna i contenuti.',
+
+  // Utenti "solo link" (LinkOnlyStack, SPEC §10 n. 5 e n. 46)
+  linkOnlyMyBookings: 'Le mie prenotazioni',
+  linkOnlyAccount: 'Account',
+  linkOnlyAccountTitle: 'Account',
+  linkOnlyAccountIntro:
+    'Il tuo account è stato creato da un link condiviso: da qui vedi le tue prenotazioni, leggi i documenti legali, esci o elimini l’account.',
+  linkOnlyAccountDocuments: 'Documenti',
+  linkOnlyAccountTerms: 'Termini di servizio',
+  linkOnlyAccountPrivacy: 'Informativa privacy',
+  linkOnlyAccountCommunity: 'Regole della community',
+  linkOnlyAccountOpenError: 'Impossibile aprire la pagina. Riprova più tardi.',
+  linkOnlySignOutBody: 'Potrai accedere di nuovo con la tua email per ritrovare le tue prenotazioni.',
+  linkOnlyChatTitle: 'Messaggi',
+  linkOnlyChatChecking: 'Apertura della chat…',
+  linkOnlyChatDeniedTitle: 'Chat non disponibile',
+  linkOnlyChatDeniedBody:
+    'Con un account creato da un link condiviso puoi scrivere solo agli host delle strutture che hai richiesto o prenotato.',
+  linkOnlyChatError: 'Non riusciamo ad aprire la chat. Controlla la connessione e riprova.',
+  linkOnlyRetry: 'Riprova',
+  linkOnlyBack: 'Indietro',
+  linkOnlyBookingsEmptyHint:
+    "Apri il link che hai ricevuto per scegliere le date e inviare la richiesta all'host: la risposta arriverà via email e in questa pagina.",
 };
 
 const en: Record<keyof typeof it, string> = {
@@ -277,6 +315,39 @@ const en: Record<keyof typeof it, string> = {
 
   profileCollaborations: 'Collaborations',
   profileJollyDashboard: 'Jolly dashboard',
+
+  collabRequestSentTitle: 'Request sent',
+  collabRequestSentCreatorBody: 'The host has 10 days to reply.',
+  collabRequestSentHostBody: 'We will let you know when the creator replies.',
+  collabRequestSentView: 'View',
+  collabRequestSentOk: 'OK',
+
+  kolbedProgramCleaningDesc:
+    "The creator is hosted and only pays the cleaning costs, booking the nights through Nomadiqe. In return they promote the property externally with the host's link.",
+  kolbedCommissionNote:
+    'Collaborations with creators are free for hosts. Bookings paid through Nomadiqe carry a 5% commission, reduced by host points down to 0%. From the date stated in the notice, the creator pays Nomadiqe a €5 service fee plus a €20 deposit every 2 nights, returned when the content is delivered.',
+
+  linkOnlyMyBookings: 'My bookings',
+  linkOnlyAccount: 'Account',
+  linkOnlyAccountTitle: 'Account',
+  linkOnlyAccountIntro:
+    'Your account was created from a shared link: from here you can see your bookings, read the legal documents, sign out or delete your account.',
+  linkOnlyAccountDocuments: 'Documents',
+  linkOnlyAccountTerms: 'Terms of Service',
+  linkOnlyAccountPrivacy: 'Privacy Policy',
+  linkOnlyAccountCommunity: 'Community rules',
+  linkOnlyAccountOpenError: 'Unable to open the page. Please try again later.',
+  linkOnlySignOutBody: 'You can sign in again with your email to find your bookings.',
+  linkOnlyChatTitle: 'Messages',
+  linkOnlyChatChecking: 'Opening the chat…',
+  linkOnlyChatDeniedTitle: 'Chat not available',
+  linkOnlyChatDeniedBody:
+    'With an account created from a shared link you can only write to the hosts of the properties you requested or booked.',
+  linkOnlyChatError: 'We could not open the chat. Check your connection and try again.',
+  linkOnlyRetry: 'Try again',
+  linkOnlyBack: 'Back',
+  linkOnlyBookingsEmptyHint:
+    'Open the link you received to choose the dates and send the request to the host: the answer will arrive by email and on this page.',
 };
 
 export const onboarding = { it, en };

@@ -14,17 +14,29 @@
  *      utente + versione (services/account.service.ts → useTermsAcceptance). Vale anche per gli
  *      utenti "solo link": vedono contenuti degli utenti (strutture, profili) in modo nativo.
  *   5. link_only_path valorizzato → LinkOnlyStack (NavigationContainer separato, tipi in
- *      LinkOnlyStackParamList). LinkOnlyHome risolve il percorso (account.service →
- *      parseLinkOnlyPath / resolveShareLink) e apre UNA volta la schermata nativa:
+ *      LinkOnlyAppStackParamList = LinkOnlyStackParamList + rotte di screens/linkonly).
+ *      LinkOnlyHome risolve il percorso (account.service → parseLinkOnlyPath / resolveShareLink)
+ *      e apre UNA volta la schermata nativa:
  *      /properties/<id> → PropertyDetail, /profile/<id> → UserProfile, /share/<hostId> →
  *      AccountLinkHostProperties, /r|/j|/c/<slug> → redirect pubblico del sito seguito e poi
  *      come sopra. Browser in-app (WebBrowser, mai Safari) solo per /services/<id> (nessuna
  *      schermata nativa pubblica dei servizi jolly) e per i percorsi sconosciuti.
+ *      P11 PR-2 (SPEC §10 n. 5 e n. 46): dalla base anche "Le mie prenotazioni" (MyBookings →
+ *      BookingDetail, pagamento e recensione) e "Account" (LinkOnlyAccount: documenti, Esci,
+ *      Elimina account); chat solo con i propri host (LinkOnlyConversationScreen). L'utente
+ *      resta sempre dentro LinkOnlyStack, anche dalle notifiche push.
  *   6. ruolo assente o onboarding non completato → Onboarding (traveler e jolly approvato esclusi)
  *   7. altrimenti → Main; tab iniziale Home se consentita dai toggle admin, altrimenti Profilo
  *
  * Notifiche push (services/push.service.ts → usePushNotifications): con Main montata si registra
  * il token Expo e il tocco su una notifica apre la schermata collegata tramite navigationRef.
+ * Con LinkOnlyStack montato le notifiche usano linkOnlyNavigationRef e aprono solo le schermate
+ * dello stack "solo link" (openLinkOnlyTarget).
+ *
+ * Documenti legali aggiornati (P10, SPEC §9.4): <LegalUpdateGate/> montato accanto al
+ * NavigationContainer per gli utenti collegati nell'app principale e nello stack "solo link"
+ * (non su splash, errore profilo, accettazione Termini e onboarding, che hanno già le loro
+ * accettazioni).
  *
  * I link `pay/…` e `payouts/…` (ritorno dai pagamenti) vengono ignorati: li legge la sessione di
  * autenticazione aperta da checkoutSheet (isCheckoutReturnUrl). Logout: utils/safeSignOut.
@@ -36,13 +48,7 @@ import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { View, Text, Image, StyleSheet, TouchableOpacity, Alert, ActivityIndicator } from 'react-native';
 import { Linking } from 'react-native';
 import * as WebBrowser from 'expo-web-browser';
-import type {
-  ExploreScreenProps,
-  LinkOnlyScreenProps,
-  LinkOnlyStackParamList,
-  ProfileScreenProps,
-  RootStackParamList,
-} from '../types/navigation';
+import type { ExploreScreenProps, ProfileScreenProps, RootStackParamList } from '../types/navigation';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme } from '../contexts/ThemeContext';
 import { useI18n } from '../contexts/I18nContext';
@@ -51,12 +57,23 @@ import { getInitialMainTab, getLinkOnlyPath, needsOnboarding } from '../constant
 import { theme } from '../theme';
 import { usePushNotifications } from '../services/push.service';
 import { safeSignOut } from '../utils/safeSignOut';
+import { useRevenueT } from '../i18n/revenue';
 import {
   parseLinkOnlyPath,
   resolveShareLink,
   useTermsAcceptance,
   type LinkOnlyTarget,
 } from '../services/account.service';
+import { LegalUpdateGate } from '../components/legal/LegalUpdateGate';
+import {
+  getRememberedLinkOnlyTarget,
+  rememberLinkOnlyTarget,
+  type LinkOnlyAppScreenProps,
+  type LinkOnlyAppStackParamList,
+} from '../screens/linkonly/linkOnlyShared';
+import { LinkOnlyBookingDetailScreen, LinkOnlyBookingsScreen } from '../screens/linkonly/LinkOnlyBookingsScreen';
+import LinkOnlyConversationScreen from '../screens/linkonly/LinkOnlyConversationScreen';
+import LinkOnlyAccountScreen from '../screens/linkonly/LinkOnlyAccountScreen';
 
 // Import navigators
 import { AuthStack } from './AuthStack';
@@ -74,10 +91,12 @@ import BookingRequestScreen from '../screens/bookings/BookingRequestScreen';
 import ViewUserProfileScreen from '../screens/profile/ViewUserProfileScreen';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
-const LinkOnlyNav = createNativeStackNavigator<LinkOnlyStackParamList>();
+const LinkOnlyNav = createNativeStackNavigator<LinkOnlyAppStackParamList>();
 
 /** Ref del NavigationContainer: serve alle notifiche push per aprire la schermata collegata */
 const navigationRef = createNavigationContainerRef<RootStackParamList>();
+/** Ref del NavigationContainer dello stack "solo link" (notifiche push degli utenti "solo link") */
+const linkOnlyNavigationRef = createNavigationContainerRef<LinkOnlyAppStackParamList>();
 
 const scheme = config.app.shareScheme || 'nomadiqe';
 
@@ -121,7 +140,7 @@ const STATUS_TEXTS = {
     logout: 'Esci',
     linkOnlyTitle: 'Accesso dal link condiviso',
     linkOnlyBody:
-      'Il tuo account è stato creato da un link condiviso: per ora puoi vedere solo questa pagina.',
+      'Il tuo account è stato creato da un link condiviso: per ora puoi vedere questa pagina, le tue prenotazioni e il tuo account.',
     linkOnlyResolving: 'Apertura del link…',
     openLink: 'Apri',
     webNote: "Questa pagina si apre in una finestra dentro l'app.",
@@ -137,7 +156,8 @@ const STATUS_TEXTS = {
     retry: 'Try again',
     logout: 'Sign out',
     linkOnlyTitle: 'Access from a shared link',
-    linkOnlyBody: 'Your account was created from a shared link: for now you can only view this page.',
+    linkOnlyBody:
+      'Your account was created from a shared link: for now you can view this page, your bookings and your account.',
     linkOnlyResolving: 'Opening the link…',
     openLink: 'Open',
     webNote: 'This page opens in a window inside the app.',
@@ -167,6 +187,7 @@ function StatusScreen({
   tertiaryLabel,
   onTertiary,
   busy,
+  extraActions,
 }: {
   title: string;
   body: string;
@@ -180,6 +201,8 @@ function StatusScreen({
   onTertiary?: () => void;
   /** true → indicatore di caricamento al posto del bottone principale */
   busy?: boolean;
+  /** Azioni aggiuntive (es. "Le mie prenotazioni", "Account" degli utenti "solo link"), prima di Esci */
+  extraActions?: ReadonlyArray<{ label: string; onPress: () => void }>;
 }) {
   const { isDark } = useTheme();
   const palette = isDark ? theme.colors.dark : theme.colors.light;
@@ -205,6 +228,16 @@ function StatusScreen({
           <Text style={[statusStyles.secondaryText, { color: theme.colors.primary.blue }]}>{secondaryLabel}</Text>
         </TouchableOpacity>
       ) : null}
+      {extraActions?.map((action) => (
+        <TouchableOpacity
+          key={action.label}
+          style={statusStyles.secondaryButton}
+          onPress={action.onPress}
+          accessibilityRole="button"
+        >
+          <Text style={[statusStyles.secondaryText, { color: theme.colors.primary.blue }]}>{action.label}</Text>
+        </TouchableOpacity>
+      ))}
       {tertiaryLabel && onTertiary ? (
         <TouchableOpacity style={statusStyles.secondaryButton} onPress={onTertiary} accessibilityRole="button">
           <Text style={[statusStyles.secondaryText, { color: palette.secondaryLabel }]}>{tertiaryLabel}</Text>
@@ -260,10 +293,14 @@ function isNativeLinkTarget(target: LinkOnlyTarget): target is NativeLinkTarget 
  * la base resta sotto, così l'indietro della scheda struttura torna qui). Pulsanti: Apri (di nuovo),
  * Aggiorna (ricarica il profilo: se l'admin toglie il limite si passa all'app completa), Esci.
  * /services/<id> e i percorsi sconosciuti si aprono solo su richiesta, nel browser in-app.
+ * P11 PR-2: anche "Le mie prenotazioni" (MyBookings) e "Account" (LinkOnlyAccount). La destinazione
+ * di un link breve risolta qui viene ricordata (rememberLinkOnlyTarget): la chat la usa per sapere
+ * chi è l'host del link senza chiedere di nuovo il redirect al sito (un altro clic contato).
  */
-function LinkOnlyHomeScreen({ navigation, route }: LinkOnlyScreenProps<'LinkOnlyHome'>) {
+function LinkOnlyHomeScreen({ navigation, route }: LinkOnlyAppScreenProps<'LinkOnlyHome'>) {
   const { refreshProfile, signOut } = useAuth();
   const texts = useStatusTexts();
+  const rt = useRevenueT();
   const path = route.params.path;
   const [target, setTarget] = useState<LinkOnlyTarget | null>(null);
   const autoOpenedRef = useRef(false);
@@ -276,8 +313,19 @@ function LinkOnlyHomeScreen({ navigation, route }: LinkOnlyScreenProps<'LinkOnly
       setTarget(parsed);
       return;
     }
+    const remembered = getRememberedLinkOnlyTarget(path);
+    if (remembered) {
+      setTarget(remembered);
+      return;
+    }
     setTarget(null);
     resolveShareLink(parsed.path)
+      .then((resolved) => {
+        // Solo le destinazioni native (struttura, profilo, strutture dell'host): un ripiego sul
+        // sito (rete assente) non va ricordato
+        if (isNativeLinkTarget(resolved)) rememberLinkOnlyTarget(path, resolved);
+        return resolved;
+      })
       .catch((): LinkOnlyTarget => ({ kind: 'web', url: `${config.website.baseUrl}${parsed.path}` }))
       .then((resolved) => {
         if (!cancelled) setTarget(resolved);
@@ -286,6 +334,11 @@ function LinkOnlyHomeScreen({ navigation, route }: LinkOnlyScreenProps<'LinkOnly
       cancelled = true;
     };
   }, [path]);
+
+  const accountActions = [
+    { label: rt('onboarding.linkOnlyMyBookings'), onPress: () => navigation.navigate('MyBookings') },
+    { label: rt('onboarding.linkOnlyAccount'), onPress: () => navigation.navigate('LinkOnlyAccount') },
+  ];
 
   const openTarget = useCallback(
     (t: LinkOnlyTarget) => {
@@ -337,6 +390,7 @@ function LinkOnlyHomeScreen({ navigation, route }: LinkOnlyScreenProps<'LinkOnly
         title={texts.linkOnlyTitle}
         body={texts.linkOnlyResolving}
         busy
+        extraActions={accountActions}
         tertiaryLabel={texts.logout}
         onTertiary={logout}
       />
@@ -350,6 +404,7 @@ function LinkOnlyHomeScreen({ navigation, route }: LinkOnlyScreenProps<'LinkOnly
         body={texts.invalidBody}
         primaryLabel={texts.reload}
         onPrimary={reload}
+        extraActions={accountActions}
         tertiaryLabel={texts.logout}
         onTertiary={logout}
       />
@@ -366,6 +421,7 @@ function LinkOnlyHomeScreen({ navigation, route }: LinkOnlyScreenProps<'LinkOnly
       onPrimary={() => openTarget(target)}
       secondaryLabel={texts.reload}
       onSecondary={reload}
+      extraActions={accountActions}
       tertiaryLabel={texts.logout}
       onTertiary={logout}
     />
@@ -373,20 +429,29 @@ function LinkOnlyHomeScreen({ navigation, route }: LinkOnlyScreenProps<'LinkOnly
 }
 
 /** Stessi nomi dello stack Esplora: PropertyDetailScreen naviga verso 'UserProfile' e 'BookingRequest'. */
-function LinkOnlyPropertyDetailScreen(props: LinkOnlyScreenProps<'PropertyDetail'>) {
+function LinkOnlyPropertyDetailScreen(props: LinkOnlyAppScreenProps<'PropertyDetail'>) {
+  return <PropertyDetailScreen {...(props as unknown as ExploreScreenProps<'PropertyDetail'>)} />;
+}
+
+/** Alias 'ProfilePropertyDetail' (BookingDetailScreen apre la struttura con il nome dello stack Profilo). */
+function LinkOnlyProfilePropertyDetailScreen(props: LinkOnlyAppScreenProps<'ProfilePropertyDetail'>) {
   return <PropertyDetailScreen {...(props as unknown as ExploreScreenProps<'PropertyDetail'>)} />;
 }
 
 /**
- * Senza tab (getParent() undefined): come sul sito, dove LinkOnlyGate blocca /messages e /bookings,
- * BookingRequestScreen non offre chat né prenotazioni e dice che la risposta dell'host arriva via email.
+ * Senza tab (getParent() undefined) BookingRequestScreen mostra solo OK dopo l'invio e dice che la
+ * risposta dell'host arriva via email; le prenotazioni restano raggiungibili dalla base
+ * ("Le mie prenotazioni") e la chat con l'host da MyBookings / BookingDetail.
  */
-function LinkOnlyBookingRequestScreen(props: LinkOnlyScreenProps<'BookingRequest'>) {
+function LinkOnlyBookingRequestScreen(props: LinkOnlyAppScreenProps<'BookingRequest'>) {
   return <BookingRequestScreen {...(props as unknown as ExploreScreenProps<'BookingRequest'>)} />;
 }
 
-/** Profilo dell'host: gli helper di ViewUserProfileScreen aprono solo le rotte presenti qui. */
-function LinkOnlyUserProfileScreen(props: LinkOnlyScreenProps<'UserProfile'>) {
+/**
+ * Profilo dell'host: gli helper di ViewUserProfileScreen aprono solo le rotte presenti qui
+ * ("Scrivi" → 'Conversation', limitata ai propri host da LinkOnlyConversationScreen).
+ */
+function LinkOnlyUserProfileScreen(props: LinkOnlyAppScreenProps<'UserProfile'>) {
   return <ViewUserProfileScreen {...(props as unknown as ProfileScreenProps<'ViewUserProfile'>)} />;
 }
 
@@ -407,6 +472,16 @@ function LinkOnlyStack({ path }: { path: string }) {
       />
       <LinkOnlyNav.Screen name="BookingRequest" component={LinkOnlyBookingRequestScreen} />
       <LinkOnlyNav.Screen name="UserProfile" component={LinkOnlyUserProfileScreen} />
+      {/* P11 PR-2 (SPEC §10 n. 5 e n. 46): prenotazioni, chat con i propri host, account */}
+      <LinkOnlyNav.Screen name="MyBookings" component={LinkOnlyBookingsScreen} />
+      <LinkOnlyNav.Screen name="BookingDetail" component={LinkOnlyBookingDetailScreen} />
+      <LinkOnlyNav.Screen name="Conversation" component={LinkOnlyConversationScreen} />
+      <LinkOnlyNav.Screen
+        name="ProfilePropertyDetail"
+        component={LinkOnlyProfilePropertyDetailScreen}
+        options={{ gestureEnabled: true }}
+      />
+      <LinkOnlyNav.Screen name="LinkOnlyAccount" component={LinkOnlyAccountScreen} />
     </LinkOnlyNav.Navigator>
   );
 }
@@ -436,24 +511,27 @@ export function RootNavigator() {
   const isLoading = Boolean(loading) || waitingProfile || waitingTerms;
 
   // Notifiche push: registrazione del token dopo il login e apertura della schermata al tocco.
-  // Attive solo con l'app principale montata (profilo pronto, Termini accettati,
-  // niente onboarding / accesso solo link)
+  // Attive con l'app principale o con lo stack "solo link" montato (profilo pronto, Termini
+  // accettati, niente onboarding). Utenti "solo link": ref del loro NavigationContainer e tocchi
+  // limitati alle schermate di LinkOnlyStack (SPEC §10 n. 5)
   const [navigationReadyKey, setNavigationReadyKey] = useState(0);
+  const pushLinkOnly = !!user && !!profile && !!getLinkOnlyPath(profile);
   const pushActive =
     !!user &&
     !!profile &&
     profileStatus === 'ready' &&
     !isLoading &&
     terms.status === 'accepted' &&
-    !getLinkOnlyPath(profile) &&
-    !needsOnboarding(profile);
+    (pushLinkOnly || !needsOnboarding(profile));
   usePushNotifications({
     userId: user?.id ?? null,
     active: pushActive,
-    navigationRef,
+    navigationRef: pushLinkOnly ? linkOnlyNavigationRef : navigationRef,
     navigationReadyKey,
     permissions,
+    linkOnly: pushLinkOnly,
   });
+  const onNavigationReady = useCallback(() => setNavigationReadyKey((k) => k + 1), []);
 
   if (isLoading) {
     return (
@@ -485,9 +563,12 @@ export function RootNavigator() {
   const linkOnlyPath = user ? getLinkOnlyPath(profile) : null;
   if (user && linkOnlyPath) {
     return (
-      <NavigationContainer key={linkOnlyPath}>
-        <LinkOnlyStack path={linkOnlyPath} />
-      </NavigationContainer>
+      <>
+        <NavigationContainer key={linkOnlyPath} ref={linkOnlyNavigationRef} onReady={onNavigationReady}>
+          <LinkOnlyStack path={linkOnlyPath} />
+        </NavigationContainer>
+        <LegalUpdateGate />
+      </>
     );
   }
 
@@ -497,39 +578,45 @@ export function RootNavigator() {
   const screenOptions = { headerShown: false as const };
   const showGuestFlow = !user && initialGuestPropertyId;
 
+  // Documenti legali aggiornati (P10): solo nell'app principale (l'onboarding ha le sue accettazioni)
+  const showLegalGate = !!user && !showOnboarding;
+
   return (
-    <NavigationContainer ref={navigationRef} onReady={() => setNavigationReadyKey((k) => k + 1)}>
-      <Stack.Navigator screenOptions={screenOptions}>
-        {!user ? (
-          showGuestFlow ? (
-            <Stack.Screen
-              name="GuestStack"
-              component={GuestStack}
-              initialParams={{ propertyId: initialGuestPropertyId }}
-            />
+    <>
+      <NavigationContainer ref={navigationRef} onReady={onNavigationReady}>
+        <Stack.Navigator screenOptions={screenOptions}>
+          {!user ? (
+            showGuestFlow ? (
+              <Stack.Screen
+                name="GuestStack"
+                component={GuestStack}
+                initialParams={{ propertyId: initialGuestPropertyId }}
+              />
+            ) : (
+              <Stack.Screen name="Auth" component={AuthStack} />
+            )
+          ) : showOnboarding ? (
+            // Ruolo assente o onboarding non completato (profilo assente → set-role lo crea)
+            <Stack.Screen name="Onboarding" component={OnboardingStack} />
           ) : (
-            <Stack.Screen name="Auth" component={AuthStack} />
-          )
-        ) : showOnboarding ? (
-          // Ruolo assente o onboarding non completato (profilo assente → set-role lo crea)
-          <Stack.Screen name="Onboarding" component={OnboardingStack} />
-        ) : (
-          // Authenticated and onboarded - Show Main app (tab iniziale secondo i toggle admin)
-          <>
-            <Stack.Screen name="Main" component={MainTabs} initialParams={{ screen: initialTab }} />
-            {/* Modal screens */}
-            <Stack.Screen
-              name="CreatePost"
-              component={CreatePostScreen}
-              options={{
-                presentation: 'fullScreenModal',
-                animation: 'slide_from_bottom',
-              }}
-            />
-          </>
-        )}
-      </Stack.Navigator>
-    </NavigationContainer>
+            // Authenticated and onboarded - Show Main app (tab iniziale secondo i toggle admin)
+            <>
+              <Stack.Screen name="Main" component={MainTabs} initialParams={{ screen: initialTab }} />
+              {/* Modal screens */}
+              <Stack.Screen
+                name="CreatePost"
+                component={CreatePostScreen}
+                options={{
+                  presentation: 'fullScreenModal',
+                  animation: 'slide_from_bottom',
+                }}
+              />
+            </>
+          )}
+        </Stack.Navigator>
+      </NavigationContainer>
+      {showLegalGate ? <LegalUpdateGate /> : null}
+    </>
   );
 }
 

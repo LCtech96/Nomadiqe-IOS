@@ -6,6 +6,10 @@
  *    Impostazioni), conferma scrivendo ELIMINA, poi AccountService.deleteMyAccount() (RPC
  *    delete_user_account, cancellazione del token push e logout locale).
  * Prima di questo menu chi entrava nell'onboarding non aveva modo di uscire dall'app.
+ *
+ * Il flusso (conferma di uscita + modale di eliminazione) è anche esportato come hook
+ * `useAccountExitFlow`, usato dall'account degli utenti "solo link" (LinkOnlyAccountScreen,
+ * SPEC §10 n. 46) con gli stessi controlli e la stessa conferma.
  */
 
 import React, { useRef, useState } from 'react';
@@ -40,11 +44,24 @@ import { theme } from '../../theme';
 
 type DeleteStep = 'closed' | 'checking' | 'blocked' | 'confirm';
 
-interface OnboardingExitMenuProps {
-  style?: StyleProp<ViewStyle>;
+export interface AccountExitFlowOptions {
+  /** Testo della conferma di uscita (predefinito: quello dell'onboarding) */
+  signOutBody?: string;
 }
 
-export function OnboardingExitMenu({ style }: OnboardingExitMenuProps) {
+export interface AccountExitFlow {
+  /** true durante il logout */
+  signingOut: boolean;
+  /** Conferma "Vuoi uscire?" e logout (safeSignOut) */
+  confirmSignOut: () => void;
+  /** Avvia l'eliminazione: controllo dei blocchi, poi conferma con ELIMINA */
+  startDelete: () => Promise<void>;
+  /** Modale dell'eliminazione: va renderizzata dalla schermata che usa il flusso */
+  deleteModal: React.ReactElement;
+}
+
+/** Uscita ed eliminazione dell'account (stesso flusso del menu dell'onboarding). */
+export function useAccountExitFlow(options: AccountExitFlowOptions = {}): AccountExitFlow {
   const { profile, signOut, refreshProfile } = useAuth();
   const { isDark } = useTheme();
   const t = useRevenueT();
@@ -58,19 +75,19 @@ export function OnboardingExitMenu({ style }: OnboardingExitMenuProps) {
   const flowSeqRef = useRef(0);
 
   const palette = isDark ? theme.colors.dark : theme.colors.light;
-  const buttonBg = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)';
   const modalBg = isDark ? theme.colors.dark.secondaryBackground : theme.colors.light.background;
+  const signOutBody = options.signOutBody ?? t('onboarding.exitSignOutBody');
 
   const doSignOut = async () => {
     if (signingOut) return;
     setSigningOut(true);
-    // Non serve resettare lo stato: RootNavigator smonta l'onboarding all'uscita
+    // Non serve resettare lo stato: RootNavigator smonta la schermata all'uscita
     await safeSignOut(signOut);
     setSigningOut(false);
   };
 
   const confirmSignOut = () => {
-    Alert.alert(t('onboarding.exitSignOutTitle'), t('onboarding.exitSignOutBody'), [
+    Alert.alert(t('onboarding.exitSignOutTitle'), signOutBody, [
       { text: t('onboarding.exitCancel'), style: 'cancel' },
       { text: t('onboarding.exitSignOut'), style: 'destructive', onPress: () => void doSignOut() },
     ]);
@@ -106,14 +123,6 @@ export function OnboardingExitMenu({ style }: OnboardingExitMenuProps) {
       setDeleteStep('closed');
       Alert.alert(t('onboarding.exitDeleteAccount'), t('onboarding.exitDeleteCheckError'));
     }
-  };
-
-  const openMenu = () => {
-    Alert.alert(t('onboarding.exitMenuA11y'), undefined, [
-      { text: t('onboarding.exitSignOut'), onPress: confirmSignOut },
-      { text: t('onboarding.exitDeleteAccount'), style: 'destructive', onPress: () => void startDelete() },
-      { text: t('onboarding.exitCancel'), style: 'cancel' },
-    ]);
   };
 
   const confirmMatches = confirmText.trim() === ACCOUNT_DELETE_CONFIRM_WORD;
@@ -216,6 +225,37 @@ export function OnboardingExitMenu({ style }: OnboardingExitMenuProps) {
     }
   };
 
+  const deleteModal = (
+    <Modal visible={deleteStep !== 'closed'} transparent animationType="fade" onRequestClose={closeDelete}>
+      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.backdrop}>
+        <View style={[styles.sheet, { backgroundColor: modalBg }]}>{renderDeleteContent()}</View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+
+  return { signingOut, confirmSignOut, startDelete, deleteModal };
+}
+
+interface OnboardingExitMenuProps {
+  style?: StyleProp<ViewStyle>;
+}
+
+export function OnboardingExitMenu({ style }: OnboardingExitMenuProps) {
+  const { isDark } = useTheme();
+  const t = useRevenueT();
+  const { signingOut, confirmSignOut, startDelete, deleteModal } = useAccountExitFlow();
+
+  const palette = isDark ? theme.colors.dark : theme.colors.light;
+  const buttonBg = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.06)';
+
+  const openMenu = () => {
+    Alert.alert(t('onboarding.exitMenuA11y'), undefined, [
+      { text: t('onboarding.exitSignOut'), onPress: confirmSignOut },
+      { text: t('onboarding.exitDeleteAccount'), style: 'destructive', onPress: () => void startDelete() },
+      { text: t('onboarding.exitCancel'), style: 'cancel' },
+    ]);
+  };
+
   return (
     <>
       <TouchableOpacity
@@ -233,14 +273,7 @@ export function OnboardingExitMenu({ style }: OnboardingExitMenuProps) {
         )}
       </TouchableOpacity>
 
-      <Modal visible={deleteStep !== 'closed'} transparent animationType="fade" onRequestClose={closeDelete}>
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          style={styles.backdrop}
-        >
-          <View style={[styles.sheet, { backgroundColor: modalBg }]}>{renderDeleteContent()}</View>
-        </KeyboardAvoidingView>
-      </Modal>
+      {deleteModal}
     </>
   );
 }

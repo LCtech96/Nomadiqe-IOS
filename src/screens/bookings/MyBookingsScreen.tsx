@@ -99,6 +99,9 @@ export default function MyBookingsScreen({ navigation }: ProfileScreenProps<'MyB
     );
   }
 
+  // Same screen in the link-only stack (P11): no Esplora tab and no messages list there.
+  const linkOnly =
+    (navigation.getState()?.routeNames as readonly string[] | undefined)?.includes('LinkOnlyHome') === true;
   const today = todayIso();
   const convertedRequestIds = new Set(bookings.map((b) => b.booking_request_message_id).filter(Boolean));
   const visibleRequests = requests.filter((r) => !convertedRequestIds.has(r.id)).slice(0, 20);
@@ -225,7 +228,11 @@ export default function MyBookingsScreen({ navigation }: ProfileScreenProps<'MyB
           <EmptyState
             icon="calendar-outline"
             text="Non hai ancora prenotazioni"
-            hint="Trova una struttura da Esplora e invia una richiesta di prenotazione all'host: la sua risposta arriverà nei messaggi."
+            hint={
+              linkOnly
+                ? t('onboarding.linkOnlyBookingsEmptyHint')
+                : "Trova una struttura da Esplora e invia una richiesta di prenotazione all'host: la sua risposta arriverà nei messaggi."
+            }
           />
         ) : null}
       </ScrollView>

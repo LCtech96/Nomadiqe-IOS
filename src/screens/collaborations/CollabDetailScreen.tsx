@@ -85,6 +85,18 @@ import {
 import { CT, collabRoleLabel } from './collabTexts';
 import { CollabScreenshotPicker } from './CollabScreenshotPicker';
 import { CollabImageViewerModal } from './CollabImageViewerModal';
+// P5 quota di servizio + cauzione (SPEC §6)
+import { useRevenueI18n, type RevenueT } from '../../i18n/revenue';
+import {
+  collabPaymentErrorMessage,
+  collabSideOf,
+  formatCollabPayDay,
+  getCollabPayment,
+  isCollabPaymentPaidLike,
+  previewFromQuotedPayment,
+} from '../../services/collabPayments.service';
+import CollabPaymentCard from '../../components/collaborations/CollabPaymentCard';
+import PaymentPreviewNotice from '../../components/collaborations/PaymentPreviewNotice';
 
 type Nav = NativeStackNavigationProp<ProfileStackParamList>;
 
@@ -92,6 +104,34 @@ function errorText(err: unknown, fallback: string): string {
   if (isApiError(err) && err.message) return err.message;
   const message = (err as Error)?.message;
   return message || fallback;
+}
+
+/** Codici delle route con un testo dedicato (P5: date mancanti alla firma, pagamento dovuto, …). */
+const PAYMENT_ERROR_CODES = new Set([
+  'dates_required',
+  'payment_required',
+  'nothing_to_pay',
+  'already_paid',
+  'dispute_open',
+  'admin_review_required',
+]);
+
+function actionErrorText(err: unknown, fallback: string, rt: RevenueT): string {
+  if (isApiError(err) && err.code && PAYMENT_ERROR_CODES.has(err.code)) return collabPaymentErrorMessage(err, rt);
+  return errorText(err, fallback);
+}
+
+/** Richiesta di cambio date in attesa (negotiated_terms.date_change_request, P5 SPEC §6.2). */
+function dateChangeRequestOf(
+  collab: CollaborationRow
+): { start: string; end: string; proposedBy: string } | null {
+  const raw = collab.negotiated_terms?.date_change_request;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const start = typeof o.start_date === 'string' ? o.start_date.slice(0, 10) : null;
+  const end = typeof o.end_date === 'string' ? o.end_date.slice(0, 10) : null;
+  const by = typeof o.proposed_by === 'string' ? o.proposed_by : null;
+  return start && end && by ? { start, end, proposedBy: by } : null;
 }
 
 /** Importo leggibile (Intl di Hermes non sempre affidabile: ripiego "123,00 EUR"). */
@@ -217,6 +257,7 @@ export function CollabDetailView({ collaborationId }: { collaborationId: string 
   const navigation = useNavigation<Nav>();
   const { refreshProfile } = useAuth();
   const p = useBookingPalette();
+  const { t: rt, locale: rlocale } = useRevenueI18n();
 
   const [detail, setDetail] = useState<CollaborationDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -239,7 +280,12 @@ export function CollabDetailView({ collaborationId }: { collaborationId: string 
 
   const load = useCallback(async () => {
     try {
-      const d = await CollaborationService.getCollaborationById(collaborationId);
+      let d = await CollaborationService.getCollaborationById(collaborationId);
+      // P5: se il dettaglio non manda ancora `payment`, lo si legge da …/payment (404 → nessuna riga)
+      if (d && !d.paymentKnown && d.guarantee && !d.isServiceBooking) {
+        const fallback = await getCollabPayment(collaborationId).catch(() => null);
+        d = { ...d, payment: fallback };
+      }
       if (!mounted.current) return;
       if (d) {
         setDetail(d);
@@ -294,7 +340,7 @@ export function CollabDetailView({ collaborationId }: { collaborationId: string 
       }
       return true;
     } catch (err) {
-      Alert.alert(CT.error, errorText(err, CT.actionError));
+      Alert.alert(CT.error, actionErrorText(err, CT.actionError, rt));
       void load();
       return false;
     } finally {
@@ -312,7 +358,7 @@ export function CollabDetailView({ collaborationId }: { collaborationId: string 
       if (mounted.current) setSuccess(step === 3 ? CT.ticketsSentOk : CT.calendarSentOk);
       return true;
     } catch (err) {
-      Alert.alert(CT.uploadError, errorText(err, CT.actionError));
+      Alert.alert(CT.uploadError, actionErrorText(err, CT.actionError, rt));
       void load();
       return false;
     } finally {
@@ -394,6 +440,39 @@ export function CollabDetailView({ collaborationId }: { collaborationId: string 
   const viewerRoleName = viewer.role === 'initiator' ? collab.initiator_role : collab.target_role;
   const statusInfo = isServiceBooking ? collabBookingStatusInfo(status) : collabStatusInfo(status);
   const preM4 = detail.source === 'pre_m4';
+
+  // ── P5 quota di servizio + cauzione ─────────────────────────────────────
+  const payment = isServiceBooking ? null : detail.payment;
+  const paySide = collabSideOf(viewer.role, collab.initiator_role, collab.target_role);
+  const paymentPreview = detail.paymentPreview ?? previewFromQuotedPayment(payment);
+  /** Step 3 bloccato finché il creator non paga (il server risponde 402 payment_required) */
+  const paymentGate = !terminal && step === 3 && !!payment?.payable;
+  const showPaymentCard =
+    !!payment &&
+    !paymentGate &&
+    (payment.payable ||
+      isCollabPaymentPaidLike(payment) ||
+      (payment.status === 'void' &&
+        (payment.voidReason === 'collab_cancelled' ||
+          payment.voidReason === 'payment_expired' ||
+          payment.voidReason === 'admin_waived')));
+  const dateChange = !terminal && !isServiceBooking ? dateChangeRequestOf(collab) : null;
+  const dateChangeMine = !!dateChange && (dateChange.proposedBy === viewer.id || dateChange.proposedBy === viewer.role);
+  const openPayment = () => navigation.navigate('CollabPayment', { collaborationId });
+  const openDelivery = () => navigation.navigate('CollabDelivery', { collaborationId });
+  const openReview = () => navigation.navigate('CollabDeliveryReview', { collaborationId });
+  const paymentCard =
+    payment && showPaymentCard ? (
+      <CollabPaymentCard
+        payment={payment}
+        side={paySide}
+        onPay={paySide === 'creator' && payment.payable ? openPayment : undefined}
+        onOpenDelivery={openDelivery}
+        onOpenReview={openReview}
+      />
+    ) : null;
+  const previewNotice =
+    paySide === 'creator' && paymentPreview ? <PaymentPreviewNotice preview={paymentPreview} /> : null;
 
   const openChat = () => {
     if (!counterpart?.id) return;
@@ -489,6 +568,7 @@ export function CollabDetailView({ collaborationId }: { collaborationId: string 
   const renderStep1 = () => (
     <>
       <RequestSummary collab={collab} />
+      {previewNotice}
       {isTarget ? (
         <View style={[bookingStyles.card, { backgroundColor: p.card }]}>
           <Text style={[styles.cardHeading, { color: p.text }]}>{CT.respondTitle}</Text>
@@ -589,6 +669,7 @@ export function CollabDetailView({ collaborationId }: { collaborationId: string 
             {CT.guaranteeInfo}
           </Notice>
         ) : null}
+        {previewNotice}
 
         {!viewerSignedAt ? (
           <View style={styles.actionsBlock}>
@@ -646,6 +727,28 @@ export function CollabDetailView({ collaborationId }: { collaborationId: string 
   // ── Step 3 / 4: biglietti e calendario ──────────────────────────────────
   const renderGuarantee = () => {
     const viewerIsCreator = viewerRoleName === 'creator';
+    if (step === 3 && paymentGate && payment) {
+      // P5: prima dei biglietti il creator paga quota + cauzione (l'host attende)
+      return (
+        <>
+          <RequestSummary collab={collab} compact />
+          <CollabPaymentCard
+            payment={payment}
+            side={paySide}
+            onPay={paySide === 'creator' ? openPayment : undefined}
+          />
+          <CollabActionButton
+            label={CT.cancelRequest}
+            icon="ban-outline"
+            variant="ghost"
+            compact
+            loading={busyKey === 'cancel'}
+            disabled={busy}
+            onPress={confirmCancel}
+          />
+        </>
+      );
+    }
     if (step === 3) {
       return (
         <>
@@ -917,7 +1020,49 @@ export function CollabDetailView({ collaborationId }: { collaborationId: string 
           ) : (
             <>
               <CollabStepIndicator guarantee={guarantee} currentStep={step} status={status} />
+              {dateChange ? (
+                <View style={styles.actionsBlock}>
+                  <Notice icon="calendar-outline" tone={dateChangeMine ? 'info' : 'warning'}>
+                    {dateChangeMine
+                      ? rt('collab.datesChangePending', {
+                          start: formatCollabPayDay(dateChange.start, rlocale),
+                          end: formatCollabPayDay(dateChange.end, rlocale),
+                        })
+                      : `${rt('collab.datesChangeIncoming', {
+                          start: formatCollabPayDay(dateChange.start, rlocale),
+                          end: formatCollabPayDay(dateChange.end, rlocale),
+                        })}\n${rt('collab.datesChangeHint')}`}
+                  </Notice>
+                  {!dateChangeMine ? (
+                    <View style={styles.dateChangeRow}>
+                      <View style={styles.flex1}>
+                        <CollabActionButton
+                          label={rt('collab.datesChangeAccept')}
+                          icon="checkmark"
+                          variant="success"
+                          loading={busyKey === 'accept_dates'}
+                          disabled={busy || preM4}
+                          onPress={() => void runAction('accept_dates', rt('collab.datesChangeAcceptedOk'))}
+                        />
+                      </View>
+                      <View style={styles.dateChangeGap} />
+                      <View style={styles.flex1}>
+                        <CollabActionButton
+                          label={rt('collab.datesChangeReject')}
+                          icon="close"
+                          variant="outline"
+                          loading={busyKey === 'reject_dates'}
+                          disabled={busy || preM4}
+                          onPress={() => void runAction('reject_dates', rt('collab.datesChangeRejectedOk'))}
+                        />
+                      </View>
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+              {payment?.payable ? paymentCard : null}
               {renderWizard()}
+              {payment && !payment.payable ? paymentCard : null}
             </>
           )}
 
@@ -970,6 +1115,8 @@ const styles = StyleSheet.create({
     paddingTop: theme.spacing.sm,
   },
   actionsBlock: { marginBottom: theme.spacing.md },
+  dateChangeRow: { flexDirection: 'row', alignItems: 'center' },
+  dateChangeGap: { width: theme.spacing.sm },
   roundRow: { flexDirection: 'row', justifyContent: 'center', marginTop: theme.spacing.sm },
   inlineLink: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   inlineLinkText: { ...theme.typography.subheadline, fontWeight: '600', color: theme.colors.primary.blue },

@@ -7,6 +7,9 @@
  *   invia mai. Risposta { ok, accepted: [{ documentType, version }] }; idempotente (una riga
  *   per utente + documento + versione). Lancia ApiError (services/api.ts) se il sito
  *   risponde con un errore: 400 validation, 401, 409 conflict, 429 rate_limited.
+ * - getLegalStatus(): GET /api/legal/status?client=ios → { required: [{ documentType, version, url }] },
+ *   i documenti aggiornati che l'utente deve riaccettare (letto da components/legal/LegalUpdateGate).
+ *   Vuoto finché nessuna versione è stata aggiornata dal preavviso legale.
  * - legalPageUrl / withEmbedParam: ogni pagina del sito aperta dall'app porta ?embed=app
  *   (SPEC §0.6/§0.7): niente barra del sito, footer, prezzi o link di accesso.
  *
@@ -15,7 +18,7 @@
  */
 
 import { config } from '../constants/config';
-import { apiPost } from './api';
+import { apiGet, apiPost } from './api';
 
 export const LEGAL_DOCUMENT_TYPES = [
   'terms',
@@ -34,6 +37,15 @@ export interface AcceptedLegalDocument {
   documentType: LegalDocumentType;
   /** Versione registrata dal server */
   version: string;
+}
+
+/** Documento aggiornato da riaccettare (GET /api/legal/status). */
+export interface LegalRequiredDocument {
+  documentType: LegalDocumentType;
+  /** Versione corrente decisa dal server */
+  version: string;
+  /** Pagina del documento in modalità app (?embed=app) */
+  url: string;
 }
 
 /** Pagina del sito di ogni documento (app/legal/* di Nomadiqe-nuovo). */
@@ -116,8 +128,50 @@ export async function acceptDocuments(
   return parseAccepted(res);
 }
 
+/**
+ * Risposta di /api/legal/status → documenti da riaccettare (voci non valide e duplicati
+ * scartati). L'URL da aprire è sempre costruito dall'app (legalPageUrl): un link ricevuto
+ * dal server non viene mai aperto così com'è.
+ */
+function parseRequired(res: unknown): LegalRequiredDocument[] {
+  const list =
+    res && typeof res === 'object' && Array.isArray((res as { required?: unknown }).required)
+      ? ((res as { required: unknown[] }).required)
+      : [];
+  const out: LegalRequiredDocument[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as { documentType?: unknown; version?: unknown };
+    if (!isLegalDocumentType(r.documentType) || typeof r.version !== 'string' || !r.version.trim()) continue;
+    const documentType = r.documentType;
+    if (out.some((doc) => doc.documentType === documentType)) continue;
+    out.push({ documentType, version: r.version.trim(), url: legalPageUrl(documentType) });
+  }
+  return out;
+}
+
+/**
+ * Documenti legali aggiornati che l'utente deve riaccettare (ruolo e versioni decisi dal
+ * server). Lancia ApiError se il sito risponde con un errore (401 senza sessione, 429, 500)
+ * o se la rete non risponde (status 0).
+ */
+export async function getLegalStatus(
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {}
+): Promise<LegalRequiredDocument[]> {
+  const res = await apiGet<unknown>(
+    '/api/legal/status',
+    { client: 'ios' },
+    {
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+    }
+  );
+  return parseRequired(res);
+}
+
 export const LegalService = {
   acceptDocuments,
+  getLegalStatus,
   legalPageUrl,
   withEmbedParam,
   isLegalDocumentType,

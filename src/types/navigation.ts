@@ -97,7 +97,8 @@ export type ProfileStackParamList = {
   MyBookings: undefined;
   /** Host: richieste e prenotazioni ricevute (screens/bookings) */
   HostBookings: undefined;
-  BookingDetail: { bookingId: string };
+  /** open: azione da aprire subito (link delle notifiche: paga, recensisci, conferma il soggiorno) */
+  BookingDetail: { bookingId: string; open?: 'pay' | 'review' | 'stayCheck' };
   /** Utenti bloccati (screens/profile/BlockedUsersScreen) */
   BlockedUsers: undefined;
   /** Jolly: dashboard nativa (servizi, richieste, prenotazioni, collaborazioni, link, pagamenti) (screens/jolly) */

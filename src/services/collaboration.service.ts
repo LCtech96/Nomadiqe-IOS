@@ -25,6 +25,12 @@
 import { supabase } from './supabase';
 import { apiGet, apiPost } from './api';
 import type { UserProfile } from '../types';
+import {
+  parseCollabPayment,
+  parseCollabPaymentPreview,
+  type CollabPaymentInfo,
+  type CollabPaymentPreview,
+} from './collabPayments.service';
 
 /** Stati della tabella unificata collaboration_requests (lib/collab-funnel.ts del sito). */
 export type CollaborationStatus =
@@ -47,7 +53,11 @@ export type CollaborationAction =
   | 'sign'
   | 'mark_executed'
   | 'rate'
-  | 'confirm_booking';
+  | 'confirm_booking'
+  // Cambio date dopo le firme (P5, SPEC §6.2): payload { start_date, end_date } solo per propose_dates
+  | 'propose_dates'
+  | 'accept_dates'
+  | 'reject_dates';
 
 /** Termini liberi (JSONB terms / negotiated_terms). */
 export type CollaborationTerms = Record<string, unknown>;
@@ -158,6 +168,12 @@ export interface CollaborationDetail {
   /** Link firmati (validi 1 ora): ricaricare il dettaglio per rinnovarli */
   ticketScreenshotUrls: string[];
   calendarScreenshotUrls: string[];
+  /** Quota di servizio + cauzione (P5): null = nessuna riga (impostazioni spente o collab non idonea) */
+  payment: CollabPaymentInfo | null;
+  /** Anteprima per l'avviso degli step 1-2 (P5); null = niente da mostrare */
+  paymentPreview: CollabPaymentPreview | null;
+  /** true se il sito ha mandato la chiave `payment` (altrimenti va letta da …/payment) */
+  paymentKnown: boolean;
 }
 
 /** Esito di un'azione del funnel (step e stato dopo la transizione). */
@@ -370,12 +386,24 @@ export class CollaborationService {
       service_title?: unknown;
       ticket_screenshot_urls?: unknown;
       calendar_screenshot_urls?: unknown;
+      payment?: unknown;
+      paymentPreview?: unknown;
+      payment_preview?: unknown;
     }>(`/api/collaborations/${encodeURIComponent(id)}`);
     if (!res?.collab || !res.viewer) return null;
     const collab = res.collab;
     const eventLog = Array.isArray(res.event_log)
       ? (res.event_log as CollabEvent[]).filter((e) => !!e && typeof e === 'object' && typeof e.action === 'string')
       : [];
+    // P5: `payment` / `paymentPreview` al primo livello (o, per tolleranza, dentro `collab`)
+    const collabExtra = collab as unknown as Record<string, unknown>;
+    const paymentRaw = res.payment !== undefined ? res.payment : collabExtra.payment;
+    const previewRaw =
+      res.paymentPreview !== undefined
+        ? res.paymentPreview
+        : res.payment_preview !== undefined
+          ? res.payment_preview
+          : collabExtra.paymentPreview;
     return {
       collab,
       initiator: res.initiator ?? null,
@@ -389,6 +417,9 @@ export class CollaborationService {
       serviceTitle: typeof res.service_title === 'string' && res.service_title ? res.service_title : null,
       ticketScreenshotUrls: asStringArray(res.ticket_screenshot_urls),
       calendarScreenshotUrls: asStringArray(res.calendar_screenshot_urls),
+      payment: paymentRaw === undefined || paymentRaw === null ? null : parseCollabPayment(paymentRaw),
+      paymentPreview: previewRaw === undefined || previewRaw === null ? null : parseCollabPaymentPreview(previewRaw),
+      paymentKnown: paymentRaw !== undefined,
     };
   }
 

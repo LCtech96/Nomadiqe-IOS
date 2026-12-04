@@ -10,6 +10,17 @@
  * - Stesso modulo del sito (dialog creator → host di app/kol-bed/page.tsx): nessuna selezione di
  *   "Esperienze Jolly dell'host", perché il sito non ha né il campo né un'API che elenchi i Jolly
  *   collaboratori di un host. Dopo l'invio la richiesta compare in "Le mie collaborazioni" (Dashboard).
+ *
+ * Programma ricavi (P11 PR-2):
+ * - creator → host: PaymentPreviewNotice (P5, SPEC §6.6 step 1) sopra il pulsante di invio, con le
+ *   date scelte (solo se consecutive; altrimenti l'avviso per unità di notti). Non mostra nulla
+ *   finché quota e cauzione non si applicano.
+ * - Date inviate come sul sito: requestedEndDate = giorno di partenza (ultima notte + 1), così
+ *   end − start = notti scelte (nightsBetween del server e del sito); requestedNights = notti scelte.
+ * - Conferma dopo l'invio (SPEC §10 n. 29): "Richiesta inviata" + "L'host ha 10 giorni per
+ *   rispondere", con "Vedi" → ProfileTab › CollabList.
+ * - Richiesta già aperta: il server risponde 409 { code: 'conflict' } (prima 400): stesso esito
+ *   di prima (avviso e profilo tolto dal mazzo).
  */
 
 import React, { useEffect, useState, useCallback } from 'react';
@@ -28,20 +39,25 @@ import {
   Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useNavigation, type NavigationProp } from '@react-navigation/native';
 import {
   startOfMonth,
   endOfMonth,
   eachDayOfInterval,
   format,
+  addDays,
   addMonths,
   subMonths,
   isSameMonth,
+  parseISO,
   startOfDay,
 } from 'date-fns';
 import { it as localeIt, enUS as localeEn } from 'date-fns/locale';
 
 import { useTheme } from '../../contexts/ThemeContext';
 import { useI18n } from '../../contexts/I18nContext';
+import { useRevenueT } from '../../i18n/revenue';
+import { PaymentPreviewNotice } from '../../components/collaborations/PaymentPreviewNotice';
 import { theme } from '../../theme';
 import { CollaborationService, type CollaborationPropertyOption } from '../../services/collaboration.service';
 import { isApiError } from '../../services/api';
@@ -50,6 +66,7 @@ import {
   type AvailabilityStatus,
 } from '../../services/properties.service';
 import type { UserProfile } from '../../types';
+import type { MainTabParamList } from '../../types/navigation';
 
 export interface CollaborationRequestSheetProps {
   visible: boolean;
@@ -77,9 +94,23 @@ function isContiguousRange(sortedDates: string[]): boolean {
   return true;
 }
 
-/** Duplicato segnalato dalle API del sito (400 "Hai già richiesto/inviato…") */
+/** Attesa tra la chiusura del foglio e l'avviso "Richiesta inviata". */
+const SENT_ALERT_DELAY_MS = 450;
+
+/** Giorno di partenza (check-out) dopo l'ultima notte "yyyy-MM-dd". */
+function checkoutAfter(lastNight: string): string {
+  return format(addDays(parseISO(lastNight), 1), 'yyyy-MM-dd');
+}
+
+/**
+ * Duplicato segnalato dalle API del sito: 409 { code: 'conflict' } ("Hai già una richiesta aperta
+ * con questo host") oppure, per i server precedenti, 400 "Hai già richiesto/inviato…".
+ * Mai il 409 dispute_open (contestazione aperta): quello resta un errore.
+ */
 function isDuplicateRequestError(err: unknown): boolean {
-  return isApiError(err) && err.status === 400 && /già|already/i.test(err.message);
+  if (!isApiError(err)) return false;
+  if (err.status === 409) return err.code === 'conflict' || (!err.code && /già|already/i.test(err.message));
+  return err.status === 400 && /già|already/i.test(err.message);
 }
 
 function propertyLabel(p: CollaborationPropertyOption): string {
@@ -96,6 +127,9 @@ export function CollaborationRequestSheet({
 }: CollaborationRequestSheetProps) {
   const { isDark } = useTheme();
   const { t, locale } = useI18n();
+  const rt = useRevenueT();
+  /** Tab principali (il foglio è montato nella tab KOL&BED): "Vedi" → ProfileTab › CollabList */
+  const navigation = useNavigation<NavigationProp<MainTabParamList>>();
   const [notes, setNotes] = useState('');
   const [coverFlights, setCoverFlights] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -231,6 +265,28 @@ export function CollaborationRequestSheet({
     [availability, t]
   );
 
+  /** Date per l'avviso di quota e cauzione: solo un intervallo consecutivo (fine = giorno di partenza). */
+  const sortedSelectedDates = [...selectedCalendarDates].sort();
+  const previewRange =
+    sortedSelectedDates.length > 0 && isContiguousRange(sortedSelectedDates)
+      ? { start: sortedSelectedDates[0], end: checkoutAfter(sortedSelectedDates[sortedSelectedDates.length - 1]) }
+      : null;
+
+  /** Conferma dopo l'invio (SPEC §10 n. 29). */
+  const showSentConfirmation = () => {
+    Alert.alert(
+      rt('onboarding.collabRequestSentTitle'),
+      initiatedBy === 'creator' ? rt('onboarding.collabRequestSentCreatorBody') : rt('onboarding.collabRequestSentHostBody'),
+      [
+        {
+          text: rt('onboarding.collabRequestSentView'),
+          onPress: () => navigation.navigate('ProfileTab', { screen: 'CollabList', initial: false }),
+        },
+        { text: rt('onboarding.collabRequestSentOk'), style: 'cancel' },
+      ]
+    );
+  };
+
   const handleSubmit = async () => {
     if (!target) return;
     if (showCreatorHostCalendar && hostProperties.length > 0) {
@@ -260,12 +316,15 @@ export function CollaborationRequestSheet({
         await CollaborationService.creatorRequestCollaboration(target.id, {
           message: lines.join('\n') || undefined,
           requestedStartDate: dates[0],
-          requestedEndDate: dates.length > 0 ? dates[dates.length - 1] : undefined,
+          // Come il sito: fine = giorno di partenza (end − start = notti scelte)
+          requestedEndDate: dates.length > 0 ? checkoutAfter(dates[dates.length - 1]) : undefined,
           requestedNights: dates.length || undefined,
         });
       }
       onSuccess();
       onClose();
+      // Dopo la chiusura del foglio: su iOS un avviso aperto mentre il Modal si chiude può perdersi
+      setTimeout(showSentConfirmation, SENT_ALERT_DELAY_MS);
     } catch (e: unknown) {
       if (isDuplicateRequestError(e)) {
         // Richiesta già inviata a questo profilo: si toglie dal mazzo come prima
@@ -507,6 +566,17 @@ export function CollaborationRequestSheet({
               multiline
               maxLength={500}
             />
+
+            {/* Quota di servizio e cauzione del creator (P5): niente finché non si applicano */}
+            {initiatedBy === 'creator' ? (
+              <PaymentPreviewNotice
+                hostId={target.id}
+                creatorId={currentUserId}
+                startDate={previewRange?.start ?? null}
+                endDate={previewRange?.end ?? null}
+                style={styles.paymentNotice}
+              />
+            ) : null}
           </ScrollView>
 
           <TouchableOpacity
@@ -571,6 +641,7 @@ const styles = StyleSheet.create({
     textAlignVertical: 'top',
     marginBottom: theme.spacing.lg,
   },
+  paymentNotice: { marginTop: -theme.spacing.sm },
   primaryBtn: {
     backgroundColor: theme.colors.primary.blue,
     paddingVertical: 16,

@@ -266,6 +266,10 @@ export default function CollabProposeTermsScreen({ navigation, route }: ProfileS
 
   const buildTerms = (text: string): CollaborationTerms => ({
     proposal: text,
+    // Date concordate del soggiorno al primo livello (SPEC §6.1: le legge il server per la
+    // cauzione e la scadenza di consegna; senza date la firma host ↔ creator risponde
+    // dates_required). Solo con entrambe le date: mai null, per non cancellare date già concordate
+    ...(form.startDate && form.endDate ? { start_date: form.startDate, end_date: form.endDate } : {}),
     // Sempre l'oggetto completo: negotiated_terms viene unito in modo superficiale dal server
     app_form: {
       v: 1,

@@ -2,18 +2,21 @@
  * Admin · Home del pannello admin nativo
  *
  * Stessi gruppi del pannello del sito (components/admin/admin-panel-layout.tsx):
- * Da approvare, Utenti, Messaggi, Crescita, Sistema + Verifiche e pagamenti,
+ * Da approvare, Utenti, Ricavi, Messaggi, Crescita, Sistema + Verifiche e pagamenti,
  * Collaborazioni e chat (app/admin-panel/collaborations, app/admin-panel/chat).
- * Ogni voce apre la schermata nativa corrispondente (screens/admin/*).
+ * Ogni voce apre la schermata nativa corrispondente (screens/admin/*; il gruppo Ricavi
+ * apre le rotte revenue di screens/admin/revenue/*, P9 SPEC §9.2).
+ * La coda "Richieste Cleaner" non è più nel menu (SPEC Q5: un cleaner è un jolly con un
+ * servizio di pulizia); la schermata resta registrata nello stack.
  *
  * Contatori: solo per le code che le API admin restituiscono già filtrate e leggere
- * (post, commenti, link bio, link social, cleaner, analytics creator, jolly,
+ * (post, commenti, link bio, link social, analytics creator, jolly,
  * messaggi host↔creator, assistenza aperta). Se una chiamata fallisce il contatore
  * non viene mostrato; se falliscono tutte compare un avviso.
  * In fondo "Apri sul sito" apre il pannello web come ripiego.
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { CommonActions, useFocusEffect } from '@react-navigation/native';
@@ -22,6 +25,8 @@ import { useAuth } from '../../contexts/AuthContext';
 import { theme } from '../../theme';
 import { adminGet, adminWebUrl, asArray, errorMessage, type AdminQuery } from '../../services/admin.service';
 import type { AdminRouteProps, AdminStackParamList } from '../../types/navigation';
+import type { RevenueRouteName } from '../../types/navigation.revenue';
+import { useRevenueT, type RevenueT } from '../../i18n/revenue';
 import {
   AdminCountBadge,
   AdminGroupTitle,
@@ -45,7 +50,6 @@ type CountKey =
   | 'comments'
   | 'bioLinks'
   | 'socialLinks'
-  | 'cleaner'
   | 'analytics'
   | 'jolly'
   | 'hostCreator'
@@ -65,14 +69,13 @@ const COUNT_SOURCES: ReadonlyArray<CountSource> = [
   { key: 'comments', path: '/api/admin/comments', field: 'comments' },
   { key: 'bioLinks', path: '/api/admin/bio-links', query: { status: 'pending' }, field: 'items' },
   { key: 'socialLinks', path: '/api/admin/social-link-requests', query: { status: 'pending' }, field: 'items' },
-  { key: 'cleaner', path: '/api/admin/cleaner-approvals', field: 'requests' },
   { key: 'analytics', path: '/api/admin/analytics-update-requests', query: { status: 'pending' }, field: 'items' },
   { key: 'jolly', path: '/api/admin/jolly-pending-approval', field: 'jollies' },
   { key: 'hostCreator', path: '/api/admin/host-creator-messages', field: 'messages' },
   { key: 'support', path: '/api/admin/support', query: { status: 'open' }, field: 'requests' },
 ];
 
-const APPROVE_KEYS: ReadonlyArray<CountKey> = ['posts', 'comments', 'bioLinks', 'socialLinks', 'cleaner', 'analytics', 'jolly'];
+const APPROVE_KEYS: ReadonlyArray<CountKey> = ['posts', 'comments', 'bioLinks', 'socialLinks', 'analytics', 'jolly'];
 const MESSAGE_KEYS: ReadonlyArray<CountKey> = ['hostCreator', 'support'];
 
 /** Ricarica silenziosa al ritorno sulla schermata solo se i contatori hanno più di 10 secondi. */
@@ -85,12 +88,18 @@ const FOCUS_RELOAD_MIN_MS = 10_000;
 /** Schermate admin senza parametri raggiungibili dal menu. */
 type AdminMenuRoute = Exclude<keyof AdminStackParamList, 'AdminHome' | 'AdminUserDetail' | 'AdminSupportThread'>;
 
+/** Rotte revenue del gruppo Ricavi (P9; parametri facoltativi: le schermate leggono route.params?.x). */
+type RevenueMenuRoute = Extract<
+  RevenueRouteName,
+  'AdminRevenue' | 'AdminRevenueSettings' | 'AdminDeposits' | 'AdminDues' | 'AdminLedger' | 'AdminRevenueAudit'
+>;
+
 interface MenuItem {
   title: string;
   subtitle: string;
   icon: AdminIconName;
   /** Schermata nativa */
-  route?: AdminMenuRoute;
+  route?: AdminMenuRoute | RevenueMenuRoute;
   /** In alternativa: pagina del sito da aprire nel browser */
   webPath?: string;
   countKey?: CountKey;
@@ -121,13 +130,6 @@ const GROUPS: ReadonlyArray<MenuGroup> = [
         subtitle: 'Approva l\'accesso alla dashboard jolly',
         icon: 'construct-outline',
         countKey: 'jolly',
-      },
-      {
-        route: 'AdminCleanerApprovals',
-        title: 'Richieste Cleaner',
-        subtitle: 'Approva o rifiuta i cleaner',
-        icon: 'sparkles-outline',
-        countKey: 'cleaner',
       },
       {
         route: 'AdminPropertyMedia',
@@ -326,6 +328,38 @@ const GROUPS: ReadonlyArray<MenuGroup> = [
   },
 ];
 
+/** Gruppo "Ricavi" (P9): testi da i18n/revenue/admin.ts, inserito dopo "Utenti" come nel sito. */
+function revenueGroup(t: RevenueT): MenuGroup {
+  return {
+    id: 'ricavi',
+    title: t('admin.revenueTitle'),
+    color: theme.colors.system.green,
+    items: [
+      { route: 'AdminRevenue', title: t('admin.revenueTitle'), subtitle: t('admin.revenueSubtitle'), icon: 'wallet-outline' },
+      {
+        route: 'AdminRevenueSettings',
+        title: t('admin.settingsTitle'),
+        subtitle: t('admin.settingsSubtitle'),
+        icon: 'options-outline',
+      },
+      {
+        route: 'AdminDeposits',
+        title: t('admin.depositsTitle'),
+        subtitle: t('admin.depositsSubtitle'),
+        icon: 'shield-checkmark-outline',
+      },
+      { route: 'AdminDues', title: t('admin.duesTitle'), subtitle: t('admin.duesSubtitle'), icon: 'receipt-outline' },
+      { route: 'AdminLedger', title: t('admin.ledgerTitle'), subtitle: t('admin.ledgerSubtitle'), icon: 'list-outline' },
+      {
+        route: 'AdminRevenueAudit',
+        title: t('admin.auditTitle'),
+        subtitle: t('admin.auditSubtitle'),
+        icon: 'document-text-outline',
+      },
+    ],
+  };
+}
+
 function sumCounts(counts: Partial<Record<CountKey, number>>, keys: ReadonlyArray<CountKey>): number | null {
   let total = 0;
   let any = false;
@@ -347,6 +381,12 @@ export default function AdminHomeScreen({ navigation }: AdminRouteProps<'AdminHo
   const p = useAdminPalette();
   const isAdmin = useIsAdmin();
   const { user, profile } = useAuth();
+  const revenueT = useRevenueT();
+
+  const groups = useMemo<ReadonlyArray<MenuGroup>>(() => {
+    const at = GROUPS.findIndex((g) => g.id === 'utenti') + 1;
+    return [...GROUPS.slice(0, at), revenueGroup(revenueT), ...GROUPS.slice(at)];
+  }, [revenueT]);
 
   const [counts, setCounts] = useState<Partial<Record<CountKey, number>>>({});
   const [countsLoading, setCountsLoading] = useState(true);
@@ -477,7 +517,7 @@ export default function AdminHomeScreen({ navigation }: AdminRouteProps<'AdminHo
       ) : null}
 
       {/* Gruppi come nel pannello del sito */}
-      {GROUPS.map((group) => {
+      {groups.map((group) => {
         const groupKeys = group.items
           .map((it) => it.countKey)
           .filter((k): k is CountKey => k !== undefined);

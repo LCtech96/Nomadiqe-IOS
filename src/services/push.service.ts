@@ -16,6 +16,12 @@
  *    prenotazioni host, struttura o dashboard jolly, post, profili, strutture, pannello admin,
  *    KOL&BED, Pagamenti (/profile?stripe=setup). I percorsi del sito senza schermata nativa
  *    (es. /communities) aprono la campanella, mai il sito; il browser in-app solo per legali/FAQ.
+ *    Programma ricavi (SPEC §5.4, §6.5, P11 PR-2): /bookings/<id>[/pay] → BookingDetail (con
+ *    `open` pay / review=1 / stayCheck=1), /dashboard/host/commissions → AccountHostDues,
+ *    /collaborations/<id>?pay=1 → CollabPayment, /collaborations/<id>/delivery[/review] →
+ *    CollabDelivery / CollabDeliveryReview, /admin-panel/revenue?section=… → schermate admin
+ *    "Ricavi" native. Utenti "solo link": le notifiche aprono solo le schermate di LinkOnlyStack
+ *    (openLinkOnlyTarget), mai Main.
  *  - Logout: il token viene cancellato dal server PRIMA che la sessione sia revocata
  *    (installSignOutHook): dopo supabase.auth.signOut() il Bearer non è più valido e la
  *    DELETE fallirebbe, lasciando arrivare sul telefono le notifiche dell'account uscito.
@@ -33,15 +39,12 @@ import * as Notifications from 'expo-notifications';
 import * as Device from 'expo-device';
 import * as WebBrowser from 'expo-web-browser';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
-import {
-  CommonActions,
-  type NavigationAction,
-  type NavigationContainerRefWithCurrent,
-} from '@react-navigation/native';
+import { CommonActions, type NavigationAction } from '@react-navigation/native';
 
 import { config } from '../constants/config';
 import type { FeatureAccess } from '../constants/permissions';
-import type { ExploreStackParamList, ProfileStackParamList, RootStackParamList } from '../types/navigation';
+import type { ExploreStackParamList, ProfileStackParamList } from '../types/navigation';
+import type { LinkOnlyAppStackParamList } from '../screens/linkonly/linkOnlyShared';
 import { apiFetch, isApiError } from './api';
 import { supabase } from './supabase';
 import { ProfilesService } from './profiles.service';
@@ -485,11 +488,23 @@ export function configurePushNotifications(): void {
 export type PushTarget =
   | { kind: 'conversation'; recipientId: string; recipientName: string | null }
   | { kind: 'messages' }
-  | { kind: 'booking'; bookingId: string }
+  /**
+   * Dettaglio prenotazione; `open` = azione da aprire subito (SPEC §5.4):
+   * 'pay' (/bookings/<id>/pay), 'review' (?review=1), 'stayCheck' (?stayCheck=1)
+   */
+  | { kind: 'booking'; bookingId: string; open?: BookingOpenAction }
   /** Prenotazioni del viaggiatore (/bookings senza id) */
   | { kind: 'myBookings' }
+  /** Commissioni dovute dall'host (/dashboard/host/commissions → AccountHostDues) */
+  | { kind: 'hostDues' }
   /** Dettaglio nativo di una collaborazione (id della tabella unificata collaboration_requests) */
   | { kind: 'collaboration'; collaborationId: string }
+  /** Pagamento quota + cauzione del creator (/collaborations/<id>?pay=1 → CollabPayment) */
+  | { kind: 'collabPayment'; collaborationId: string }
+  /** Consegna dei contenuti del creator (/collaborations/<id>/delivery → CollabDelivery) */
+  | { kind: 'collabDelivery'; collaborationId: string }
+  /** Verifica della consegna da parte dell'host (/collaborations/<id>/delivery/review) */
+  | { kind: 'collabDeliveryReview'; collaborationId: string }
   /** Lista nativa "Le mie collaborazioni" */
   | { kind: 'collaborations' }
   /** Dashboard; collab = notifica di collaborazione (senza Dashboard si apre la lista collaborazioni) */
@@ -502,6 +517,8 @@ export type PushTarget =
   /** Pagamenti Stripe Connect nativi (/profile?stripe=…); autoStart = "Pagamenti approvati" (stripe=setup) */
   | { kind: 'payments'; autoStart: boolean }
   | { kind: 'admin'; userId: string | null; section: 'home' | 'collaborations' | 'chat' }
+  /** Schermate admin "Ricavi" (/admin-panel/revenue?section=…) */
+  | { kind: 'adminRevenue'; screen: AdminRevenueScreen; queue: string | null; stream: string | null }
   | { kind: 'kolbed' }
   | { kind: 'post'; postId: string }
   | { kind: 'profile'; userId: string }
@@ -509,6 +526,50 @@ export type PushTarget =
   | { kind: 'notifications' }
   /** Solo pagine legali / FAQ del sito (browser in-app): mai flussi utente */
   | { kind: 'web'; url: string };
+
+/** Azione aperta subito dal dettaglio prenotazione (parametro `open` di BookingDetail). */
+export type BookingOpenAction = 'pay' | 'review' | 'stayCheck';
+
+/** Schermate admin "Ricavi" native (registrate da revenueRoutes.tsx nello stack del Profilo). */
+export type AdminRevenueScreen =
+  | 'AdminRevenue'
+  | 'AdminRevenueSettings'
+  | 'AdminLedger'
+  | 'AdminDeposits'
+  | 'AdminDues'
+  | 'AdminShuttleReviews'
+  | 'AdminRevenueAudit';
+
+/** ?section= di /admin-panel/revenue → schermata nativa (slug inglesi e italiani tollerati). */
+const ADMIN_REVENUE_SECTIONS: Readonly<Record<string, AdminRevenueScreen>> = {
+  overview: 'AdminRevenue',
+  deposits: 'AdminDeposits',
+  deposit: 'AdminDeposits',
+  cauzioni: 'AdminDeposits',
+  dues: 'AdminDues',
+  commissions: 'AdminDues',
+  commissioni: 'AdminDues',
+  settings: 'AdminRevenueSettings',
+  impostazioni: 'AdminRevenueSettings',
+  scheduled: 'AdminRevenueSettings',
+  rates: 'AdminRevenueSettings',
+  ledger: 'AdminLedger',
+  movimenti: 'AdminLedger',
+  audit: 'AdminRevenueAudit',
+  shuttle: 'AdminShuttleReviews',
+  'shuttle-reviews': 'AdminShuttleReviews',
+  shuttle_reviews: 'AdminShuttleReviews',
+};
+
+function isTruthyFlag(value: string | undefined): boolean {
+  return value === '1' || value === 'true';
+}
+
+/** Valori brevi e sicuri per i filtri (queue/stream) delle schermate admin. */
+function safeSlug(value: string | undefined): string | null {
+  if (!value) return null;
+  return /^[A-Za-z0-9_-]{1,40}$/.test(value) ? value : null;
+}
 
 /**
  * Pagine del sito che possono restare nel browser in-app: documenti legali e FAQ.
@@ -607,6 +668,11 @@ function parseQuery(path: string): Record<string, string> {
  *  - /profile → profilo dell'utente; /profile?stripe=setup → Pagamenti (Stripe); /profile/<uuid> → profilo pubblico
  *  - altri percorsi del sito senza schermata nativa → campanella (mai il sito); browser in-app solo legali/FAQ
  *  - /admin-panel[...] → pannello admin nativo; /kol-bed → tab KOL&BED
+ *  - programma ricavi (SPEC §5.4, §6.5): /bookings/<id>/pay | ?review=1 | ?stayCheck=1 →
+ *    BookingDetail con `open`; /dashboard/host/commissions → AccountHostDues;
+ *    /collaborations/<id>?pay=1 → CollabPayment; /collaborations/<id>/delivery[/review] →
+ *    CollabDelivery / CollabDeliveryReview; /admin-panel/revenue?section=deposits|dues|settings|
+ *    ledger|audit|shuttle → schermata admin "Ricavi" (senza section → AdminRevenue)
  */
 export function resolvePushTarget(data: Record<string, unknown> | null | undefined): PushTarget {
   const d = data ?? {};
@@ -639,10 +705,42 @@ export function resolvePushTarget(data: Record<string, unknown> | null | undefin
     return { kind: 'messages' };
   }
 
+  // Pannello admin del sito → pannello nativo (le schermate controllano da sole il ruolo admin).
+  // Prima delle collaborazioni: admin.collab_digest / collab.refund_failed hanno "collab" nel
+  // tipo ma l'url /admin-panel/revenue, che deve vincere sul fallback collaborazioni.
+  if (seg[0] === 'admin-panel') {
+    // /admin-panel/revenue?section=… e la sua destinazione sul sito /admin-panel?tab=ricavi&section=…
+    if (seg[1] === 'revenue' || (!seg[1] && (query.tab === 'ricavi' || query.tab === 'revenue'))) {
+      const sectionSlug = (query.section || seg[2] || '').toLowerCase();
+      const screen: AdminRevenueScreen = Object.prototype.hasOwnProperty.call(ADMIN_REVENUE_SECTIONS, sectionSlug)
+        ? ADMIN_REVENUE_SECTIONS[sectionSlug]
+        : 'AdminRevenue';
+      return {
+        kind: 'adminRevenue',
+        screen,
+        queue: screen === 'AdminDeposits' ? safeSlug(query.queue) : null,
+        stream: screen === 'AdminLedger' ? safeSlug(query.stream) : null,
+      };
+    }
+    const section = seg[1] === 'collaborations' ? 'collaborations' : seg[1] === 'chat' ? 'chat' : 'home';
+    return { kind: 'admin', userId: uuidOf(query.userId), section };
+  }
+
   // Collaborazioni (incluse le prenotazioni di servizi jolly, che sono collaborazioni)
   const isCollabType = type.includes('collab') || type.startsWith('jolly_booking');
+  const pathCollabId = seg[0] === 'collaborations' ? safeId(seg[1]) : null;
+  if (pathCollabId) {
+    // Programma ricavi (lib/collab-payments/notifications.ts → collabPath)
+    if (seg[2] === 'delivery' && seg[3] === 'review') {
+      return { kind: 'collabDeliveryReview', collaborationId: pathCollabId };
+    }
+    if (seg[2] === 'delivery') return { kind: 'collabDelivery', collaborationId: pathCollabId };
+    if (seg[2] === 'pay' || isTruthyFlag(query.pay)) {
+      return { kind: 'collabPayment', collaborationId: pathCollabId };
+    }
+  }
   const collaborationId =
-    (seg[0] === 'collaborations' ? safeId(seg[1]) : null) ??
+    pathCollabId ??
     safeId(str(d.collab_id)) ??
     (type === 'unified_collab_request' ? safeId(str(d.request_id)) : null) ??
     (isUnifiedCollabType(type) ? safeId(relatedId) : null);
@@ -652,6 +750,8 @@ export function resolvePushTarget(data: Record<string, unknown> | null | undefin
   // Pagine della dashboard del sito
   if (seg[0] === 'dashboard') {
     if (seg[1] === 'collaboration-contracts') return { kind: 'collaborations' };
+    // Commissioni dovute dall'host (lib/stays/notifications.ts → DUES_PATH)
+    if (seg[1] === 'host' && seg[2] === 'commissions') return { kind: 'hostDues' };
     if (seg[1] === 'host' && seg[2] === 'booking-requests') return { kind: 'hostBookings' };
     if (seg[1] === 'host' && seg[2] === 'properties') {
       const propertyId = seg[3] && seg[3] !== 'new' ? safeId(seg[3]) : null;
@@ -673,7 +773,15 @@ export function resolvePushTarget(data: Record<string, unknown> | null | undefin
       (type.includes('booking') ? relatedId : null) ??
       (seg[0] === 'bookings' ? seg[1] ?? null : null)
   );
-  if (bookingId) return { kind: 'booking', bookingId };
+  if (bookingId) {
+    // lib/stays/notifications.ts → bookingPath: /bookings/<id>/pay, ?review=1, ?stayCheck=1
+    const samePathBooking = seg[0] === 'bookings' && safeId(seg[1]) === bookingId;
+    let open: BookingOpenAction | undefined;
+    if (samePathBooking && seg[2] === 'pay') open = 'pay';
+    else if (isTruthyFlag(query.review)) open = 'review';
+    else if (isTruthyFlag(query.stayCheck) || isTruthyFlag(query.stay_check)) open = 'stayCheck';
+    return open ? { kind: 'booking', bookingId, open } : { kind: 'booking', bookingId };
+  }
   if (seg[0] === 'bookings' && !seg[1]) return { kind: 'myBookings' };
 
   if (seg[0] === 'posts' && safeId(seg[1])) return { kind: 'post', postId: safeId(seg[1])! };
@@ -691,11 +799,6 @@ export function resolvePushTarget(data: Record<string, unknown> | null | undefin
     return { kind: 'property', propertyId: safeId(seg[1])! };
   }
 
-  // Pannello admin del sito → pannello nativo (le schermate controllano da sole il ruolo admin)
-  if (seg[0] === 'admin-panel') {
-    const section = seg[1] === 'collaborations' ? 'collaborations' : seg[1] === 'chat' ? 'chat' : 'home';
-    return { kind: 'admin', userId: uuidOf(query.userId), section };
-  }
   if (seg[0] === 'kol-bed') return { kind: 'kolbed' };
   if (seg[0] === 'notifications') return { kind: 'notifications' };
 
@@ -736,7 +839,14 @@ async function fetchDisplayName(userId: string): Promise<string | null> {
   }
 }
 
-type RootNavigationRef = NavigationContainerRefWithCurrent<RootStackParamList>;
+/**
+ * Ref del NavigationContainer usato dal hook: quello dell'app principale (RootStackParamList)
+ * oppure quello dello stack "solo link" (LinkOnlyAppStackParamList). Basta questo sottoinsieme.
+ */
+export interface PushNavigationRef {
+  isReady(): boolean;
+  dispatch(action: NavigationAction): void;
+}
 
 /**
  * Navigazione minima per aprire una destinazione: il ref del NavigationContainer (push) oppure
@@ -785,6 +895,41 @@ function openProfileRoot(nav: AppTargetNavigator): void {
 }
 
 /**
+ * Parametri di BookingDetail con l'azione `open` facoltativa. `open` non è (ancora) dichiarato
+ * nella rotta di types/navigation.ts: BookingDetailScreen lo legge comunque (readOpenParam).
+ * Variabile tipizzata a parte (non un letterale) così il controllo delle proprietà in eccesso
+ * non scatta, e continua a compilare quando la rotta dichiarerà `open?`.
+ */
+function bookingDetailParams(target: {
+  bookingId: string;
+  open?: BookingOpenAction;
+}): ProfileStackParamList['BookingDetail'] {
+  if (!target.open) return { bookingId: target.bookingId };
+  const params: { bookingId: string; open: BookingOpenAction } = {
+    bookingId: target.bookingId,
+    open: target.open,
+  };
+  return params;
+}
+
+/** Schermate admin "Ricavi" (stack del Profilo); filtri queue/stream solo dove previsti. */
+function openAdminRevenue(
+  nav: AppTargetNavigator,
+  target: Extract<PushTarget, { kind: 'adminRevenue' }>
+): void {
+  switch (target.screen) {
+    case 'AdminDeposits':
+      navigateInProfile(nav, 'AdminDeposits', target.queue ? { queue: target.queue } : {});
+      return;
+    case 'AdminLedger':
+      navigateInProfile(nav, 'AdminLedger', target.stream ? { stream: target.stream } : {});
+      return;
+    default:
+      navigateInProfile(nav, target.screen);
+  }
+}
+
+/**
  * Apre nell'app la destinazione di una notifica (push o campanella).
  * Ogni destinazione ha una schermata nativa; solo 'web' (pagine legali / FAQ) usa il browser in-app.
  */
@@ -806,13 +951,25 @@ export async function openAppTarget(
       navigateInProfile(nav, 'MessagesList');
       return;
     case 'booking':
-      navigateInProfile(nav, 'BookingDetail', { bookingId: target.bookingId });
+      navigateInProfile(nav, 'BookingDetail', bookingDetailParams(target));
       return;
     case 'myBookings':
       navigateInProfile(nav, 'MyBookings');
       return;
+    case 'hostDues':
+      navigateInProfile(nav, 'AccountHostDues');
+      return;
     case 'collaboration':
       navigateInProfile(nav, COLLAB_DETAIL_ROUTE, collabDetailParams(target.collaborationId));
+      return;
+    case 'collabPayment':
+      navigateInProfile(nav, 'CollabPayment', { collaborationId: target.collaborationId });
+      return;
+    case 'collabDelivery':
+      navigateInProfile(nav, 'CollabDelivery', { collaborationId: target.collaborationId });
+      return;
+    case 'collabDeliveryReview':
+      navigateInProfile(nav, 'CollabDeliveryReview', { collaborationId: target.collaborationId });
       return;
     case 'collaborations':
       navigateInProfile(nav, 'CollabList');
@@ -852,6 +1009,9 @@ export async function openAppTarget(
       else if (target.section === 'chat') navigateInProfile(nav, 'AdminChat');
       else navigateInProfile(nav, 'AdminHome');
       return;
+    case 'adminRevenue':
+      openAdminRevenue(nav, target);
+      return;
     case 'kolbed':
       if (permissions.kolBed) {
         nav.dispatch(CommonActions.navigate({ name: 'Main', params: { screen: 'KOLBEDTab' } }));
@@ -881,6 +1041,57 @@ export async function openAppTarget(
   }
 }
 
+/** Schermata dello stack "solo link" (radice del suo NavigationContainer). */
+function navigateInLinkOnly<K extends keyof LinkOnlyAppStackParamList>(
+  nav: AppTargetNavigator,
+  screen: K,
+  params?: LinkOnlyAppStackParamList[K]
+): void {
+  nav.dispatch(CommonActions.navigate({ name: screen, params: params as object | undefined }));
+}
+
+/**
+ * Destinazione di una notifica per un utente "solo link" (SPEC §10 #5, #46): resta sempre dentro
+ * LinkOnlyStack (prenotazioni, dettaglio prenotazione, chat con i propri host, struttura, profilo,
+ * account). Le destinazioni senza una schermata "solo link" (dashboard, collaborazioni, admin…)
+ * non fanno nulla: l'utente resta dove si trova, mai Main né il sito.
+ */
+export async function openLinkOnlyTarget(target: PushTarget, nav: AppTargetNavigator): Promise<void> {
+  switch (target.kind) {
+    case 'booking':
+      navigateInLinkOnly(
+        nav,
+        'BookingDetail',
+        target.open ? { bookingId: target.bookingId, open: target.open } : { bookingId: target.bookingId }
+      );
+      return;
+    case 'myBookings':
+    case 'messages':
+      navigateInLinkOnly(nav, 'MyBookings');
+      return;
+    case 'conversation': {
+      const name = target.recipientName ?? (await fetchDisplayName(target.recipientId)) ?? 'Conversazione';
+      // LinkOnlyConversationScreen apre la chat solo con gli host dell'utente
+      navigateInLinkOnly(nav, 'Conversation', { recipientId: target.recipientId, recipientName: name });
+      return;
+    }
+    case 'property':
+      navigateInLinkOnly(nav, 'PropertyDetail', { propertyId: target.propertyId });
+      return;
+    case 'profile':
+      navigateInLinkOnly(nav, 'UserProfile', { userId: target.userId });
+      return;
+    case 'ownProfile':
+      navigateInLinkOnly(nav, 'LinkOnlyAccount');
+      return;
+    case 'web':
+      await openWebsite(target.url);
+      return;
+    default:
+      return;
+  }
+}
+
 /** Solo il tocco sulla notifica (non le azioni "ignora"). */
 function isTapResponse(response: Notifications.NotificationResponse): boolean {
   return response.actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER;
@@ -897,13 +1108,16 @@ function responseId(response: Notifications.NotificationResponse): string {
 export interface UsePushNotificationsOptions {
   /** Utente loggato (null se non loggato) */
   userId: string | null;
-  /** true quando l'app principale (Main) è montata: profilo pronto, onboarding completato */
+  /** true quando l'app principale (Main) o lo stack "solo link" è montato: profilo pronto */
   active: boolean;
-  navigationRef: RootNavigationRef;
+  /** Ref del NavigationContainer montato (app principale oppure stack "solo link") */
+  navigationRef: PushNavigationRef;
   /** Cambia a ogni onReady di NavigationContainer (il container si rimonta dopo lo splash) */
   navigationReadyKey: number;
   /** Sezioni visibili (Dashboard / Explore) per scegliere la destinazione */
   permissions: FeatureAccess;
+  /** Utente "solo link": le notifiche aprono solo le schermate di LinkOnlyStack (openLinkOnlyTarget) */
+  linkOnly?: boolean;
 }
 
 /**
@@ -917,11 +1131,14 @@ export function usePushNotifications({
   navigationRef,
   navigationReadyKey,
   permissions,
+  linkOnly = false,
 }: UsePushNotificationsOptions): void {
   const pendingRef = useRef<Notifications.NotificationResponse | null>(null);
   const [pendingTick, setPendingTick] = useState(0);
   const permissionsRef = useRef(permissions);
   permissionsRef.current = permissions;
+  const linkOnlyRef = useRef(linkOnly);
+  linkOnlyRef.current = linkOnly;
 
   // Registrazione: una richiesta di permesso dopo il login, poi silenziosa a ogni ritorno in primo piano
   useEffect(() => {
@@ -979,10 +1196,11 @@ export function usePushNotifications({
       Notifications.clearLastNotificationResponseAsync().catch(() => {});
       const data = response.notification.request.content.data as Record<string, unknown> | undefined;
       const target = resolvePushTarget(data);
-      openAppTarget(target, navigationRef, permissionsRef.current).catch((err) =>
-        log('apertura notifica non riuscita', err)
-      );
+      const opening = linkOnlyRef.current
+        ? openLinkOnlyTarget(target, navigationRef)
+        : openAppTarget(target, navigationRef, permissionsRef.current);
+      opening.catch((err) => log('apertura notifica non riuscita', err));
     }, 350);
     return () => clearTimeout(timer);
-  }, [pendingTick, active, navigationReadyKey, navigationRef]);
+  }, [pendingTick, active, navigationReadyKey, navigationRef, linkOnly]);
 }

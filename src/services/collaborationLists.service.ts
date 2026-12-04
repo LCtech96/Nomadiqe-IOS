@@ -22,6 +22,11 @@ import {
   type CollaborationStatus,
 } from './collaboration.service';
 import type { ProfileStackParamList } from '../types/navigation';
+import {
+  collabPaymentNextAction,
+  parseCollabPayment,
+  type CollabSide,
+} from './collabPayments.service';
 
 // ---------------------------------------------------------------------------
 // Destinazione del dettaglio (unico punto con nome e parametri della rotta)
@@ -52,6 +57,8 @@ export interface CollabListItem extends CollaborationItem {
   execution_completed_at?: string | null;
   rating_by_initiator?: number | null;
   rating_by_target?: number | null;
+  /** Quota di servizio + cauzione (P5, CollabPaymentSummary del sito); assente con le impostazioni spente */
+  payment?: unknown;
 }
 
 export interface CollabMineResult {
@@ -155,11 +162,51 @@ export async function getMyCollabList(
 
 const WAIT_COUNTERPART = 'In attesa della controparte';
 
+/** Lato dell'utente dalla controparte (host ↔ creator); null per le altre coppie. */
+function viewerSideFromCounterpart(counterpartRole: string | null | undefined): CollabSide | null {
+  const r = (counterpartRole || '').toLowerCase();
+  return r === 'host' ? 'creator' : r === 'creator' ? 'host' : null;
+}
+
+/** Prossima azione dovuta a quota + cauzione (P5); null se non c'è nulla di dovuto. */
+function collabPaymentListAction(item: CollabListItem): CollabNextAction | null {
+  if (item.payment === undefined || item.payment === null) return null;
+  const action = collabPaymentNextAction(
+    parseCollabPayment(item.payment),
+    viewerSideFromCounterpart(item.counterpart_role),
+    item.status
+  );
+  switch (action) {
+    case 'pay':
+      return { label: 'Paga quota e cauzione', needsAction: true };
+    case 'pay_topup':
+      return { label: 'Paga il supplemento di cauzione', needsAction: true };
+    case 'wait_payment':
+      return { label: 'In attesa del pagamento del creator', needsAction: false };
+    case 'deliver':
+      return { label: 'Consegna i contenuti', needsAction: true };
+    case 'review':
+      return { label: 'Verifica la consegna', needsAction: true };
+    default:
+      return null;
+  }
+}
+
 /** Prossima azione per l'utente (porting di nextActionLabel del sito). */
 export function collabNextAction(item: CollabListItem): CollabNextAction {
   const isInitiator = item.viewer?.role === 'initiator';
   const status = item.status ?? 'pending';
   const step = item.current_step ?? 1;
+
+  const paymentAction = collabPaymentListAction(item);
+  if (paymentAction) {
+    // Un rating ancora da inviare (azione del funnel) resta prioritario sulla consegna
+    const ratingDue =
+      status === 'active' &&
+      !!item.execution_completed_at &&
+      !(isInitiator ? !!item.rating_by_initiator : !!item.rating_by_target);
+    if (!(ratingDue && paymentAction.label === 'Consegna i contenuti')) return paymentAction;
+  }
 
   if (status === 'pending') {
     return isInitiator

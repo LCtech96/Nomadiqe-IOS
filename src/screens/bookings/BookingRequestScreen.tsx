@@ -31,10 +31,12 @@ import {
   ActivityIndicator,
   Alert,
   Image,
+  type AlertButton,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as WebBrowser from 'expo-web-browser';
+import { StackActions } from '@react-navigation/native';
 import type { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 
 import { Button } from '../../components/ui';
@@ -254,9 +256,18 @@ export default function BookingRequestScreen({ navigation, route }: ExploreScree
         { text: 'OK', style: 'cancel', onPress: () => navigation.goBack() },
       ]);
     } else {
-      Alert.alert(t('stays.requestSentTitle'), t('stays.requestSentBodyEmail'), [
-        { text: 'OK', onPress: () => navigation.goBack() },
-      ]);
+      // Stack "solo link" (P11): "Le mie prenotazioni" è una rotta dello stesso stack.
+      const linkOnlyHasBookings =
+        (navigation.getState()?.routeNames as readonly string[] | undefined)?.includes('MyBookings') === true;
+      const buttons: AlertButton[] = [];
+      if (linkOnlyHasBookings) {
+        buttons.push({
+          text: t('onboarding.linkOnlyMyBookings'),
+          onPress: () => navigation.dispatch(StackActions.replace('MyBookings')),
+        });
+      }
+      buttons.push({ text: 'OK', onPress: () => navigation.goBack() });
+      Alert.alert(t('stays.requestSentTitle'), t('stays.requestSentBodyEmail'), buttons);
     }
   };
 
